@@ -1,0 +1,139 @@
+From: Neutron lab (ablv) 
+Subject: [PATCH] dcomp, winewayland.drv: measure the window a bridge copy draws into in that window's DPI context
+
+What he saw (lab recheck on his desktop, 11-11): Ableton Live 12.4.16 Trial, Help > Learn View: the whole Live UI
+shrinks to 1/1.75 (= 1 / his 175% scale) in the top-left, black elsewhere; the Learn Live page (WebView2) sits at the
+right edge. Turning Learn View off does not bring it back; restore/maximize leaves stale layers.
+
+Mechanism (SOLID, lab 11-11):
+- Live calls shcore.SetProcessDpiAwareness(PROCESS_DPI_UNAWARE) at startup and switches only its UI thread to
+  per-monitor v2 around its own work (relay: ~2000 SetThreadDpiAwarenessContext(0x22)/(0x12) pairs). Its main window
+  is per-monitor aware (GetDpiForWindow 168, client 3840x2020).
+- dcomp's bridge thread and winewayland's present-consumer thread are created inside the app and run in the process
+  default context = unaware. Their GetClientRect returned the 96-dpi size of per-monitor-aware windows:
+  "neutron-d2dui: BLIT hwnd=1009E ... client=2194x1154" for the 3840x2020 main window, and 295x1081 for the
+  516x1892 Intermediate D3D Window of the WebView2 page. StretchDIBits then drew each frame into that many PHYSICAL
+  pixels of the window's DC (a DC is in the window's own coordinates) -> top-left 1/1.75.
+- The bridge copy of Live's frame was always shrunk but hidden under Live's client surface; Learn View puts a child
+  over the swap chain ("neutron-children-copy: ... client surface below, the bridge copies it") and the copy shows.
+Fix: both copy paths measure the target with GetClientRect inside SetThreadDpiAwarenessContext(
+GetWindowDpiAwarenessContext(hwnd)) -- the space the window's DC draws in, as win32u does for its window surfaces
+(dce.c). Used by dcomp's blit + its resize guard, and by the winewayland consumer's GDI blit.
+
+Windows: a thread starts in the process default DPI awareness context, and window-geometry APIs such as GetClientRect
+return values in the CALLING thread's context (Microsoft Learn: "SetThreadDpiAwarenessContext function",
+"Mixed-Mode DPI Scaling and DPI-aware APIs"). On Windows DWM composes these swap chains itself; nothing copies them,
+so there is no Windows counterpart to the copy -- it must draw in the window's own coordinates to match.
+
+Not covered: Wine's non-client area (caption, menu bar) uses system-DPI metrics (win32u defwnd.c get_system_metrics)
+for a per-monitor-aware window on a 96-dpi monitor -> oversized title/menu bar on his 100% Cintiq (separate change).
+The unix-side wv2-overlay path (px_overlay) is untouched (not used in these runs).
+
+Lab evidence (his real KDE desktop, DP-1 175% / 168 dpi, runtime 11.10-187ab = 187x + these two modules, same build
+for both arms, NEUTRON_D2DUI_DIAG=1 in all): fix y1 y2 -> Live UI full size, Learn Live page fills its panel,
+BLIT client=3840x2020, restore + re-maximize clean (y2) = 2/2; NEUTRON_DCOMP_BLIT_WINDOW_DPI=0 j1 j2 -> shrunk UI,
+page 1/1.75 of the panel, client=2194x1154, restore garbled (j2) = 2/2. Earlier dcomp-only build: fix x1 x2 2/2,
+kill k1 k2 2/2; 187x d1 shrunk. Regression n=1 on 187ab: Photoshop 2026 (Home, New Document, document + panels;
+identical with the switch), Lightroom Classic (Library grid, Develop panels), FL Studio 2026 (Browser SOUNDS WebView2
+panel full size via the consumer path).
+
+Kill switch: NEUTRON_DCOMP_BLIT_WINDOW_DPI=0 (process env; both modules).
+---
+--- a/dlls/dcomp/device.c	2026-11-11 19:17:57.466497349 -0500
++++ b/dlls/dcomp/device.c	2026-11-11 19:17:57.470497491 -0500
+@@ -510,6 +510,35 @@
+     return gate && GetPropW(hwnd, L"__wine_dwm_alpha");
+ }
+ 
++/* NEUTRON 2026-11-11 (Ableton Live Learn View): the bridge measures the window it copies into on its OWN thread,
++ * and a new thread runs in the process-default DPI awareness. Live sets its process DPI-unaware
++ * (SetProcessDpiAwareness(0)) and switches only its own UI thread to per-monitor v2 around its calls, so here
++ * GetClientRect returned the 96-dpi (logical) size of a per-monitor-aware window -- 2194x1154 for a 3840x2020
++ * client at 168 dpi -- and StretchDIBits squeezed every frame into the top-left 1/1.75 of the window's DC, whose
++ * coordinates are the window's own (physical) pixels. That copy is what shows once a child window (Learn View's
++ * WebView2) sits over the swap chain. Measure the window in its own DPI awareness context, the coordinate space its
++ * DC draws in -- win32u does the same for its window surfaces (dce.c). Windows: a thread gets the process default
++ * context, and window-geometry APIs return values in the CALLING thread's context ("Mixed-Mode DPI Scaling and
++ * DPI-aware APIs", SetThreadDpiAwarenessContext). Kill switch NEUTRON_DCOMP_BLIT_WINDOW_DPI=0. */
++static BOOL neutron_blit_client_rect(HWND hwnd, RECT *rc)
++{
++    static int gate = -1;
++    DPI_AWARENESS_CONTEXT prev, ctx;
++    BOOL ret;
++
++    if (gate < 0)
++    {
++        char b[8];
++        gate = (GetEnvironmentVariableA("NEUTRON_DCOMP_BLIT_WINDOW_DPI", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        ERR("neutron-gateresolved: NEUTRON_DCOMP_BLIT_WINDOW_DPI = %d\n", gate);
++    }
++    if (!gate || !(ctx = GetWindowDpiAwarenessContext(hwnd))) return GetClientRect(hwnd, rc);
++    prev = SetThreadDpiAwarenessContext(ctx);
++    ret = GetClientRect(hwnd, rc);
++    if (prev) SetThreadDpiAwarenessContext(prev);
++    return ret;
++}
++
+ /* NEUTRON 2026-11-05: a swap chain created for a window (CreateSwapChainForHwnd) reaches the screen through
+  * that window on Windows -- DWM composes it, nothing copies it anywhere else. DXVK presents it into the
+  * window's own Vulkan client surface, which winewayland shows above the window's GDI surface (unless
+@@ -1173,7 +1202,7 @@
+         gdi_t0 = neutron_qpc_ms();
+         if (!uniform_black && (hdc = GetDC(hwnd)))
+         {
+-            GetClientRect(hwnd, &rc);
++            neutron_blit_client_rect(hwnd, &rc);
+             SetStretchBltMode(hdc, COLORONCOLOR);
+             blit_ok = StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                           0, 0, desc.Width, desc.Height,
+@@ -1257,7 +1286,7 @@
+                 RECT rc = {0};
+                 LONG cw = 0, ch = 0;
+                 LONG dw, dh;
+-                BOOL gcr = GetClientRect(p->present_hwnd, &rc);
++                BOOL gcr = neutron_blit_client_rect(p->present_hwnd, &rc);
+                 if (gcr) { cw = rc.right - rc.left; ch = rc.bottom - rc.top; }
+                 dw = cw - p->last_client_w; if (dw < 0) dw = -dw;
+                 dh = ch - p->last_client_h; if (dh < 0) dh = -dh;
+--- a/dlls/winewayland.drv/dllmain.c	2026-11-11 19:17:57.481497883 -0500
++++ b/dlls/winewayland.drv/dllmain.c	2026-11-11 19:17:57.484497990 -0500
+@@ -184,6 +184,30 @@
+     }
+ }
+ 
++/* NEUTRON 2026-11-11 (Ableton Live Learn View): this consumer runs on its own thread, in the process-default DPI
++ * awareness. Live sets its process DPI-unaware and makes only its UI thread per-monitor aware, so GetClientRect here
++ * returned the 96-dpi (logical) size of the per-monitor-aware Intermediate D3D Window -- 295x1081 for 516x1892 at
++ * 168 dpi -- and StretchDIBits drew the WebView2 page into the top-left 1/1.75 of the panel (the DC is in the window's
++ * own physical pixels). Measure the window in its own DPI awareness context, as dcomp's bridge does (same kill switch:
++ * NEUTRON_DCOMP_BLIT_WINDOW_DPI=0). */
++static BOOL neutron_consumer_client_rect(HWND hwnd, RECT *rc)
++{
++    static int gate = -1;
++    DPI_AWARENESS_CONTEXT prev, ctx;
++    BOOL ret;
++
++    if (gate < 0)
++    {
++        WCHAR v[4];
++        gate = !(GetEnvironmentVariableW(L"NEUTRON_DCOMP_BLIT_WINDOW_DPI", v, ARRAY_SIZE(v)) && v[0] == '0');
++    }
++    if (!gate || !(ctx = GetWindowDpiAwarenessContext(hwnd))) return GetClientRect(hwnd, rc);
++    prev = SetThreadDpiAwarenessContext(ctx);
++    ret = GetClientRect(hwnd, rc);
++    if (prev) SetThreadDpiAwarenessContext(prev);
++    return ret;
++}
++
+ static void neutron_consumer_present(HWND hwnd)
+ {
+     struct neutron_px_shbuf *sh = neutron_consumer_open(hwnd);
+@@ -266,7 +290,7 @@
+                 p_StretchDIBits = (void *)GetProcAddress(g, "StretchDIBits");
+             }
+         }
+-        GetClientRect(hwnd, &rc);
++        neutron_consumer_client_rect(hwnd, &rc);
+         if (p_SetStretchBltMode) p_SetStretchBltMode(hdc, COLORONCOLOR);
+         if (p_StretchDIBits)
+         {

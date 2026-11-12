@@ -1,0 +1,82 @@
+From: Neutron
+Subject: [PATCH] dxgi: WaitForVBlank never returns before the vblank it computed
+
+Applies after dxvk-dxgi 0005-neutron-vblank-sleep (dxvk 3c6f5083 + 0001..0005, the 11.10-187 dxgi).
+
+What he saw (Topaz Photo 1.7.1, 11.10-187, his KDE Plasma 6 Wayland desktop, 11-11): "The normal sign in route is
+incredibly slow and laggy. It is almost unusable." / "pretty much every clickable interaction is slow".
+
+Mechanism. Topaz is Qt 6.10 (QML, D3D11 RHI). Qt delivers QWindow::requestUpdate -- every QML frame, hover, menu
+and animation tick -- from QDxgiVSyncThread, a TimeCritical thread that loops IDXGIOutput::WaitForVBlank. Qt
+(qtbase 6.10 src/gui/rhi/qdxgivsyncservice.cpp) treats a wait that fails or returns in <= 1 ms as broken: it skips
+the update callback and sleeps msleep(16) (the 16.67 ms interval truncated). 0005 sleeps the emulated wait with one
+NtDelayExecution; Wine times that sleep on the system clock while t2 is a QueryPerformanceCounter time, so it can
+wake a few microseconds before t2. The next WaitForVBlank then targets the SAME boundary and returns in microseconds
+(<= 1 ms): Qt skips the callback and sleeps 16 ms, which lands ~0.67 ms before the next boundary, so the next wait
+is short again. Under Wine's precise Sleep this is stable: no update request is delivered until a random >0.67 ms
+oversleep breaks the cycle. Topaz drew nothing for seconds after clicks; frames came in 13-15 s bursts with up to
+50 s of nothing between them. The old spinning wait (NEUTRON_DXVK_VBLANK_SPIN=1) busy-waits until the counter
+passes t2, so it never returned early -- that is why it hid this, at 40% of a core.
+
+Windows: WaitForVBlank blocks until a vertical blank that happens after the call begins; one vblank is never reported
+twice and a wait never ends before the vblank. The emulated wait now sleeps again until the counter has passed t2.
+
+Not covered: the wait is still an estimate from the mode's refresh rate and the last mode change, not the display's
+real vblank. If Qt's loop gets into the short-wait cycle another way (its callback taking ~16 ms), Wine's precise
+msleep(16) can still hold it there; not seen in any run here.
+
+Lab (his real desktop, 2 screens, 175%, RTX 5070, Topaz on the 60 Hz HDMI screen; lab runtime 11.10-187tp = 187 +
+this dxgi; scripted 24 actions = 6x File menu open/close + hover on/off, 2.5 s apart, frames read from WAYLAND_DEBUG):
+  - 187 (one-sleep wait): 0 frames for 22 of 33 actions (r3) and 19 of 24 (r4); a File click showed its menu after
+    2.9 s (timed screenshots, r3m).
+  - this patch: 24/24 + 24/24 actions drew within 20 ms (mean 9 / 10 ms).
+  - same build, NEUTRON_DXVK_VBLANK_EARLY=1: 21/24 (3 never, 5 at 0.3-2.2 s) and 13/24 (11 never) actions drew.
+  - NEUTRON_DXVK_VBLANK_SPIN=1 on 187: 24/24, mean 10 ms -- but its vblank thread held 40% of a core.
+  - probe vbl.exe (replica of Qt's loop, 6 s per run): this patch 6/6 runs 360 callbacks, 0 short waits;
+    NEUTRON_DXVK_VBLANK_EARLY=1 3/6 runs caught in the cycle (50, 171, 316 short waits; one 2.7 s callback gap).
+  - Topaz at rest on this patch: the vblank thread does not appear in top; the process is ~20% of a core, which is
+    its sign-in slideshow now drawing at 60 Hz (on 187 it mostly did not draw, which is why 0005 measured it lower).
+  - Regression n=1 on 11.10-187tp: see the report (Photoshop 2026, Lightroom Classic).
+
+Kill switch NEUTRON_DXVK_VBLANK_EARLY=1 (one sleep, as 0005). build-external.sh's dxgi_switches must list it.
+
+--- a/src/dxgi/dxgi_output.cpp	2026-11-11 17:01:38.409333118 -0500
++++ b/src/dxgi/dxgi_output.cpp	2026-11-11 17:02:00.695129495 -0500
+@@ -503,16 +503,33 @@
+     static auto s_delay = reinterpret_cast<NtDelayExecutionProc>(reinterpret_cast<void*>(
+       ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtDelayExecution")));
+ 
++    // NEUTRON: never return before the vblank we computed. Wine's NtDelayExecution measures the wait on the
++    // system clock while t2 is a QueryPerformanceCounter time, and it can wake a few microseconds early. The
++    // caller's next WaitForVBlank then lands just before the SAME boundary and returns in microseconds -- one
++    // vblank reported twice, which Windows never does (a wait always ends at a vblank that happened after it
++    // began). Qt 6's QDxgiVSyncThread treats a wait of <= 1 ms as failed: it skips the update callback and sleeps
++    // msleep(16) < 16.67 ms, which lands it ~0.67 ms before the next boundary again, so every later wait is
++    // short too and QWindow::requestUpdate is never delivered (Topaz Photo: clicks drew nothing for seconds).
++    // Sleep again until the counter has passed t2. Kill switch NEUTRON_DXVK_VBLANK_EARLY=1 (one sleep, 187).
++    static const bool s_early = env::getEnvVar("NEUTRON_DXVK_VBLANK_EARLY") == "1";
++
+     auto now = dxvk::high_resolution_clock::now();
+ 
+-    if (t2 > now) {
++    while (t2 > now) {
+       LARGE_INTEGER ticks;
+       ticks.QuadPart = -std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - now).count() / 100);
+ 
+-      if (s_delay)
+-        s_delay(FALSE, &ticks);
+-      else
++      if (!s_delay) {
+         Sleep::sleepUntil(now, t2);
++        break;
++      }
++
++      s_delay(FALSE, &ticks);
++
++      if (s_early)
++        break;
++
++      now = dxvk::high_resolution_clock::now();
+     }
+ 
+     return S_OK;

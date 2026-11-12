@@ -1,0 +1,147 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] d3d9: keep a copy-semantics chain on one surface once it presents a sub-rectangle
+
+His words (Affinity 3.3.3, 11-11): "the UI disappears when you interact with the canvas. The canvas disappears
+when you interact with the UI. The tool buttons on the left don't highlight on hover. This is totally unusable
+currently".
+
+Mechanism. Affinity's UI is WPF: D3D9Ex, SwapEffect COPY, Present with a dirty rectangle. DXVK sends a full
+present to the window's Vulkan surface and a partial one (m_partialCopy) to the window's own bits through GDI
+(PresentImageGDI). Under Wine Wayland those are two different surfaces: the Vulkan client subsurface and the
+window surface. The window's pixels end up split: full frames on one surface, every hover/redraw rectangle on
+the other, and whichever surface is on top hides the other's updates. With the canvas (a D3D11 composition
+chain on a child window) added, winewayland re-places each presenting subsurface just above the parent on
+every present and its z-order mirror puts the toplevel's own client surface below the window surface, so the
+screen flips between "full UI, no canvas" and "canvas, UI reduced to the last dirty rectangles".
+
+Windows. Every present of a copy-semantics chain lands in the window's own bits (one redirection surface);
+child windows' content is composed above it.
+
+Fix. The first time a copy-semantics chain takes the GDI path it stays there: every later present (full or
+partial) goes through the window's DC, the Vulkan surface is dropped (Invalidate) so its last full frame can
+neither cover nor hide the GDI frames, and this first switch copies the whole back buffer (copy semantics keep
+it whole). Null guards for SyncFrameLatency / CheckColorSpaceSupport once the window context is gone.
+Kill switch NEUTRON_D3D9_ONE_SURFACE=0.
+
+Not covered / cost: full presents of such a chain now pay a GDI readback (the partial ones already did). Chains
+that never present partially (games, every Adobe app: 0 "Using GDI" lines in ~130 Adobe app logs (Pr, LrC, PS, AI, AE, Animate)) are untouched.
+Separate, NOT fixed here: (1) the Affinity tool buttons and persona buttons show no hover highlight in ANY arm
+(base, this fix, WPF software rendering), while menu items do highlight and tooltips appear; (2) winewayland's
+per-present place_above in wayland_client_surface_attach_rect (non-NATIVE_STACK branch) still scrambles
+child-vs-parent client subsurfaces for apps with two presenting Vulkan surfaces in one toplevel; the restack
+mirror's order cache never repairs it.
+
+Lab (his real KDE 6.8 Wayland desktop, 175 %, 2 screens, RTX 5070, uinput pointer; scripted 10-step run:
+welcome, new A4, hover tool, away, drag on canvas, Swatches tab, Pixel persona, drag, hover, away):
+  187 base (pfx187 r2, r4wd)          page hidden 6/10 steps, UI gone 4/10, both runs identical
+  182 base (provisioned copy, r10,r12) same 6/4 flip both runs (one more 182 launch crashed at startup)
+  187 + this d3d9 (r6af, r8af)        page + UI at 10/10 steps, both runs
+  same build, =0 (r7ks, r9ks)         flip back (8/10 and 8/10 steps broken)
+  WPF software rendering (r3sw)       10/10 good (control: no D3D9 presents)
+  NEUTRON_NATIVE_STACK=1 (r5ns)       canvas 10/10, UI gone 10/10
+Regression n=1 on his desktop with this d3d9: Photoshop 2026 (PgD-ps2 copy) Home + open recent file; Lightroom
+Classic (Lr46b-182 copy) Library + Develop; both drawn, 0 one-surface lines, 0 GDI-fallback lines.
+---
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 0ed0544c..4a6718ac 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -149,13 +149,16 @@ namespace dxvk {
+       m_displayRefreshRateDirty = true;
+     }
+ 
+-    if (!UpdateWindowCtx())
+-      return D3D_OK;
++    // NEUTRON one-surface: a chain that went to GDI stays there and has no Vulkan surface any more
++    if (!m_gdiOnly) {
++      if (!UpdateWindowCtx())
++        return D3D_OK;
+ 
+-    if (options->deferSurfaceCreation && IsDeviceReset(m_wctx))
+-      m_wctx->presenter->invalidateSurface();
++      if (options->deferSurfaceCreation && IsDeviceReset(m_wctx))
++        m_wctx->presenter->invalidateSurface();
+ 
+-    m_wctx->presenter->setSyncInterval(presentInterval);
++      m_wctx->presenter->setSyncInterval(presentInterval);
++    }
+ 
+     UpdatePresentRegion(pSourceRect, pDestRect);
+     UpdatePresentParameters();
+@@ -181,7 +184,23 @@ namespace dxvk {
+ 
+ #ifdef _WIN32
+     const bool useGDIFallback = m_partialCopy && !SwapWithFrontBuffer();
+-    if (useGDIFallback)
++    if (useGDIFallback && !m_gdiOnly && OneSurfaceEnabled()) {
++      // NEUTRON one-surface (2026-11-11). On Windows a copy-semantics chain's presents all land in the
++      // window's own bits, full or partial. Here a full present goes to the Vulkan surface (under Wine
++      // Wayland a subsurface of the window) and a partial one to the window's GDI bits (a different
++      // Wayland surface), so the window's content is split over two surfaces and whichever is on top
++      // hides the other's updates (Affinity 3: WPF presents dirty rectangles; its UI vanished or its
++      // canvas did, hover highlights never showed). Once a chain presents partially, every later
++      // present goes to the window's bits too; the Vulkan surface is dropped so its last frame cannot
++      // cover them, and this first switch copies the whole back buffer (copy semantics keep it whole).
++      // Kill switch NEUTRON_D3D9_ONE_SURFACE=0.
++      m_gdiOnly = true;
++      Logger::info(str::format("neutron-d3d9-one-surface: window ", m_window, " presents through its own bits from now on"));
++      Invalidate(m_window);
++      m_srcRect = RECT { 0, 0, LONG(m_presentParams.BackBufferWidth), LONG(m_presentParams.BackBufferHeight) };
++      m_dstRect = RECT { 0, 0, LONG(m_swapchainExtent.width), LONG(m_swapchainExtent.height) };
++    }
++    if (useGDIFallback || m_gdiOnly)
+       return PresentImageGDI(m_window);
+ #endif
+ 
+@@ -988,6 +1007,12 @@ namespace dxvk {
+   }
+ 
+ 
++  bool D3D9SwapChainEx::OneSurfaceEnabled() {
++    static const bool on = env::getEnvVar("NEUTRON_D3D9_ONE_SURFACE") != "0";
++    return on;
++  }
++
++
+   bool D3D9SwapChainEx::UpdateWindowCtx() {
+     if (!m_window)
+       return false;
+@@ -1138,6 +1163,8 @@ namespace dxvk {
+ 
+ 
+   void D3D9SwapChainEx::SyncFrameLatency() {
++    if (!m_wctx)  // NEUTRON one-surface: no Vulkan surface (GDI presents)
++      return;
+     // Wait for the sync event so that we respect the maximum frame latency
+     m_wctx->frameLatencySignal->wait(m_wctx->frameId - GetActualFrameLatency());
+   }
+@@ -1415,7 +1442,7 @@ namespace dxvk {
+ 
+   BOOL STDMETHODCALLTYPE D3D9VkExtSwapchain::CheckColorSpaceSupport(
+           VkColorSpaceKHR           ColorSpace) {
+-    return m_swapchain->m_wctx->presenter->supportsColorSpace(ColorSpace);
++    return m_swapchain->m_wctx && m_swapchain->m_wctx->presenter->supportsColorSpace(ColorSpace);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9VkExtSwapchain::SetColorSpace(
+diff --git a/src/d3d9/d3d9_swapchain.h b/src/d3d9/d3d9_swapchain.h
+index 811124d4..a3716354 100644
+--- a/src/d3d9/d3d9_swapchain.h
++++ b/src/d3d9/d3d9_swapchain.h
+@@ -136,6 +136,8 @@ namespace dxvk {
+ 
+     bool UpdateWindowCtx();
+ 
++    static bool OneSurfaceEnabled();
++
+   private:
+ 
+     enum BindingIds : uint32_t {
+@@ -175,6 +177,7 @@ namespace dxvk {
+     bool                      m_displayRefreshRateDirty = true;
+ 
+     bool                      m_warnedAboutGDIFallback = false;
++    bool                      m_gdiOnly = false;  // NEUTRON one-surface
+ 
+     VkColorSpaceKHR           m_colorspace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+ 

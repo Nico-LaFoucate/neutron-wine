@@ -210,6 +210,9 @@ must = {
                                       b"NEUTRON_DXVK_COMPOSITION_PRESENT",    # 0007, 11.10-185
                                       b"NEUTRON_DISABLE_INLINE_COPY_SKIP"],   # 0008, 11.10-185
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd"],
+    # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
+    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
+    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
     "vkd3d-proton/x86_64-windows/d3d12core.dll": [b"NEUTRON_DISABLE_BTW", b"NEUTRON_VKD3D_RT_PROBE",
                                                   b"NEUTRON_VKD3D_SHARED_BUFFERS",    # 0002, 11.10-122
                                                   b"NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR",    # 0003, 11.10-151
@@ -233,11 +236,13 @@ dxgi_never = [b"\xa1\xf6\xd0\xb5\x4e\x7c\x2a\x4d\x9b\x8e\x3f\x5a\x2c\x1d\x0e\x9f
 # ...and no NEUTRON_ switch but the ones a dxvk-dxgi patch declares: 0004 (11.10-183) logs the bridge's PresentBase line
 # once per swap chain, NEUTRON_DXVK_PRESENT_LOG=1 brings back the per-Present line; 0005 (11.10-185) makes WaitForVBlank
 # sleep instead of spin, NEUTRON_DXVK_VBLANK_SPIN=1 brings back the spin.
-dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN"}
+# 0006 (11.10-188) never reports a vblank early or twice.
+dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN",
+                 b"NEUTRON_DXVK_VBLANK_EARLY"}   # 0006 (11.10-188): =1 brings back 0005's single sleep
 home_needles = [home.encode() + b"/", (home + "/").encode("utf-16-le"),
                 home.replace("/", "\\").encode(), home.replace("/", "\\").encode("utf-16-le")]
 # DXVK's version is `git describe --dirty=+`; the hash abbreviation length varies by clone.
-dxvk_ver = {"dxvk": rb"v2\.7\.1-634-g3c6f508[0-9a-f]*\+", "dxvk-dxgi": rb"v2\.7\.1-634-g3c6f508[0-9a-f]*\+", "dxvk-stock": rb"v2\.7\.1-609-g02bcc98[0-9a-f]*"}
+dxvk_ver = {"dxvk": rb"v2\.7\.1-634-g3c6f508[0-9a-f]*\+", "dxvk-dxgi": rb"v2\.7\.1-634-g3c6f508[0-9a-f]*\+", "dxvk-stock": rb"v2\.7\.1-609-g02bcc98[0-9a-f]*\+"}
 files = []
 for rel, s, key, val, dest in rows:
     p = os.path.join(L, rel)
