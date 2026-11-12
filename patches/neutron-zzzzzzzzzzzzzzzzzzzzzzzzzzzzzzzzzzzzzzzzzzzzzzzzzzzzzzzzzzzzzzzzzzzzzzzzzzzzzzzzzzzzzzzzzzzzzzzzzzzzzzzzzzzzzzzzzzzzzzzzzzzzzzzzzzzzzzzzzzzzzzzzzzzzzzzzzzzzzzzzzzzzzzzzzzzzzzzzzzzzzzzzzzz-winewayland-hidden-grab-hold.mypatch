@@ -1,0 +1,248 @@
+winewayland: keep a hidden subsurface mapped while the pointer's grab is on it (panel tab drag in After Effects / Premiere)
+
+What he saw: "The extension pop up has to be dragged by its title bar before you can grab the tab and drag it to the
+panel you want to dock it to. When it's docked, it can be moved to another docking location much easier." / "It
+happens in premiere too".
+
+Mechanism (traced, lab 191, WINEDEBUG=+waylanddrv): AE and Premiere start a panel-tab drag by taking capture on the
+main window and HIDING the floating panel frame (DroverLord, style 96cc0000 ex 180, an owned subsurface here); a
+translucent copy then follows the mouse and the dock zone under it lights up. KWin keeps the implicit grab on the
+surface the button went down on. The hide cleared that surface's role (wl_subsurface destroyed), and KWin then
+reported every motion of the drag on the role-less surface as surface-local 0.00,0.00, which pointer_motion_to_hwnd
+turned into the hidden window's top-left corner. The cursor jumped there and stayed until the release: the copy and
+the highlight never followed the hand, and the drop landed under the panel's old corner -- in the menu bar for a
+freshly opened panel (nothing docks, the panel floats again), on whatever panel lies under that corner once the user
+had moved the window by its title bar (so it "works" after a title-bar move, but docks under the corner, not under
+the hand). A docked tab drags fine because the main window stays mapped. Nothing about window positions is stale:
+before the drag Wine's rect and the on-screen subsurface agree to the pixel.
+
+Windows behavior: there is no implicit grab; hiding a window does not touch the mouse, the capture window keeps
+getting the real position.
+
+Fix: when a window is hidden while the pressed button's grab is on its subsurface, the subsurface keeps its role with
+a fully transparent buffer of its current buffer size and an empty input region until the grab ends (the last
+button's release, or the pointer leaving it); then it loses its role as every hide does. KWin keeps reporting real
+surface-local positions on it, so the existing motion path stays exact (no estimate). Shown again before the release,
+it is reset first and shown the usual way. The hidden frame disappears from the screen at once (lab mid-drag shots).
+
+Not covered: a window with a GPU (client) child surface or an owned subsurface of its own keeps the old behavior (they
+would show through); hidden toplevels and xdg popups keep it too (the compositor places them). Built-in Adobe floating
+panels use the same frame and should behave the same -- not run in the lab. Other compositors untested (mutter may end
+the grab differently). An earlier relative-pointer estimate was dropped: KWin sends no deltas for absolute input
+(tablets; the lab's fake input), measured 0 deltas in a drag.
+
+Lab evidence (desk 3840x2160 @175% + 1920x1080 @200%, LogPixels 168, PgM prefix with Mister Horse extensions,
+fresh-floated panel each run, tab pressed and dragged to the Composition / Program monitor):
+- After Effects 2026, Animation Composer: stock 191 3/3 cursor frozen at (100,100) = the frame's corner, panel
+  floats again; 191 + this, kill switch on (NEUTRON_PTR_HIDDEN_GRAB=0) 2/2 the same; 191 + this 2/2 cursor follows
+  to the drop point, highlight follows, panel docks as a tab where it was dropped.
+- Premiere 2026, Premiere Composer: kill switch 2/2 frozen at (100,100), floats again; 191 + this 4/4 follows, docks
+  in the Program monitor group.
+Kill switch: NEUTRON_PTR_HIDDEN_GRAB=0. Log: neutron-hiddengrab (one line at the hold, one at its end).
+
+--- a/dlls/winewayland.drv/waylanddrv.h	2026-11-12 17:18:10.228615472 -0500
++++ b/dlls/winewayland.drv/waylanddrv.h	2026-11-12 17:49:03.089316407 -0500
+@@ -508,6 +508,7 @@
+      * wayland_surface_clear_role() on every hide, so it cannot distinguish "was drawn, hidden,
+      * re-shown" from "brand new, never painted". This one is never cleared. */
+     BOOL ever_had_content;
++    struct wayland_shm_buffer *hidden_hold;  /* NEUTRON hidden-grab: transparent buffer keeping a hidden, grabbed subsurface mapped */
+     int neutron_diag_buf_w, neutron_diag_buf_h; /* NEUTRON diag: last buffer size logged by neutron-attach */
+     /* NEUTRON maxshort: a 1x1 transparent, click-through subsurface that lets a maximized window SHORTER than the
+      * compositor's configure keep the configured window geometry (wayland_surface_short_filler). */
+@@ -717,6 +718,10 @@
+ BOOL wayland_window_surface_has_role(HWND hwnd);
+ BOOL wayland_window_surface_note_roleless(HWND hwnd);
+ BOOL neutron_gate(const char *name, BOOL dflt);
++/* NEUTRON hidden-grab (window.c): keep the subsurface a pressed button went down on mapped while it is hidden */
++BOOL wayland_pointer_grab_on(HWND hwnd);
++BOOL wayland_surface_hidden_hold(struct wayland_surface *surface);
++void wayland_hidden_grab_end(HWND hwnd, const char *where);
+ BOOL neutron_maxkeep_fix(void);
+ 
+ /**********************************************************************
+--- a/dlls/winewayland.drv/wayland_pointer.c	2026-11-12 17:18:10.230615542 -0500
++++ b/dlls/winewayland.drv/wayland_pointer.c	2026-11-12 17:49:03.090316443 -0500
+@@ -181,6 +181,19 @@
+     }
+ }
+ 
++/* NEUTRON hidden-grab (see window.c, neutron_hidden_hold_wanted): does the compositor's implicit grab of a pressed
++ * button sit on hwnd's surface? Takes pointer->mutex; callers may hold win_data_mutex (the existing lock order). */
++BOOL wayland_pointer_grab_on(HWND hwnd)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    BOOL ret;
++
++    pthread_mutex_lock(&pointer->mutex);
++    ret = hwnd && pointer->focused_hwnd == hwnd && pointer->buttons_down;
++    pthread_mutex_unlock(&pointer->mutex);
++    return ret;
++}
++
+ /* NEUTRON drag-out: also used for the pointer position of a compositor drag over one of our surfaces
+  * (wayland_pointer_dnd_motion), which has no wl_pointer focus and no cursor of ours to sync. */
+ static void pointer_motion_to_hwnd(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy, BOOL cursor_sync)
+@@ -457,6 +470,9 @@
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
++
++    /* NEUTRON hidden-grab: the grab is over; a surface kept mapped for it can now go */
++    wayland_hidden_grab_end(wl_surface_get_user_data(wl_surface), "leave");
+ }
+ 
+ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+@@ -526,6 +542,10 @@
+     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+ 
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
++
++    /* NEUTRON hidden-grab: the last button is up, the implicit grab ends with it */
++    if (state == WL_POINTER_BUTTON_STATE_RELEASED && !wayland_pointer_grab_on(hwnd))
++        wayland_hidden_grab_end(hwnd, "release");
+ }
+ 
+ /* NEUTRON smooth-scroll (GitHub Neutron#31): "Scrolling on the timeline doesn't work on trackpad using two-finger
+--- a/dlls/winewayland.drv/wayland_surface.c	2026-11-12 17:18:10.233615647 -0500
++++ b/dlls/winewayland.drv/wayland_surface.c	2026-11-12 17:49:03.092316513 -0500
+@@ -1235,6 +1235,11 @@
+     /* Ensure no buffer is attached, otherwise future role assignments may fail. */
+     wl_surface_attach(surface->wl_surface, NULL, 0, 0);
+     wl_surface_commit(surface->wl_surface);
++    if (surface->hidden_hold)  /* NEUTRON hidden-grab: the transparent stand-in is no longer attached */
++    {
++        wayland_shm_buffer_unref(surface->hidden_hold);
++        surface->hidden_hold = NULL;
++    }
+ 
+     surface->content_width = 0;
+     surface->content_height = 0;
+@@ -1245,6 +1250,42 @@
+ }
+ 
+ /**********************************************************************
++ *          wayland_surface_hidden_hold
++ *
++ * NEUTRON hidden-grab (see window.c, neutron_hidden_hold_wanted): keep a hidden subsurface that holds the pointer's
++ * implicit grab mapped with a fully transparent buffer of its current buffer size (a viewport source or buffer scale
++ * set for the old contents stays valid) and an empty input region. wayland_surface_clear_role() drops it.
++ */
++BOOL wayland_surface_hidden_hold(struct wayland_surface *surface)
++{
++    struct wayland_shm_buffer *shm_buffer;
++    struct wl_region *region;
++    int width = surface->buffer_width > 0 ? surface->buffer_width : 1;
++    int height = surface->buffer_height > 0 ? surface->buffer_height : 1;
++
++    if ((region = wl_compositor_create_region(process_wayland.wl_compositor)))
++    {
++        wl_surface_set_input_region(surface->wl_surface, region);
++        wl_region_destroy(region);
++    }
++    if (surface->hidden_hold)
++    {
++        wl_surface_commit(surface->wl_surface);
++        return TRUE;
++    }
++    if (!(shm_buffer = wayland_shm_buffer_create(width, height, WL_SHM_FORMAT_ARGB8888))) return FALSE;
++
++    wl_surface_attach(surface->wl_surface, shm_buffer->wl_buffer, 0, 0);
++    wl_surface_damage_buffer(surface->wl_surface, 0, 0, width, height);
++    wl_surface_commit(surface->wl_surface);
++    wl_display_flush(process_wayland.wl_display);
++    surface->hidden_hold = shm_buffer;
++    ERR("neutron-hiddengrab: hwnd=%p hidden while the pressed button's grab is on it: kept mapped, transparent %dx%d, "
++        "until the grab ends -- NEUTRON_PTR_HIDDEN_GRAB\n", surface->hwnd, width, height);
++    return TRUE;
++}
++
++/**********************************************************************
+  *          wayland_surface_attach_shm
+  *
+  * Attaches a SHM buffer to a wayland surface.
+--- a/dlls/winewayland.drv/window.c	2026-11-12 17:18:10.231615577 -0500
++++ b/dlls/winewayland.drv/window.c	2026-11-12 17:49:03.091316478 -0500
+@@ -761,6 +761,63 @@
+     return on;
+ }
+ 
++/* NEUTRON hidden-grab (2026-11-12): a window hidden while a pressed button's grab is on it stays mapped until the release.
++ *
++ * His words: "The extension pop up has to be dragged by its title bar before you can grab the tab and drag it to the
++ * panel you want to dock it to." / "It happens in premiere too". After Effects and Premiere start a panel-tab drag by
++ * taking capture on the main window and HIDING the floating panel frame (an owned popup, a subsurface here); a
++ * translucent copy then follows the mouse and the dock zone under it lights up. The compositor keeps the implicit grab
++ * on the surface the button went down on. Hiding cleared that surface's role, and KWin then reports every motion of
++ * the drag on the role-less surface as surface-local (0,0) (traced, lab 191: every motion of the drag 0.00,0.00), which
++ * we turn into the hidden window's top-left corner: the cursor jumped there and stayed until the release. The copy and
++ * the highlight never followed the hand, and the drop landed under the panel's old corner -- in the menu bar for a
++ * freshly opened panel (nothing docks, the panel floats again), on some panel once the user had moved the window by
++ * its title bar (it docks there, under that corner, wherever the hand is). A docked tab drags fine: the main window
++ * stays mapped.
++ *
++ * Windows has no implicit grab: hiding a window does not touch the mouse, the capture window keeps getting the real
++ * position. So when such a window is hidden while the grab is on its subsurface, the subsurface keeps its role with a
++ * fully transparent buffer (empty input region) until the grab ends -- the last button's release, or the pointer
++ * leaving it -- and only then loses its role as every hide does. The compositor keeps reporting real positions on it.
++ * Shown again before that, it is reset first and shown the usual way. Not covered: a window with a GPU (client)
++ * child surface or an owned subsurface of its own keeps the old behavior (they would show without it); toplevels and
++ * popups too (they are placed by the compositor). Kill switch NEUTRON_PTR_HIDDEN_GRAB=0. */
++static BOOL neutron_hidden_grab_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_PTR_HIDDEN_GRAB", TRUE);
++    return on;
++}
++
++/* caller holds win_data_mutex */
++static BOOL neutron_hidden_hold_wanted(struct wayland_win_data *data, struct wayland_surface *surface)
++{
++    HWND kids[1];
++
++    if (surface->hidden_hold) return TRUE;
++    if (!neutron_hidden_grab_on()) return FALSE;
++    if (surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE || !surface->wl_subsurface) return FALSE;
++    if (!wayland_pointer_grab_on(data->hwnd)) return FALSE;
++    if (data->client_surface && data->client_surface->wl_subsurface) return FALSE;
++    if (wayland_client_subsurfaces_of(surface->wl_surface, kids, 1)) return FALSE;
++    if (wayland_owned_subsurfaces_of(data->hwnd, kids, 1)) return FALSE;
++    return TRUE;
++}
++
++/* the grab on hwnd's surface is over (called on the wayland event thread, without pointer->mutex) */
++void wayland_hidden_grab_end(HWND hwnd, const char *where)
++{
++    struct wayland_win_data *data;
++
++    if (!hwnd || !(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface && data->wayland_surface->hidden_hold)
++    {
++        ERR("neutron-hiddengrab: hwnd=%p grab over at %s; the hidden window's surface goes now\n", hwnd, where);
++        wayland_surface_clear_role(data->wayland_surface);
++    }
++    wayland_win_data_release(data);
++}
++
+ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data,
+                                                     struct wayland_surface *toplevel_surface,
+                                                     struct wayland_surface *owner_surface,
+@@ -835,6 +892,9 @@
+ 
+     if (!(surface = data->wayland_surface) && !(surface = wayland_surface_create(data->hwnd))) return FALSE;
+ 
++    /* NEUTRON hidden-grab: shown again during the grab -- reset first, then show it the usual way */
++    if (surface->hidden_hold && role != WAYLAND_SURFACE_ROLE_NONE) wayland_surface_clear_role(surface);
++
+     wayland_surface_update_input_region(surface, exstyle);
+ 
+     /* win32u shrinks the visible (surface-backed) rect below the full window rect
+@@ -864,6 +924,8 @@
+     switch (role)
+     {
+     case WAYLAND_SURFACE_ROLE_NONE:
++        /* NEUTRON hidden-grab: still mapped (transparent) while the pressed button's grab is on it */
++        if (neutron_hidden_hold_wanted(data, surface) && wayland_surface_hidden_hold(surface)) break;
+         wayland_surface_clear_role(surface);
+         break;
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
