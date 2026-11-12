@@ -1,0 +1,467 @@
+From: Neutron lab (ncdpi) 2026-11-11
+Subject: win32u, server: draw a Per-Monitor v2 window's non-client area at the window's dpi
+
+His words (11-11, Ableton Live 12 on his Cintiq): "I'm noticing the title bar for ableton is oversized on the
+cintiq currently"
+
+Mechanism (SOLID: code, relay trace, ncprobe measurements):
+ 1. Live calls SetProcessDpiAwareness(0), then wraps its UI work in SetThreadDpiAwarenessContext(PMv2), so its
+    windows are created in a Per-Monitor v2 context. The server stored EVERY per-monitor-aware top-level window
+    with the create_window default context, NTUSER_DPI_PER_MONITOR_AWARE (v1), so GetWindowDpiAwarenessContext()
+    never returned Per-Monitor v2 and win32u could not tell which windows Windows scales the non-client area of.
+ 2. DefWindowProc's non-client code (defwnd.c: WM_NCCALCSIZE, caption, caption buttons, frame, hit-testing;
+    menu.c: menu bar height, menu font, popup menus tracked from the bar) used get_system_metrics() and the
+    system NONCLIENTMETRICS, i.e. the system dpi (168 on his machine). On his 96-dpi Cintiq Live's window is at
+    96 dpi but got a 168-dpi caption + menu bar: nc_top 87 px instead of 53.
+
+Windows behavior (Microsoft Learn):
+ - DPI_AWARENESS_CONTEXT, PER_MONITOR_AWARE_V2 (https://learn.microsoft.com/en-us/windows/win32/hidpi/dpi-awareness-context):
+   "Scaling of non-client area - All windows will automatically have their non-client area drawn in a DPI
+   sensitive fashion" and "All NTUSER menus created in Per Monitor v2 contexts will be scaling in a per-monitor
+   fashion".
+ - EnableNonClientDpiScaling (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enablenonclientdpiscaling):
+   for Per-Monitor (v1) windows non-client scaling is not enabled by default; the app must call it per top-level
+   window. So PMv1 windows keep the system-dpi non-client area; system-aware and unaware windows are drawn at the
+   system dpi / 96 and stretched by the system. Those three stay exactly as before.
+ - GetWindowDpiAwarenessContext returns the context the window was created in (PMv2 for a PMv2 window).
+
+Fix:
+ - server/window.c: a per-monitor-aware top-level window keeps its creating thread's context (PMv2 stays PMv2).
+ - sysparams.c: nc_dpi_scope_enter/leave: a per-thread scope holding the window's dpi when the window is
+   Per-Monitor v2 (0 otherwise); nc_metric() = get_system_metrics_for_dpi(index, scope dpi) inside a scope,
+   get_system_metrics() outside one; nc_nonclient_metrics() likewise for SPI_GETNONCLIENTMETRICS.
+ - defwnd.c, menu.c: get_system_metrics() reads through nc_metric(); default_window_proc() and
+   NtUserGetTitleBarInfo() open the scope for their window; caption fonts, menu fonts and the menu character size
+   are taken at the scope dpi; WM_NCCALCSIZE uses the scope dpi for adjust_window_rect().
+
+Not covered:
+ - EnableNonClientDpiScaling is still a stub, so a PMv1 window that calls it is not scaled (Windows would).
+ - No WM_DPICHANGED: this fork does not re-evaluate a window's dpi when the compositor moves it between outputs
+   (window.c "WM_DPICHANGED suppressed"), so after a drag Live keeps the dpi it opened with; content and
+   non-client area stay consistent with each other (the compositor scales both), unlike Windows' re-layout.
+ - Popup menus opened with TrackPopupMenu outside a DefWindowProc scope (app context menus) still use the system
+   dpi; Windows scales those per monitor for PMv2 owners. Non-client scroll bars (scroll.c) unchanged.
+ - Code in defwnd.c/menu.c reached from a message loop nested inside a DefWindowProc call (menu tracking,
+   move/size loop) for ANOTHER window without its own DefWindowProc reads the outer window's dpi.
+ - 32-bit (i386) win32u was not rebuilt in the lab; the source change covers it.
+ - Separate, pre-existing, NOT fixed here: Live opening on the Cintiq gets a Wine window rect OFF every monitor
+   (6722,343) and then no click reaches it (menu or client) until the rect is put on the monitor; its owned
+   Welcome dialog sits on DISPLAY1 and is invisible (ablv 11-11).
+
+Lab evidence (runtime 11.10-187nc = 187ab + this win32u.so x64 + wineserver, his real KDE desktop, DP-1 3840x2160
+@175% = 168 dpi, HDMI-A-1 Cintiq 1920x1080 @100% = 96 dpi):
+ - ncprobe.exe (PMv2/PMv1/SYS/UNAWARE windows with a menu, moved to each monitor), n=1 each arm:
+   fix: PMv2 on the 96-dpi monitor nc_top 49 = caption 26 + menu 19 + frame 4 (GetSystemMetricsForDpi(96));
+   PMv1 83, SYS 83, UNAWARE unchanged. Kill: the PMv2 window reports PMv1 and nc_top 83.
+ - Ableton Live 12, opened on the Cintiq: fix 3/3 (b0, f1, f2): window PMv2, dpi 96, nc_top 53, title bar 26,
+   Wine rect 1920x1048 = KWin frame. Kill 2/2 (k1, k4): reported PMv1, nc_top 87 (his oversized title bar), Wine
+   rect 808x677 inside a 1920x1048 KWin frame. DP-1 control: 90 px at 168 dpi in both arms (b1 fix; k2, k3 kill).
+ - Live interactions on the Cintiq (fix, n=1): Options menu opens under the click with 96-dpi items; restore
+   button; drag by the caption; double-click caption maximizes; drag to DP-1.
+ - Regression n=1 on 187nc: Photoshop 2026 (PMv2) on DP-1 and on the Cintiq (Home, File menu at 96 dpi on the
+   Cintiq); Lightroom Classic (system-aware via the Layers value) on both screens, unchanged.
+
+Kill switch: NEUTRON_NC_WINDOW_DPI=0 (win32u, and the wineserver's environment for the server half).
+---
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -30,6 +30,10 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(win);
+ 
++/* NEUTRON nc-window-dpi: inside a DefWindowProc scope for a Per-Monitor v2 window, the non-client metrics are
++ * the WINDOW's dpi (see nc_dpi_scope_enter in sysparams.c); outside one this is get_system_metrics(). */
++#define get_system_metrics( index ) nc_metric( index )
++
+ 
+ #define DRAG_FILE  0x454c4946
+ 
+@@ -1595,7 +1599,7 @@
+         NONCLIENTMETRICSW nclm;
+         HFONT hFont, hOldFont;
+         nclm.cbSize = sizeof(nclm);
+-        NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &nclm, 0 );
++        nc_nonclient_metrics( &nclm );  /* NEUTRON nc-window-dpi */
+         if (ex_style & WS_EX_TOOLWINDOW)
+             hFont = NtGdiHfontCreate( &nclm.lfSmCaptionFont, sizeof(nclm.lfSmCaptionFont), 0, 0, NULL );
+         else
+@@ -1720,7 +1724,7 @@
+             HFONT new_font;
+             LOGFONTW *lf;
+             nclm.cbSize = sizeof(NONCLIENTMETRICSW);
+-            NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, &nclm, 0 );
++            nc_nonclient_metrics( &nclm );  /* NEUTRON nc-window-dpi */
+             lf = (flags & DC_SMALLCAP) ? &nclm.lfSmCaptionFont : &nclm.lfCaptionFont;
+             new_font = NtGdiHfontCreate( lf, sizeof(*lf), 0, 0, NULL );
+             prev_font = NtGdiSelectFont( hdc, new_font );
+@@ -1968,7 +1972,8 @@
+ 
+     if (!(style & WS_MINIMIZE))
+     {
+-        adjust_window_rect( &rect, style, FALSE, ex_style & ~WS_EX_CLIENTEDGE, get_system_dpi() );
++        adjust_window_rect( &rect, style, FALSE, ex_style & ~WS_EX_CLIENTEDGE,
++                            nc_scope_get_dpi() ? nc_scope_get_dpi() : get_system_dpi() );  /* NEUTRON nc-window-dpi */
+ 
+         win_rect->left   -= rect.left;
+         win_rect->top    -= rect.top;
+@@ -2522,8 +2527,19 @@
+ }
+ 
+ 
++static LRESULT default_window_proc_body( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi );
++
++/* NEUTRON nc-window-dpi: DefWindowProc handles hwnd's non-client area at hwnd's own dpi (PMv2). */
+ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi )
+ {
++    UINT prev = nc_dpi_scope_enter( hwnd );
++    LRESULT result = default_window_proc_body( hwnd, msg, wparam, lparam, ansi );
++    nc_dpi_scope_leave( prev );
++    return result;
++}
++
++static LRESULT default_window_proc_body( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi )
++{
+     LRESULT result = 0;
+ 
+     switch (msg)
+@@ -3216,8 +3232,19 @@
+ /***********************************************************************
+  *           NtUserGetTitleBarInfo   (win32u.@)
+  */
++static BOOL get_title_bar_info( HWND hwnd, TITLEBARINFO *info );
++
++/* NEUTRON nc-window-dpi: report the title bar at the size it is drawn (the window's dpi for PMv2) */
+ BOOL WINAPI NtUserGetTitleBarInfo( HWND hwnd, TITLEBARINFO *info )
+ {
++    UINT prev = nc_dpi_scope_enter( hwnd );
++    BOOL ret = get_title_bar_info( hwnd, info );
++    nc_dpi_scope_leave( prev );
++    return ret;
++}
++
++static BOOL get_title_bar_info( HWND hwnd, TITLEBARINFO *info )
++{
+     DWORD style, ex_style;
+ 
+     TRACE( "(%p %p)\n", hwnd, info );
+--- a/dlls/win32u/menu.c
++++ b/dlls/win32u/menu.c
+@@ -30,6 +30,10 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(menu);
++
++/* NEUTRON nc-window-dpi: inside a DefWindowProc scope for a Per-Monitor v2 window, menu metrics and fonts are
++ * the WINDOW's dpi (see nc_dpi_scope_enter in sysparams.c); outside one this is get_system_metrics(). */
++#define get_system_metrics( index ) nc_metric( index )
+ WINE_DECLARE_DEBUG_CHANNEL(accel);
+ 
+ 
+@@ -1906,11 +1910,73 @@
+     return (i < count);
+ }
+ 
++/* NEUTRON nc-window-dpi: the menu font (and its character size) at a window's dpi, for menus drawn in a
++ * Per-Monitor v2 window's scope. Created once per dpi, like the system-dpi pair below. */
++struct nc_menu_fonts
++{
++    UINT  dpi;
++    HFONT font[2];   /* normal, bold */
++    SIZE  charsize;
++};
++static struct nc_menu_fonts nc_menu_fonts[8];
++static pthread_mutex_t nc_menu_fonts_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static const struct nc_menu_fonts *get_nc_menu_fonts( UINT dpi )
++{
++    struct nc_menu_fonts *ret = NULL;
++    unsigned int i;
++
++    pthread_mutex_lock( &nc_menu_fonts_lock );
++    for (i = 0; i < ARRAY_SIZE(nc_menu_fonts); i++)
++    {
++        if (nc_menu_fonts[i].dpi == dpi) { ret = &nc_menu_fonts[i]; break; }
++        if (!nc_menu_fonts[i].dpi)
++        {
++            NONCLIENTMETRICSW ncm = {.cbSize = sizeof(ncm)};
++            HDC hdc;
++            int height;
++
++            NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, 0, &ncm, 0, dpi );
++            if (!(nc_menu_fonts[i].font[0] = NtGdiHfontCreate( &ncm.lfMenuFont, sizeof(ncm.lfMenuFont), 0, 0, NULL )))
++                break;
++            ncm.lfMenuFont.lfWeight += 300;
++            if (ncm.lfMenuFont.lfWeight > 1000) ncm.lfMenuFont.lfWeight = 1000;
++            nc_menu_fonts[i].font[1] = NtGdiHfontCreate( &ncm.lfMenuFont, sizeof(ncm.lfMenuFont), 0, 0, NULL );
++            if ((hdc = NtGdiCreateCompatibleDC( 0 )))
++            {
++                NtGdiSelectFont( hdc, nc_menu_fonts[i].font[0] );
++                nc_menu_fonts[i].charsize.cx = get_char_dimensions( hdc, NULL, &height );
++                nc_menu_fonts[i].charsize.cy = height;
++                NtGdiDeleteObjectApp( hdc );
++            }
++            nc_menu_fonts[i].dpi = dpi;
++            ret = &nc_menu_fonts[i];
++            break;
++        }
++    }
++    pthread_mutex_unlock( &nc_menu_fonts_lock );
++    return ret;
++}
++
++static SIZE menu_char_size(void)
++{
++    const struct nc_menu_fonts *fonts;
++    UINT dpi = nc_scope_get_dpi();
++
++    if (dpi && (fonts = get_nc_menu_fonts( dpi )) && fonts->charsize.cx) return fonts->charsize;
++    return menucharsize;
++}
++
+ static HFONT get_menu_font( BOOL bold )
+ {
+     static HFONT menu_font, menu_font_bold;
++    const struct nc_menu_fonts *fonts;
++    UINT dpi = nc_scope_get_dpi();
++    HFONT ret;
++
++    if (dpi && (fonts = get_nc_menu_fonts( dpi )) && fonts->font[bold ? 1 : 0]) return fonts->font[bold ? 1 : 0];
+ 
+-    HFONT ret = bold ? menu_font_bold : menu_font;
++    ret = bold ? menu_font_bold : menu_font;
+ 
+     if (!ret)
+     {
+@@ -2019,7 +2085,7 @@
+     NtGdiExtGetObjectW( get_arrow_bitmap(), sizeof(bm), &bm );
+     arrow_bitmap_width = bm.bmWidth;
+ 
+-    if (!menucharsize.cx)
++    if (!menucharsize.cx && !nc_scope_get_dpi())  /* NEUTRON nc-window-dpi: the system-dpi size */
+     {
+         int height;
+         menucharsize.cx = get_char_dimensions( hdc, NULL, &height );
+@@ -2028,6 +2094,7 @@
+          * but it is unlikely an application will depend on that */
+         od_item_height = HIWORD( get_dialog_base_units() );
+     }
++    if (!od_item_height) od_item_height = HIWORD( get_dialog_base_units() );  /* NEUTRON nc-window-dpi */
+ 
+     SetRect( &item->rect, org_x, org_y, org_x, org_y );
+ 
+@@ -2043,7 +2110,7 @@
+         send_message( owner, WM_MEASUREITEM, 0, (LPARAM)&mis );
+         /* Tests reveal that Windows ( Win95 through WinXP) adds twice the average
+          * width of a menufont character to the width of an owner-drawn menu. */
+-        item->rect.right += mis.itemWidth + 2 * menucharsize.cx;
++        item->rect.right += mis.itemWidth + 2 * menu_char_size().cx;
+         if (menu_bar)
+         {
+             /* Under at least win95 you seem to be given a standard
+@@ -2061,7 +2128,7 @@
+     if (item->fType & MF_SEPARATOR)
+     {
+         item->rect.bottom += get_system_metrics( SM_CYMENUSIZE ) / 2;
+-        if (!menu_bar) item->rect.right += arrow_bitmap_width + menucharsize.cx;
++        if (!menu_bar) item->rect.right += arrow_bitmap_width + menu_char_size().cx;
+         return;
+     }
+ 
+@@ -2083,7 +2150,7 @@
+             item_height = size.cy + 2;
+         }
+         if (!(menu->dwStyle & MNS_NOCHECK)) item->rect.right += check_bitmap_width;
+-        item->rect.right += 4 + menucharsize.cx;
++        item->rect.right += 4 + menu_char_size().cx;
+         item->xTab = item->rect.right;
+         item->rect.right += arrow_bitmap_width;
+     }
+@@ -2114,7 +2181,7 @@
+             item->rect.right  += rc.right - rc.left;
+             item_height = max( max( item_height, txt_height ),
+                                get_system_metrics( SM_CYMENU ) - 1 );
+-            item->rect.right +=  2 * menucharsize.cx;
++            item->rect.right +=  2 * menu_char_size().cx;
+         }
+         else
+         {
+@@ -2133,7 +2200,7 @@
+                 item->xTab += txt_width;
+                 txt_height = max( txt_height, h );
+                 /* space for the tab and the short cut */
+-                txt_width += menucharsize.cx + r.right - r.left;
++                txt_width += menu_char_size().cx + r.right - r.left;
+             }
+             else
+             {
+@@ -2142,7 +2209,7 @@
+                 item->xTab += txt_width;
+             }
+             item->rect.right += 2 + txt_width;
+-            item_height = max( item_height, max( txt_height + 2, menucharsize.cy + 4 ));
++            item_height = max( item_height, max( txt_height + 2, menu_char_size().cy + 4 ));
+         }
+         if (prev_font) NtGdiSelectFont( hdc, prev_font );
+     }
+@@ -2715,7 +2782,7 @@
+             if (item->hbmpItem == HBMMENU_CALLBACK)
+                 bmprc.left = 3;
+             else
+-                bmprc.left = item->text ? menucharsize.cx : 0;
++                bmprc.left = item->text ? menu_char_size().cx : 0;
+         }
+         else if (menu->dwStyle & MNS_NOCHECK)
+             bmprc.left = 4;
+@@ -2819,8 +2886,8 @@
+             if (item->hbmpItem)
+                 rect.left += item->bmpsize.cx;
+             if (item->hbmpItem != HBMMENU_CALLBACK)
+-                rect.left += menucharsize.cx;
+-            rect.right -= menucharsize.cx;
++                rect.left += menu_char_size().cx;
++            rect.right -= menu_char_size().cx;
+         }
+ 
+         for (i = 0; item->text[i]; i++)
+@@ -2935,7 +3002,7 @@
+ 
+ static UINT get_scroll_arrow_height( const struct menu *menu )
+ {
+-    return menucharsize.cy + 4;
++    return menu_char_size().cy + 4;
+ }
+ 
+ static void draw_scroll_arrow( HDC hdc, int x, int top, int height, BOOL up, BOOL enabled )
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3424,6 +3424,72 @@
+     return system_dpi;
+ }
+ 
++/* NEUTRON nc-window-dpi (2026-11-11): the system-drawn non-client area (caption, caption buttons, menu bar,
++ * frame) of a Per-Monitor v2 window follows the WINDOW's dpi, not the system dpi. Microsoft Learn,
++ * DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: "Scaling of non-client area - All windows will automatically have
++ * their non-client area drawn in a DPI sensitive fashion" and "All NTUSER menus created in Per Monitor v2
++ * contexts will be scaling in a per-monitor fashion". Per-Monitor v1 windows are not scaled (unless they call
++ * EnableNonClientDpiScaling, still a stub here), system-aware and unaware windows keep the system dpi / 96.
++ * Ableton Live 12 (PMv2) on a 96-dpi monitor with a 168-dpi system dpi had a 168-dpi caption + menu bar.
++ * DefWindowProc opens a scope for the window it handles; the non-client code in defwnd.c and menu.c reads its
++ * metrics and fonts through nc_metric() / nc_nonclient_metrics(), which use the scope's dpi. Kill switch
++ * NEUTRON_NC_WINDOW_DPI=0. */
++static __thread UINT nc_scope_dpi;  /* 0 = no scope: system metrics as before */
++
++static BOOL neutron_nc_window_dpi(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_NC_WINDOW_DPI" );
++        on = !(e && e[0] == '0');
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_NC_WINDOW_DPI = 0 (environment)\n" );
++    }
++    return on;
++}
++
++/* the dpi Windows draws hwnd's non-client area at, or 0 for "the system metrics" (unchanged behavior) */
++static UINT nc_dpi_for_window( HWND hwnd )
++{
++    UINT context, dpi;
++
++    if (!hwnd || !neutron_nc_window_dpi()) return 0;
++    context = get_window_dpi_awareness_context( hwnd );
++    if (!NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( context ) || NTUSER_DPI_CONTEXT_GET_VERSION( context ) < 2) return 0;
++    if (!(dpi = get_dpi_for_window( hwnd ))) return 0;
++    return dpi;
++}
++
++UINT nc_dpi_scope_enter( HWND hwnd )
++{
++    UINT prev = nc_scope_dpi;
++    nc_scope_dpi = nc_dpi_for_window( hwnd );
++    return prev;
++}
++
++void nc_dpi_scope_leave( UINT prev )
++{
++    nc_scope_dpi = prev;
++}
++
++UINT nc_scope_get_dpi(void)
++{
++    return nc_scope_dpi;
++}
++
++int nc_metric( int index )
++{
++    if (nc_scope_dpi) return get_system_metrics_for_dpi( index, nc_scope_dpi );
++    return get_system_metrics( index );
++}
++
++BOOL nc_nonclient_metrics( NONCLIENTMETRICSW *ncm )
++{
++    if (nc_scope_dpi)
++        return NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, 0, ncm, 0, nc_scope_dpi );
++    return NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, 0, ncm, 0 );
++}
++
+ /* keep in sync with user32 */
+ UINT set_thread_dpi_awareness_context( UINT context )
+ {
+@@ -7460,7 +7526,7 @@
+     }
+ }
+ 
+-static int get_system_metrics_for_dpi( int index, unsigned int dpi )
++int get_system_metrics_for_dpi( int index, unsigned int dpi )
+ {
+     NONCLIENTMETRICSW ncm;
+     ICONMETRICSW im;
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -199,6 +199,13 @@
+ extern HPEN get_sys_color_pen( unsigned int index );
+ extern UINT get_system_dpi(void);
+ extern int get_system_metrics( int index );
++extern int get_system_metrics_for_dpi( int index, unsigned int dpi );
++extern UINT nc_dpi_scope_enter( HWND hwnd );
++extern void nc_dpi_scope_leave( UINT prev );
++extern UINT nc_scope_get_dpi(void);
++extern int nc_metric( int index );
++struct tagNONCLIENTMETRICSW;
++extern BOOL nc_nonclient_metrics( struct tagNONCLIENTMETRICSW *ncm );
+ extern UINT get_thread_dpi(void);
+ extern UINT set_thread_dpi_awareness_context( UINT context );
+ extern UINT get_thread_dpi_awareness_context(void);
+--- a/server/window.c
++++ b/server/window.c
+@@ -2380,6 +2380,21 @@
+ }
+ 
+ 
++/* NEUTRON nc-window-dpi (2026-11-11): a per-monitor-aware top-level window took the default PMv1 context here,
++ * so GetWindowDpiAwarenessContext() never returned Per-Monitor v2 for a window created in a PMv2 context, as
++ * it does on Windows, and win32u could not tell which windows Windows scales the non-client area of. Keep the
++ * creating thread's context. Kill switch NEUTRON_NC_WINDOW_DPI=0 (read from the wineserver's environment). */
++static int neutron_window_keeps_pmv2(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_NC_WINDOW_DPI" );
++        on = !(e && e[0] == '0');
++    }
++    return on;
++}
++
+ /* create a window */
+ DECL_HANDLER(create_window)
+ {
+@@ -2423,6 +2438,8 @@
+         dpi_context = parent->shared->dpi_context;
+     else if (!parent || !NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( req->dpi_context ))
+         dpi_context = req->dpi_context;
++    else if (neutron_window_keeps_pmv2())
++        dpi_context = req->dpi_context;  /* NEUTRON nc-window-dpi: keep Per-Monitor v2 */
+     else
+         dpi_context = win->shared->dpi_context;
+ 
