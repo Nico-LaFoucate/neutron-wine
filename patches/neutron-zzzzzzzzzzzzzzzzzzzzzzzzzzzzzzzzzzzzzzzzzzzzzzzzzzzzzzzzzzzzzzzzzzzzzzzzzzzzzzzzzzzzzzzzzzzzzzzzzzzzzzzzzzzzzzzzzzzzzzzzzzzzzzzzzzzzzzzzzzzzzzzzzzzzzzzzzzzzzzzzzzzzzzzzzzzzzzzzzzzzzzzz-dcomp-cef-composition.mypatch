@@ -1,0 +1,253 @@
+From: Neutron lab (mh5)
+Subject: [PATCH] dcomp: Bind a composition chain to its committed window, and deliver flat presented frames.
+
+What he saw (outside PR Nico-LaFoucate/neutron-wine#4, Mister Horse): "Every item in Animation Composer / Premiere
+Composer stays at 'Loading preview'". The PR's fix was a CEP-only Chromium switch; this fixes the cause in our bridge.
+Second symptom found on the way: After Effects' Animation Composer panel showed nothing on screen (an empty dark panel,
+or a stale white rectangle) while its page rendered (CDP: "You have been logged out / Log In").
+
+Mechanism 1 (commit-rehome; SOLID, A/B below): CEPHtmlEngine (CEF 99) sees dcomp.dll and starts on DirectComposition.
+The CLI's DXVK confs deny it composition chains ([CEPHtmlEngine.exe] enableDummyCompositionSwapchain = False, the 08-04
+Animate fix), so its first CreateSwapChainForComposition is E_NOTIMPL -> "Failed to make current" -> GPU context lost ->
+Chromium blocks WebGL for every domain for 10 s -> previews never start. Allowing the chains (conf True) removes the loss
+but the panels went blank, which is why the 08-04 override exists: Chromium Presents its first frame BEFORE SetContent +
+Commit, so dcomp_register_external's null-hwnd fallback registered the chain against pending_hwnd = DXVK's hidden
+DXVKDUMMYWINDOW. The commit then registered the same chain for the real window (Intermediate D3D Window -> PlugPlug host),
+but mark_present_for_swapchain stops at the FIRST identity match -- the dummy binding -- so the committed window never got
+a blit: one frame, then nothing ("calls=43 blits=1 skips=42", the 08-27 Premiere signature). At commit, the chain's
+pre-commit fallback bindings are now dropped (presentation.fallback, drop_fallback_presentations).
+
+Mechanism 2 (uniform-frames; SOLID, A/B below): the cross-process delivery dropped every frame whose 40x40 sample
+differed from its first pixel at < 2 points -- a filter for the never-drawn buffer a flip chain rotates in, written when
+the bridge read buffer 0. Since 11-03 the bridge reads the buffer the app presented (neutron_presented_buffer). The
+Animation Composer page is #1d1d1d with small centered text over 3783x1943: 0 of 1600 points differ, so every frame was
+dropped (composition) or the panel kept its first frame (windowed). Frames read from the presented buffer (index != 0,
+or a single-buffer chain) are now always delivered; the filter stays where the bridge may read an unpresented buffer
+(FLIP_DISCARD at buffer 0, multi-buffer bitblt chains).
+
+Windows behavior: DWM shows a composition chain only through the visual it is the content of, in the window its target
+was created for, from the commit on; it shows every presented frame, flat or not (Microsoft Learn: DirectComposition
+"Basic concepts" / IDCompositionDevice::Commit; "DXGI flip model"). Chromium on Windows keeps DirectComposition and never
+loses its context at startup. With this patch the CLI's [CEPHtmlEngine.exe] = False sections can go (separate CLI diff).
+
+Not covered: previews themselves need his Mister Horse sign-in (both panels stop at "logged out" / "Notifications folder
+missing" without it) -- WebGL availability is measured instead. FLIP_DISCARD chains read at buffer 0 and multi-buffer
+bitblt chains keep the flat-frame filter. One unexplained lab event: Premiere's main thread exited during startup once in
+a kill-switch-off arm (11:52 AM, before any panel opened; n=1, the rerun and 7 other Premiere starts were clean).
+
+Lab evidence (runtime 11.10-188pa = 188 + this dcomp, both arches; pristine rebuild == 188's dcomp except PE timestamp and
+checksum; prefix PgM-mh5-a = reflink of PgM-mh4-a, 2026-11-12, AM/PM local). Panel metric = screen pixels differing from
+the panel background (blank = 0). wgpoll = new canvas getContext webgl2/webgl every 200 ms over CDP for 15 s.
+- After Effects, AC panel (maximized floating panel), composition allowed for CEF:
+  fix on (F2, F3): panel draws (3461, 3461), CEF context-lost lines 0/0, WebGL never blocked 2/2, directComposition=true.
+  NEUTRON_DCOMP_COMMIT_REHOME=0 (K2, K3): panel blank (0, 0), gate "blits=1 skips=41" 2/2.
+- After Effects, shipped conf (composition denied): fix on (base3, base4): panel draws (3461, 3461) but context lost and
+  WebGL blocked ~10 s 2/2; NEUTRON_DCOMP_UNIFORM_FRAMES=0 (U3, U4): stale first frame (white rectangle) 2/2.
+- Premiere 2026, Premiere Composer panel, composition allowed: fix on (F1, F2): panel draws, context-lost 0/0, no WebGL
+  block 2/2; Captioneer also draws and Premiere stays responsive (F1). REHOME=0 (K1, K2): panel blank 2/2, last gate
+  window "calls=43 blits=1 skips=42". Shipped conf (base1, base2): draws, WebGL blocked ~10 s 2/2 (context-lost 7, 3 lines).
+- Animate 2024 (the 08-04 case), New Document dialog, composition allowed: fix on (F1, F2) draws (+ workspace and canvas
+  in F1); REHOME=0 (K1, K2) dialog blank 2/2. Shipped conf (base1, base2): draws 2/2.
+- Photoshop 2026 Home + its web sign-in dialog (PgM-mh5-ps): stock 188 (S1, S2) and 188pa (X1, X2) draw the same; the
+  only differences between screenshots are the dialog's random background photo (also between S1 and S2).
+
+Kill switches: NEUTRON_DCOMP_COMMIT_REHOME=0 (keep pre-commit fallback bindings, as before), NEUTRON_DCOMP_UNIFORM_FRAMES=0
+(filter flat frames everywhere, as before). Both default on; each logs "neutron-gateresolved: ... = N" once.
+---
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -137,6 +137,8 @@
+     LONG   last_client_w, last_client_h; /* NEUTRON: pause blits while the target is mid-resize */
+     BOOL   hwnd_direct; /* NEUTRON: a chain made for this very window (patch 150): copied only while children
+                          * sit over it (neutron_children_over_chain) */
++    BOOL   fallback; /* NEUTRON commit-rehome: registered by dcomp_register_external's null-hwnd fallback (a
++                      * composition chain that presented before any commit named its window) */
+ };
+ 
+ /* NEUTRON children-over-chain (2026-11-07): winewayland marks a window __wine_dcomp_below while visible child
+@@ -712,6 +714,27 @@
+     return dd;
+ }
+ 
++/* NEUTRON uniform-frames (2026-11-12): the cross-process delivery below drops a frame whose 40x40 sample is (nearly)
++ * one flat color. That filter was written when the bridge read buffer 0, which on a flip-model chain is the freshly
++ * rotated, never-drawn back buffer ("blank flip rotation"). Since 11-03 it reads the buffer the app PRESENTED
++ * (neutron_presented_buffer); a flat presented frame is then the page itself, and DWM shows it. Mister Horse's
++ * Animation Composer panel in After Effects ("You have been logged out", small centered text on #1d1d1d across a
++ * 3783x1943 panel) samples 0 differing points: every frame was dropped and the panel stayed empty (or kept a stale
++ * first frame). Deliver every frame read from the presented buffer; the filter stays only where the bridge may still
++ * read a buffer that was not the one presented (a FLIP_DISCARD chain read at buffer 0, a multi-buffer bitblt chain).
++ * Kill switch NEUTRON_DCOMP_UNIFORM_FRAMES=0 (filter every frame, as before). */
++static int neutron_uniform_frames(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        char b[8];
++        v = (GetEnvironmentVariableA("NEUTRON_DCOMP_UNIFORM_FRAMES", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        ERR("neutron-gateresolved: NEUTRON_DCOMP_UNIFORM_FRAMES = %d\n", v);
++    }
++    return v;
++}
++
+ static void blit_swapchain_to_hwnd(struct presentation *p)
+ {
+     /* NEUTRON DIAG: log entry once per (hwnd,cross_proc) — proves whether blit is
+@@ -753,6 +776,7 @@
+      * path below. Keying the skip on direct_sh alone silently dropped those frames. */
+     BOOL direct_used = FALSE;
+     struct neutron_px_shbuf *direct_sh = NULL;
++    int min_dd = 2; /* NEUTRON uniform-frames: 0 = deliver flat frames too (read from the presented buffer) */
+ 
+     n = InterlockedIncrement(&diag_n);
+     diag = (n % 120 == 1);
+@@ -832,7 +856,10 @@
+                 DXGI_SWAP_CHAIN_DESC scd;
+                 UINT index = 0;
+                 if (SUCCEEDED(IDXGISwapChain_GetDesc(swapchain, &scd)))
++                {
+                     index = neutron_presented_buffer(&scd);
++                    if ((index || scd.BufferCount <= 1) && neutron_uniform_frames()) min_dd = 0;
++                }
+                 d3d_t0 = neutron_qpc_ms();
+                 hr = IDXGISwapChain_GetBuffer(swapchain, index, &IID_ID3D11Texture2D, (void **)&backbuffer);
+             }
+@@ -898,7 +925,7 @@
+                                 {
+                                     dd = neutron_px_variation(map.pData, map.RowPitch,
+                                                               desc.Width, desc.Height);
+-                                    if (dd >= 2)
++                                    if (dd >= min_dd)
+                                     {
+                                         BYTE *slot = (BYTE *)direct_sh->pixels
+                                                 + (direct_sh->active ? 0 : NEUTRON_PX_SLOT);
+@@ -918,7 +945,7 @@
+                                     copy_ok = FALSE;
+                                 }
+                                 __ENDTRY
+-                                if (copy_ok && dd >= 2)
++                                if (copy_ok && dd >= min_dd)
+                                 {
+                                     direct_sh->width = desc.Width;
+                                     direct_sh->height = desc.Height;
+@@ -1118,7 +1145,7 @@
+                  * which stuck the panel on the busier Welcome frame. dd>=2 = proven working (captions on a
+                  * clip). NOTE: with --disable-direct-composition the ForHwnd swapchain does not do the blank
+                  * flip-rotations the composition path did, so a low threshold is safe here. */
+-                if (dd >= 2)
++                if (dd >= min_dd)
+                 {
+                     sh->width = desc.Width;
+                     sh->height = desc.Height;
+@@ -1767,13 +1794,76 @@
+     }
+ }
+ 
++/* NEUTRON commit-rehome (2026-11-12): a composition swap chain is shown on Windows only through the visual it is
++ * the content of, in the window that visual's target was created for -- nothing reaches the screen before the
++ * commit, and after it the chain belongs to that window. Chromium (CEF 99 in CEPHtmlEngine, WebView2) presents its
++ * first frame BEFORE SetContent + Commit, so dcomp_register_external's null-hwnd fallback had already registered
++ * the chain against the pending hwnd -- for DXVK's dummy composition chain that is DXVK's own hidden 320x240
++ * DXVKDUMMYWINDOW. That binding sat first in the list, so every later Present marked IT (mark_present_for_swapchain
++ * stops at the first match) and the committed window's registration never got a blit: one frame, then nothing
++ * ("calls=43 blits=1 skips=42"), the panel blank. At commit, drop such pre-commit fallback bindings of the same
++ * chain. Kill switch NEUTRON_DCOMP_COMMIT_REHOME=0. */
++static void *swapchain_identity(IUnknown *swapchain);
++
++static int neutron_commit_rehome(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        char b[8];
++        v = (GetEnvironmentVariableA("NEUTRON_DCOMP_COMMIT_REHOME", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        ERR("neutron-gateresolved: NEUTRON_DCOMP_COMMIT_REHOME = %d\n", v);
++    }
++    return v;
++}
++
++static void drop_fallback_presentations(IUnknown *content, HWND hwnd)
++{
++    struct presentation *p, *next;
++    struct list removed = LIST_INIT(removed);
++    void *want;
++
++    if (!neutron_commit_rehome() || !(want = swapchain_identity(content)))
++        return;
++    InitOnceExecuteOnce(&presentations_once, presentations_init, NULL, NULL);
++
++    EnterCriticalSection(&blit_cs);
++    EnterCriticalSection(&presentations_cs);
++    LIST_FOR_EACH_ENTRY_SAFE(p, next, &presentations, struct presentation, entry)
++    {
++        if (p->fallback && p->hwnd != hwnd && p->swapchain
++                && swapchain_identity((IUnknown *)p->swapchain) == want)
++        {
++            ERR("neutron-rehome: chain %p committed to hwnd %p; dropped its pre-commit binding to hwnd %p\n",
++                content, hwnd, p->hwnd);
++            list_remove(&p->entry);
++            list_add_tail(&removed, &p->entry);
++        }
++    }
++    LeaveCriticalSection(&presentations_cs);
++    LeaveCriticalSection(&blit_cs);
++
++    /* final releases off the lock, as in unregister_presentations_for_hwnd */
++    LIST_FOR_EACH_ENTRY_SAFE(p, next, &removed, struct presentation, entry)
++    {
++        list_remove(&p->entry);
++        release_swapchain_async(p->swapchain, p->staging);
++        if (p->px_view) UnmapViewOfFile(p->px_view);
++        if (p->px_map) CloseHandle(p->px_map);
++        free(p);
++    }
++}
++
+ /* Walk a visual subtree and register any swapchain content against hwnd. */
+ static void visual_register(struct composition_visual *visual, HWND hwnd)
+ {
+     struct composition_visual *child;
+ 
+     if (visual->content)
++    {
++        drop_fallback_presentations(visual->content, hwnd);
+         register_presentation(hwnd, visual->content);
++    }
+ 
+     LIST_FOR_EACH_ENTRY(child, &visual->children, struct composition_visual, entry)
+         visual_register(child, hwnd);
+@@ -2633,6 +2723,8 @@
+ 
+ void dcomp_register_external(HWND hwnd, IUnknown *swapchain)
+ {
++    BOOL fell_back = FALSE;
++
+     /* gluon-register-fallback: composition swapchains present with m_window == 0.
+      * Fall back to the pending hwnd (set by the surface factory) so the blit
+      * worker presents to the correct window (UXP composition panels / program monitor). */
+@@ -2646,6 +2738,7 @@
+         hwnd = pending_hwnd;
+         ERR("gluon-register-fallback: null hwnd -> using pending_hwnd %p for swapchain %p\n",
+             hwnd, swapchain);
++        fell_back = TRUE;
+     }
+     /* NEUTRON M4: this runs on EVERY Present -- the QI+GetDesc+ERR here was per-present
+      * overhead (part of the register storm). Log only ONCE per hwnd, gated on diag. */
+@@ -2670,6 +2763,17 @@
+     }
+     TRACE("%p, %p.\n", hwnd, swapchain);
+     register_presentation(hwnd, swapchain);
++    /* NEUTRON commit-rehome: a fallback binding is provisional until a commit names the chain's window
++     * (drop_fallback_presentations) */
++    if (fell_back && hwnd && neutron_commit_rehome())
++    {
++        struct presentation *p;
++
++        EnterCriticalSection(&presentations_cs);
++        LIST_FOR_EACH_ENTRY(p, &presentations, struct presentation, entry)
++            if (p->hwnd == hwnd) { p->fallback = TRUE; break; }
++        LeaveCriticalSection(&presentations_cs);
++    }
+ }
+ 
+ HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, void **device)
