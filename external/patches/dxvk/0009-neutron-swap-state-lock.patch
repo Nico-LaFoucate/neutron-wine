@@ -1,0 +1,46 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] neutron: d3d11: lock the immediate context in SwapDeviceContextState
+
+What he saw (11.10-189): "It crashed again while installing." Mister Horse Product Manager (JUCE 8, Direct2D ->
+Wine d2d1 -> DXVK d3d11), "Install All": 4 of 4 runs failed (1 freeze, 3 crashes).
+
+Mechanism. Every crash is the main thread inside D3D11ImmediateContext::SwapDeviceContextState (called by Wine's
+d2d1: d2d_device_context_draw / d2d_device_context_release_state) -> RestoreCommandListState -> BindShader /
+BindShaderResource -> EmitCs -> m_csChunk->push() with m_csChunk (D3D11CommonContext +0x6008) NULL: read of 0x8 =
+DxvkCsChunk::m_commandOffset. SwapDeviceContextState is the one state-changing immediate-context entry point that
+does not take LockContext(). Our dcomp bridge's readback thread (blit_swapchain_to_hwnd) turns on
+ID3D10Multithread protection and calls CopyResource + Map(READ) on the same immediate context from its own thread;
+those EmitCs / FlushCsChunk, which move m_csChunk out before the next chunk is allocated. The swap, unlocked, runs
+straight through that window.
+
+Windows behavior: with multithread protection on, every ID3D11DeviceContext method is serialized on the device lock.
+
+Fix: take the context lock (D3D10DeviceLock = LockContext()) for the whole swap, like every other entry point.
+Kill switch NEUTRON_DXVK_SWAPSTATE_UNLOCKED=1 (the old unlocked swap).
+
+Not covered: the freeze (main thread spinning in RecursiveSpinlock::lock) is INFERRED to be the same race corrupting
+the CS stream so the readback's Map never returns while it holds the lock; no dump of it.
+
+Lab (agent mh9, runtime 11.10-189, probe d2dcomp3.exe: D2D on two device contexts + a per-frame context, composition
+chain read back by the dcomp bridge, 45 s runs under load on 8 CPUs): 189's d3d11 5/19 failed, this fix 0/27, this fix
+with NEUTRON_DXVK_SWAPSTATE_UNLOCKED=1 7/19 (Fisher one-sided p=0.0009). Crashes seen on the main thread (his dumps'
+SwapDeviceContextState+0xd1 path), the bridge thread (CopyImage <- CopyResource) and the CS thread. His prefix: 5 failures
+while lab load ran, 0/4 runs after it stopped (timing-dependent).
+---
+--- a/src/d3d11/d3d11_context_imm.cpp	2026-11-12 13:50:01.491138534 -0500
++++ b/src/d3d11/d3d11_context_imm.cpp	2026-11-12 13:50:01.508550187 -0500
+@@ -771,6 +771,14 @@
+     if (!pState)
+       return;
+ 
++    // NEUTRON: take the context lock like every other immediate-context entry point. Without it a
++    // thread inside the context under ID3D10Multithread (our dcomp bridge's readback: CopyResource,
++    // Map) can be between moving m_csChunk out and allocating the next one while Wine's d2d1 swaps
++    // its state in or out here, and RestoreCommandListState's first EmitCs reads a null chunk.
++    // Kill switch NEUTRON_DXVK_SWAPSTATE_UNLOCKED=1 (the old unlocked swap).
++    static const bool unlocked = env::getEnvVar("NEUTRON_DXVK_SWAPSTATE_UNLOCKED") == "1";
++    D3D10DeviceLock lock = unlocked ? D3D10DeviceLock() : LockContext();
++
+     // Clear dirty tracking here since all context state will be
+     // re-applied anyway when the context state is swapped in again.
+     ResetDirtyTracking();

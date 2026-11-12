@@ -208,7 +208,8 @@ rows.append(("neutron/x86_64-unix/amfrt64.dll", "amfrt64", "amfrt64", "native", 
 must = {
     "dxvk/x86_64-windows/d3d11.dll": [b"NEUTRON_GDI_PRESENT", b"NEUTRON_DXVK_EXPORT_TEXTURES",
                                       b"NEUTRON_DXVK_COMPOSITION_PRESENT",    # 0007, 11.10-185
-                                      b"NEUTRON_DISABLE_INLINE_COPY_SKIP"],   # 0008, 11.10-185
+                                      b"NEUTRON_DISABLE_INLINE_COPY_SKIP",    # 0008, 11.10-185
+                                      b"NEUTRON_DXVK_SWAPSTATE_UNLOCKED"],    # 0009, 11.10-190
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd"],
     # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
     "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
