@@ -1667,6 +1667,14 @@ Kill switch: NEUTRON_DCOMP_FLIP_DISCARD_BUF0=0. Lab: team dcomplog. Lab candidat
 Kill switch: NEUTRON_TRANSACT_PENDING=0. Lab: smoke183 2/2. Lab candidate 11.10-185rc (team integ185): program smoke 15/15, Adobe 9 apps vs 182 no regression.
 ### patch 147 — `…z×147-uah-menu-measure` (Ableton Live opens with no title bar and no menu bar) — his C201 (11-06, beta-2 candidate) — SHIPPED in 11.10-187 (via 185, never published)
 Kill switch: NEUTRON_UAH_MENU=0. Lab: smoke183 2/2, 185rc 2/2. Lab candidate 11.10-185rc (team integ185): program smoke 15/15, Adobe 9 apps vs 182 no regression.
+### patch 189 — `…z×189-d2d1-tessfail-keepstate` (Premiere "Direct2D Drawbot error": D2DERR_WRONG_STATE from GetBounds on a closed path whose draw-time tessellation failed) — his C263/C266 (11-12) — IN TEST 11.10-193
+Kill switch NEUTRON_D2D_TESSFAIL_KEEPSTATE=0. Lab db1 (192s, injected failure): 0/0 vs 3/3 errors; LrC histogram curves 2/2 = stock. His prefix on 193: Events panel clean. Not covered: Wine still can't triangulate Premiere's narrow pills (bounding-box clip); a pill with width == radius hangs with the stencil on (open).
+### patch 188 — `…z×188-win32u-owner-band-below` (Mister Horse PM dialogs ignored clicks: main window stayed topmost via a hidden owned IME window) — his C263/C266 (11-12) — IN TEST 11.10-193
+Kill switch NEUTRON_OWNER_BAND_BELOW=0. Windows: owned windows leave the topmost band with their owner (SetWindowPos docs). Lab dc1 (192c) 3/3 vs 3/3; patch-141 probe + PS Preferences unchanged. His prefix on 193: clicks work.
+### patch 187 — `…z×187-winewayland-hidden-grab-hold` (floating Adobe panel tab drag froze at the hidden frame's corner) — his C262 (11-12) — IN TEST 11.10-192/193
+Kill switch NEUTRON_PTR_HIDDEN_GRAB=0. Lab mh10 (191d): AE 2/2, Pr 4/4 dock vs 2/2 + 2/2 frozen. His prefix on 192: docks first try in AE + Pr; he confirmed the hide-on-drag matches Windows.
+### patch 186 — `…z×186-kernelbase-readdirectorychangesexw` (newer Mister Horse plugins: AE/Pr abort on start, unimplemented ReadDirectoryChangesExW) — his C261 (11-12) — IN TEST 11.10-191+
+Contributor's patch from PR neutron-wine#4 (@Tutuzaooo), unchanged; no kill switch (an export). His prefix on 191: AE starts, previews load.
 ### patch 184 — `…z×184-dcomp-cef-composition` (Mister Horse panels: CEF composition chain bound to DXVK's dummy window; flat frames dropped) — his C258/C259 (11-12) — IN TEST 11.10-189/190
 Kill switches: NEUTRON_DCOMP_COMMIT_REHOME=0, NEUTRON_DCOMP_UNIFORM_FRAMES=0. Lab mh5 (188pa): AE AC panel, Pr PC panel, Animate New Document draw 2/2 each, blank 2/2 with the switch; no context loss, no 10 s WebGL block. CLI side: launch lets CEPHtmlEngine use composition chains (NEUTRON_CEF_COMPOSITION=0).
 ### patch 185 — `…z×185-w6432dir-registry` (Adobe UPIA: "Failed to fetch common uxp Install path") — his C258/C259 (11-12) — IN TEST 11.10-189/190
