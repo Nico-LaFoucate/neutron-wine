@@ -1,0 +1,141 @@
+win32u: a window leaving the topmost band takes its owned windows below it along (Mister Horse dialogs ignored clicks)
+
+What he saw: in the Mister Horse Product Manager (JUCE 8) on his daily prefix, runtime 11.10-189+, the "uninstall ...?"
+confirmation dialog: "dialog clicks didn't work" (Enter works). PR Nico-LaFoucate/neutron-wine#4 measured the state: the
+main window WS_EX_TOPMOST (ex 0x40108), the dialog not (0x40100); the compositor shows the dialog in front, Wine's z-order
+keeps the main window above it, WindowFromPoint over the dialog answers the main window and JUCE
+(ComponentPeer::contains) drops every mouse event there.
+
+Why the main window is topmost: the Product Manager brings its main window forward at startup with
+SetWindowPos(HWND_TOPMOST); SetForegroundWindow; SetWindowPos(HWND_NOTOPMOST) (+win trace). The HWND_NOTOPMOST call
+did not take it out of the topmost band. imm32 hands a thread's "Default IME" windows to the window being activated
+(SetWindowLongPtr GWLP_HWNDPARENT, no restack), so the main window owns two hidden IME windows that lie BELOW it.
+neutron_swp_owner_topmost (owner-topmost, 11.10-182) counts only owned windows above the owner, found none, and the
+call fell through to the upstream swp_owner_popups chain: it moves the owned windows first, and for the second one
+the nested call's keep-above-the-owner step saw the owner still topmost and turned it into HWND_TOPMOST; the owner
+was then linked below that topmost window it owns, and the server (link_window) kept it topmost. The main window
+stayed WS_EX_TOPMOST for the whole session, so every later dialog that is unowned and not topmost lay under it in
+Wine's z-order while the compositor showed it in front. (A misterhorsepm:// link forwarded to the running copy does
+the same toggle again; by then the IME window is topmost above the owner, the owner-topmost path handles it and the
+flag clears -- which is why the lab's one no-sign-in dialog worked.)
+
+Windows: SetWindowPos remarks: "When a topmost window is made non-topmost, its owners and its owned windows are also
+made non-topmost windows", and owned windows always stay above their owner. The main window ends non-topmost; the
+dialog, shown and activated after it, is above it in the z-order, and WindowFromPoint over it returns the dialog.
+Probe tmz.exe (team/dc1/probe, self-stopping) reproduces the sequence with two owned windows below the owner; its
+Windows run is pending.
+
+The fix: neutron_swp_owner_topmost also takes the owned windows below the owner along, in both directions; leaving the
+band, an owned window that is not topmost goes to the top of the non-topmost band (HWND_TOP; HWND_NOTOPMOST would leave
+it where it is), so all of them end above the owner in the order they had. First 4 uses are logged as
+neutron-ownerband. Kill switch NEUTRON_OWNER_BAND_BELOW=0 (only owned windows above the owner, as 11.10-192).
+
+Not covered: owners of a window made non-topmost are still not changed (as owner-topmost). A genuine topmost window
+under a non-topmost one the compositor raised (winewayland tells KWin nothing about WS_EX_TOPMOST for xdg_toplevels)
+can still disagree between screen and WindowFromPoint; this patch removes the Product Manager's spurious topmost, it
+does not change hit-testing. The PR's cursor_win-first WindowFromPoint is not needed for this case and is not the
+Windows structure (Windows answers WindowFromPoint from the z-order).
+
+Lab evidence (desk dc1, PgM-dc1-a = PM 3.7.7, no sign-in; lab runtime 11.10-192c = 192 + this win32u.so):
+- stock 192: main ex 0x40108 on the Welcome screen 5/5 launches (incl. offline); with the PR's end state (main topmost,
+  invalid-link dialog up) WindowFromPoint at OK = main, KWin shows the dialog in front, click dropped 2/2, Enter closes 2/2.
+- 192c A/B, interleaved: fix main 0x40100 at Welcome 3/3 ("2 owned window(s), 2 below it, taken along"),
+  NEUTRON_OWNER_BAND_BELOW=0 0x40108 3/3. Natural invalid-link dialog: click closes it in all 6.
+- probe tmz.exe: fix 3/3 main topmost=0 and WindowFromPoint(dialog) = dialog; kill switch 3/3 topmost=1 and = main
+  (kill-switch output identical to stock 192).
+- owner-topmost (141) probe (affinity2 topmost.exe): identical to 182k's "on" result on both arms.
+- Photoshop 2026 on 192c: Preferences (owned PSFloatC) opens, Cancel click closes it 1/1; no neutron-ownerband line.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -5005,28 +5005,84 @@
+     neutron_owner_topmost_self = 0;
+ }
+ 
++/* NEUTRON owner-band-below: the owned windows to take along include those Wine stacks BELOW their owner. Windows keeps
++ * every owned window above its owner, but in Wine one can end up below it: imm32 hands a thread's "Default IME" window
++ * to the window being activated (SetWindowLongPtr GWLP_HWNDPARENT does not restack), so a main window shown after
++ * another top-level of its thread owns IME windows lying under it. The Mister Horse Product Manager (JUCE 8) brings
++ * its main window forward at startup with SetWindowPos(HWND_TOPMOST), SetForegroundWindow, SetWindowPos(HWND_NOTOPMOST).
++ * Counting only owned windows above it, the HWND_NOTOPMOST call fell through to the upstream chain, whose
++ * keep-above-the-owner step moved an owned IME window to HWND_TOPMOST (the owner was still topmost at that point) and
++ * then linked the owner below it -- so the main window stayed WS_EX_TOPMOST for the whole session (ex 0x40108 on its
++ * Welcome screen, 5/5 lab launches on 11.10-192). Its dialogs are unowned and not topmost: Wine kept the main window above them while
++ * the compositor showed the active dialog in front, WindowFromPoint over a dialog answered the main window, and JUCE
++ * (ComponentPeer::contains) dropped every click on its buttons ("dialog clicks didn't work", Enter worked). On Windows
++ * the main window leaves the topmost band ("when a topmost window is made non-topmost, its owners and its owned windows
++ * are also made non-topmost windows"), so the dialog, activated after it, is above it and gets the clicks.
++ * With the switch on, both directions take every owned window along; leaving the band, an owned window that is not
++ * topmost goes to the top of the non-topmost band (HWND_TOP) like the topmost ones, so all of them end above the owner,
++ * in the order they had. Kill switch NEUTRON_OWNER_BAND_BELOW=0 (only owned windows above the owner, 11.10-192). */
++static BOOL neutron_owner_band_below(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_OWNER_BAND_BELOW" );
++        on = !(e && e[0] == '0');
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_OWNER_BAND_BELOW = 0 (environment)\n" );
++    }
++    return on;
++}
++
+ static HWND neutron_swp_owner_topmost( HWND hwnd, HWND after, BOOL *done )
+ {
+     HWND *list, owned[64];
+     BOOL topmost = (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;
+-    unsigned int i, count = 0;
++    unsigned int i, count = 0, below = 0;
++    BOOL past = FALSE;
+ 
+     *done = FALSE;
+     if (!neutron_owner_topmost()) return after;
+     if (!(after == HWND_TOPMOST && !topmost) && !(after == HWND_NOTOPMOST && topmost)) return after;
+     if (!(list = list_window_children( 0 ))) return after;
+-    /* its owned windows above it, top to bottom */
+-    for (i = 0; list[i] && list[i] != hwnd && count < ARRAY_SIZE(owned); i++)
+-        if (get_window_relative( list[i], GW_OWNER ) == hwnd) owned[count++] = list[i];
++    /* its owned windows above it, top to bottom (NEUTRON owner-band-below: then those below it) */
++    for (i = 0; list[i] && count < ARRAY_SIZE(owned); i++)
++    {
++        if (list[i] == hwnd)
++        {
++            if (!neutron_owner_band_below()) break;
++            past = TRUE;
++            continue;
++        }
++        if (get_window_relative( list[i], GW_OWNER ) != hwnd) continue;
++        owned[count++] = list[i];
++        if (past) below++;
++    }
+     free( list );
+     if (!count) return after;
+ 
+-    TRACE( "%p made %s with %u owned window(s)\n", hwnd, after == HWND_TOPMOST ? "topmost" : "non-topmost", count );
++    TRACE( "%p made %s with %u owned window(s), %u of them below it\n", hwnd,
++           after == HWND_TOPMOST ? "topmost" : "non-topmost", count, below );
++    if (below)
++    {
++        static unsigned int logged;
++        if (logged++ < 4)
++            ERR( "neutron-ownerband: %p made %s: %u owned window(s), %u below it, taken along\n", hwnd,
++                 after == HWND_TOPMOST ? "topmost" : "non-topmost", count, below );
++    }
+     /* leaving the band: the owner goes first, so its owned windows are not pinned above it (they stay above it
+      * throughout). Joining it: the owned windows go first and the owner is linked right below the lowest of them,
+      * which the server puts in the topmost band (link_window), so it never covers them on the way, as on Windows. */
+     if (after == HWND_NOTOPMOST) neutron_swp_band( hwnd, after );
+-    for (i = count; i-- > 0;) neutron_swp_band( owned[i], after );
++    for (i = count; i-- > 0;)
++    {
++        /* NEUTRON owner-band-below: an owned window that is already non-topmost (one that was below the owner) goes
++         * to the top of the non-topmost band too, above the owner; HWND_NOTOPMOST would leave it where it is */
++        if (after == HWND_NOTOPMOST && neutron_owner_band_below() &&
++            !(get_window_long( owned[i], GWL_EXSTYLE ) & WS_EX_TOPMOST))
++            neutron_swp_band( owned[i], HWND_TOP );
++        else
++            neutron_swp_band( owned[i], after );
++    }
+     *done = TRUE;
+     return owned[count - 1];
+ }

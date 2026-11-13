@@ -1,0 +1,95 @@
+d2d1: keep a geometry valid when its draw-time tessellation fails (Premiere "Direct2D Drawbot error. HRESULT: -2003238911").
+
+What he saw: Premiere's Events panel, three at once while opening a project, "all day":
+"Direct2D Drawbot error. HRESULT: -2003238911" (0x88990001 = D2DERR_WRONG_STATE). With NEUTRON_D2D_STENCIL=0
+"the Events panel stayed clean on this run so that's definitely what it is".
+
+Mechanism: Neutron tessellates path fills lazily, at first draw (NEUTRON_D2D_LAZYTESS). When that draw-time
+tessellation fails (CDT "Triangle not found" and the ear-clip fallback declines too), d2d_geometry_tessellate_now()
+freed the figures and put the path into D2D_GEOMETRY_STATE_ERROR -- after Close() had long since returned S_OK.
+From then on GetBounds/Stream/GetFigureCount/GetSegmentCount on that path return D2DERR_WRONG_STATE. A geometry
+GROUP forwards GetBounds (and the rest) to its inner combined path. The path-mask stencil (NEUTRON_D2D_STENCIL)
+is the first code that tessellates layer MASKS at all: PushLayer -> mask_is_stencillable -> require_tessellation
+on Premiere's mask group -> inner path fails -> ERROR; Premiere's next GetBounds on its own group returns
+WRONG_STATE and Drawbot reports it. Stencil off: masks are only asked for bounds (union of members), never
+tessellated, so no error. His three stencil-on logs (16:20, 16:37, 18:23 on 11-12) each hold exactly 3
+"Ear clipping found no ear" + 3 MASKFALLBACK for 15 px tall pills at project open; his stencil-off log holds 0.
+
+Windows behavior: D2D's tessellation is internal; a path that Close()d successfully stays a valid closed path,
+and GetBounds on it returns S_OK. Wine's d2d1 tests (test_path_geometry, run against Windows) expect
+GetBounds = D2DERR_WRONG_STATE only for a path never opened or still open, and S_OK after a successful Close();
+there is no state in which drawing a closed path makes it fail later. Fix: on a DRAW-TIME failure keep the figures and the CLOSED state; the
+fill stays empty, so that shape still draws nothing and the stencil still declines that mask (bounding-box clip,
+the same as stencil off). Kill switch NEUTRON_D2D_TESSFAIL_KEEPSTATE=0 (old behavior); NEUTRON_D2D_STENCIL stays
+the stencil's own switch. One ERR line per process when it engages ("neutron-tessfail:").
+
+Not covered: Wine still cannot triangulate those shapes (the layer is clipped to the mask's bounding box, and a
+filled shape of that kind draws nothing) -- Windows draws them. Also seen in the lab, NOT fixed here: a
+Premiere-shaped pill whose width equals its radius (probe pillmask.exe, L=0 R=7.5) HANGS draw-time
+tessellation with the stencil on (rc=124), and completes with NEUTRON_D2D_STENCIL=0.
+
+Lab evidence (lab runtime 11.10-192sf = 192 + this + trace + lab fault injection that fails the first 3
+15 px tall tessellations, because the narrow pill that fails on his machine could not be produced in the lab;
+Premiere 2026, prefix PgM-db1-a, fx49 project opened from Home, Window > Events):
+  kill switch (KEEPSTATE=0): 3/3 and 3/3 Drawbot errors, same second -- his message verbatim; trace: 3 path
+    GetBounds WRONG_STATE <- 3 group GetBounds called from a Premiere module (0x1592FCB02), 0 from EndDraw.
+  fix: 0 and 0 (Events empty), 3 tessellation failures kept valid each run.
+  kill switch + NEUTRON_D2D_STENCIL=0: 0 (his stencil-off observation).
+  Probe pillmask.exe (group mask, PushLayer/PopLayer/EndDraw x2, GetBounds): kill switch group GetBounds
+    0x88990001 for each failed mask, fix S_OK.
+  Stock 192 (no injection): Waterfalls/fx49 opens, zoom, export -- 0 errors (narrow pill never drawn in the lab).
+  Lightroom Classic Develop histogram on 11.10-192s (= 192 + this patch only, 64+32-bit): drawn as curves 2/2,
+    pixel-identical to stock 192 (0 of 106875 histogram pixels differ by >24); stencil engaged in all runs.
+  Premiere 2026 on 11.10-192s vs stock 192, no injection: Events empty on both; full-desk shot differs only
+    inside one timeline clip's video thumbnail (940 px), rounded clips/buttons/badges identical.
+Kill switch: NEUTRON_D2D_TESSFAIL_KEEPSTATE=0.
+
+--- a/dlls/d2d1/geometry.c	2026-11-12 18:39:59.274028693 -0500
++++ b/dlls/d2d1/geometry.c	2026-11-12 19:30:48.165318620 -0500
+@@ -4397,6 +4397,21 @@
+  * version used one process-wide critical section, which would serialise every thread that
+  * triggers a deferred tessellation -- and Premiere runs 404 threads with a five-thread render
+  * pool, so unrelated work such as a CEP panel loading would queue behind it. */
++/* NEUTRON TESSFAIL KEEPSTATE (env NEUTRON_D2D_TESSFAIL_KEEPSTATE, default on; =0 restores the old
++ * behavior for a one-run A/B). See d2d_geometry_tessellate_now(). */
++static BOOL neutron_tessfail_keepstate(void)
++{
++    static int v = -1;
++
++    if (v < 0)
++    {
++        char buf[8];
++
++        v = !(GetEnvironmentVariableA("NEUTRON_D2D_TESSFAIL_KEEPSTATE", buf, sizeof(buf)) && buf[0] == '0');
++    }
++    return v;
++}
++
+ static HRESULT d2d_geometry_tessellate_now(struct d2d_geometry *geometry)
+ {
+     HRESULT hr;
+@@ -4411,6 +4426,24 @@
+         free(geometry->fill.bezier_vertices);
+         geometry->fill.bezier_vertices = NULL;
+         geometry->fill.bezier_vertex_count = 0;
++        if (neutron_tessfail_keepstate())
++        {
++            static LONG announced;
++
++            /* NEUTRON TESSFAIL KEEPSTATE: this runs at DRAW time (lazy tessellation), long after the
++             * app's Close() returned S_OK. A failure here only means Wine's triangulator cannot fill
++             * this shape: the fill stays empty and the shape draws nothing, exactly as before. It
++             * must NOT turn the geometry into an error object. On Windows a closed path stays
++             * closed and GetBounds/Stream/GetFigureCount keep working; marking it ERROR made them
++             * return D2DERR_WRONG_STATE. A geometry GROUP forwards those calls to its inner path,
++             * so when the path-mask stencil tessellated a layer mask (a group) that Wine could not
++             * triangulate, every later GetBounds on the app's group failed -- Premiere's "Direct2D
++             * Drawbot error. HRESULT: -2003238911", one per failed mask. Keep figures and state. */
++            if (!InterlockedExchange(&announced, 1))
++                ERR("neutron-tessfail: draw-time tessellation failed (hr %#lx) -- geometry kept valid, "
++                    "fill left empty (NEUTRON_D2D_TESSFAIL_KEEPSTATE=0 restores the error state)\n", hr);
++            return hr;
++        }
+         d2d_path_geometry_free_figures(geometry);
+         d2d_geometry_set_error(geometry, hr);
+     }
