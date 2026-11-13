@@ -1,0 +1,184 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] d2d1: Never loop on a figure that closes 1 ulp off its start (NEUTRON_D2D_TESS_ROBUST).
+
+What he saw: Premiere logs "Triangle not found" 35-220 times a session (verts=86-139 for 12-vertex pills)
+and three "Ear clipping found no ear" + MASKFALLBACK at project open, so narrow pill masks clip to their
+bounding box. The lab (db1) found worse: the same pill template with zero straight length (L=0, R=7.5)
+HANGS Premiere-shaped drawing with the path-mask stencil on.
+
+Mechanism (lab, SOLID):
+1. Premiere's pill figures close 1 ulp away from their start (last point y=7.4999995, start 7.5; a 1e-6 step
+   at the right end too). The last and first curves' control triangles then cross ~1e-7 from their shared
+   corner. d2d_geometry_resolve_beziers() splits overlapping triangles until they stop overlapping; halving
+   never separates these (every half still holds that corner), so it halved them 47-90 times, until float
+   precision made the triangles degenerate. The CDT got a fan of vertices 4e-14 apart (x = 3.95e-14 * 2^k).
+2. On that input the float orientation test is inconsistent. d2d_cdt_cut_edges() walked back to the
+   segment's start vertex and stopped there (ccw of a point with itself is 0), d2d_cdt_connect() built an
+   edge from that vertex to itself, and the collinear branch of d2d_cdt_insert_segment() -- trivially true
+   for a zero-length edge -- recursed on it until the stack overflowed (EXCEPTION_STACK_OVERFLOW, 4000+
+   frames of d2d1+0x176c5, the insert_segment self-call). The thread dies and the app sits hung.
+   Other shapes survive the step-2 input but fail the CDT ("Triangle not found"); a narrow pill is then not
+   a simple polygon either, so the ear-clip fallback declines and the mask falls back to its bounds.
+
+Fix:
+- check_bezier_overlap(): a crossing within 1e-3 (parameter) of a corner of BOTH edges is two corners
+  touching, not an overlap. 1e-3 is the resolution the bezier intersection code already works at
+  (intersect_bezier_bezier, apply_intersections). A real overlap crosses an edge away from its corners
+  and is still found (or by the containment test).
+- d2d_cdt_insert_segment(): fail instead of recursing deeper than the vertex count, on a zero-length edge,
+  or when the cut walk returns to its start. The caller takes the existing ear-clip fallback, as for
+  "Triangle not found".
+
+Windows behavior: draws these pills (Premiere's own UI). Wine's tests carry Windows' results: 17045 d2d1
+checks, 0 failures before and after.
+
+Not covered: pills NARROWER THAN THEIR RADIUS (template L>0, self-overlapping shapes) fill 8-28 px less than
+a GDI reference fill of the same outline -- before and after this patch (pre-existing lens handling of
+self-overlapping curves, not investigated). The exact geometry of his three narrow-pill failures was never
+dumped; the probe template reproduces their extents and vertex-count signature but tessellated on stock
+too, so "his 3 MASKFALLBACKs are gone" is INFERRED, not measured in Premiere.
+
+Lab evidence (runtime 11.10-193hb = 193 + this, probe pillcount.exe = db1's pillmask + GDI reference):
+- stock 193: 7/7 runs hang at the L=0 pill (sweep case 2251 of 6000).
+- 193hb: 6000/6000 cases complete, 64-bit n=3, 32-bit n=1; L=0 pill fills 72 px vs GDI 80 (scale 1.75: 220 vs 209).
+- kill switch on the same build (NEUTRON_D2D_TESS_ROBUST=0): hangs again, 64-bit n=2.
+- long pills like his (91.875x15 and 882x13, 3000 widths each): fix 0 CDT failures, every geometry tessellates
+  from its 12 input vertices; kill switch: vertex counts 32 to 160+ (the split cascade), 1 CDT failure each.
+- Wine d2d1 conformance test (--single): 17045 tests, 0 failures on stock 193 and on 193hb.
+- Does not touch the stencil/layer code; Lightroom histogram check not run.
+
+Kill switch: NEUTRON_D2D_TESS_ROBUST=0 restores the old behavior (both parts).
+---
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -2368,11 +2368,63 @@
+     d2d_cdt_destroy_edge(cdt, &next);
+ }
+ 
++/* NEUTRON TESS ROBUST (env NEUTRON_D2D_TESS_ROBUST, default on; =0 restores the old behavior for a
++ * one-run A/B). Two guards against degenerate input, both of which used to turn a fill into an
++ * unbounded loop: the CDT segment insertion below, and the overlapping-control-triangle split in
++ * d2d_geometry_resolve_beziers(). See the comments at each. */
++static BOOL neutron_tess_robust(void)
++{
++    static int v = -1;
++
++    if (v < 0)
++    {
++        char buf[8];
++
++        v = !(GetEnvironmentVariableA("NEUTRON_D2D_TESS_ROBUST", buf, sizeof(buf)) && buf[0] == '0');
++    }
++    return v;
++}
++
++/* NEUTRON TESS ROBUST: d2d_cdt_insert_segment() recurses once per vertex it meets on the segment
++ * (and once per cut it makes), so on consistent input the depth is bounded by the vertex count.
++ * Float orientation tests on near-coincident vertices are NOT consistent, and the walk can then come
++ * back to the vertex it started from: cut_edges() stops there (ccw of a point with itself is 0),
++ * connect() builds an edge from that vertex to itself, and the collinear test -- trivially true for
++ * a zero-length edge -- recurses on it forever. Measured (lab, 2026-11-12): a 15 px pill whose
++ * closing point is 1 ulp off its start, stencilled as a layer mask, recursed until the thread's stack
++ * overflowed and the app hung. Fail the insertion instead; the caller then takes the ear-clip
++ * fallback, exactly as for "Triangle not found". */
++static BOOL neutron_cdt_degenerate(const struct d2d_cdt *cdt, const char *what, size_t vertex)
++{
++    static LONG once;
++
++    if (!InterlockedExchange(&once, 1))
++        ERR("neutron-tess-robust: CDT segment insertion stopped (%s at vertex (%.9g,%.9g)) -- would loop; "
++                "falling back (NEUTRON_D2D_TESS_ROBUST=0 restores the old behavior)\n",
++                what, cdt->vertices[vertex].x, cdt->vertices[vertex].y);
++    return FALSE;
++}
++
++static BOOL d2d_cdt_insert_segment_(struct d2d_cdt *cdt, struct d2d_geometry *geometry,
++        const struct d2d_cdt_edge_ref *origin, struct d2d_cdt_edge_ref *edge, size_t end_vertex,
++        size_t depth);
++
+ static BOOL d2d_cdt_insert_segment(struct d2d_cdt *cdt, struct d2d_geometry *geometry,
+         const struct d2d_cdt_edge_ref *origin, struct d2d_cdt_edge_ref *edge, size_t end_vertex)
+ {
++    return d2d_cdt_insert_segment_(cdt, geometry, origin, edge, end_vertex, 0);
++}
++
++static BOOL d2d_cdt_insert_segment_(struct d2d_cdt *cdt, struct d2d_geometry *geometry,
++        const struct d2d_cdt_edge_ref *origin, struct d2d_cdt_edge_ref *edge, size_t end_vertex,
++        size_t depth)
++{
+     struct d2d_cdt_edge_ref base_edge, current, new_origin, next, target;
+     size_t current_destination, current_origin;
++    BOOL robust = neutron_tess_robust();
++
++    if (robust && depth > geometry->fill.vertex_count)
++        return neutron_cdt_degenerate(cdt, "depth", end_vertex);
+ 
+     for (current = *origin;; current = next)
+     {
+@@ -2392,8 +2444,10 @@
+                 && (cdt->vertices[current_destination].y > cdt->vertices[current_origin].y)
+                 == (cdt->vertices[end_vertex].y > cdt->vertices[current_origin].y))
+         {
++            if (robust && current_destination == current_origin)
++                return neutron_cdt_degenerate(cdt, "zero-length edge", current_origin);
+             d2d_cdt_edge_sym(&new_origin, &current);
+-            return d2d_cdt_insert_segment(cdt, geometry, &new_origin, edge, end_vertex);
++            return d2d_cdt_insert_segment_(cdt, geometry, &new_origin, edge, end_vertex, depth + 1);
+         }
+ 
+         if (d2d_cdt_rightof(cdt, end_vertex, &next) && d2d_cdt_leftof(cdt, end_vertex, &current))
+@@ -2403,6 +2457,8 @@
+             d2d_cdt_edge_sym(&base_edge, &base_edge);
+             d2d_cdt_cut_edges(cdt, &target, &base_edge, d2d_cdt_edge_origin(cdt, origin), end_vertex);
+             d2d_cdt_destroy_edge(cdt, &base_edge);
++            if (robust && d2d_cdt_edge_destination(cdt, &target) == d2d_cdt_edge_origin(cdt, &current))
++                return neutron_cdt_degenerate(cdt, "cut walk returned to its start", current_origin);
+ 
+             if (!d2d_cdt_connect(cdt, &base_edge, &target, &current))
+                 return FALSE;
+@@ -2416,7 +2472,7 @@
+             if (d2d_cdt_edge_origin(cdt, edge) == end_vertex)
+                 return TRUE;
+             new_origin = *edge;
+-            return d2d_cdt_insert_segment(cdt, geometry, &new_origin, edge, end_vertex);
++            return d2d_cdt_insert_segment_(cdt, geometry, &new_origin, edge, end_vertex, depth + 1);
+         }
+ 
+         if (next.idx == origin->idx)
+@@ -4096,8 +4152,9 @@
+     const D2D1_POINT_2F *a[3], *b[3], *p[2], *q;
+     const struct d2d_figure *figure;
+     D2D1_POINT_2F v_q[3], v_p, v_qp;
++    BOOL robust = neutron_tess_robust();
+     unsigned int i, j, score;
+-    float det, t;
++    float det, t, u;
+ 
+     figure = &geometry->u.path.figures[idx_p->figure_idx];
+     a[0] = &figure->vertices[idx_p->vertex_idx];
+@@ -4133,8 +4190,23 @@
+             if (t <= 0.0f || t >= 1.0f)
+                 continue;
+ 
+-            t = (v_p.x * v_qp.y - v_p.y * v_qp.x) / det;
+-            if (t <= 0.0f || t >= 1.0f)
++            u = (v_p.x * v_qp.y - v_p.y * v_qp.x) / det;
++            if (u <= 0.0f || u >= 1.0f)
++                continue;
++
++            /* NEUTRON TESS ROBUST: a crossing within 1e-3 of a corner of BOTH edges is two corners
++             * touching, not two triangles overlapping. 1e-3 of the parameter range is the
++             * resolution every other bezier intersection step here works at
++             * (d2d_geometry_intersect_bezier_bezier(), d2d_geometry_apply_intersections()). The
++             * case that needs it: a figure that closes 1 ulp away from its start (Premiere's pills
++             * end at y = 7.4999995 and close to 7.5) leaves the last and first curves' triangles
++             * crossing a few 1e-7 from their shared corner. Splitting cannot separate them --
++             * every half still contains that corner -- so the loop below halved both curves ~45
++             * times, until float precision made the triangles degenerate, and handed the CDT a fan
++             * of vertices 4e-14 apart that it then could not triangulate (see
++             * neutron_cdt_degenerate()). A real overlap crosses an edge away from its corners, so
++             * it is still found: here or by the containment test below. */
++            if (robust && (t < 1e-3f || t > 1.0f - 1e-3f) && (u < 1e-3f || u > 1.0f - 1e-3f))
+                 continue;
+ 
+             return TRUE;
