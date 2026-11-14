@@ -1,0 +1,154 @@
+dwrite: never hand out unwritten design glyph metrics; bitmap-only (color emoji) faces get theirs without a pixel size (dw-design-metrics)
+
+What he saw (11-13): "I signed in with canva but cavalry was practically frozen and then it crashed". Cavalry 2.8, first run
+after the Canva sign-in, onboarding popover "1/5 Welcome to Cavalry".
+
+Mechanism (SOLID). The popover title is "Welcome to Cavalry 🎉" (assets/Learn/Guides strings). Qt's DirectWrite font engine
+falls back for U+1F389 to Noto Color Emoji, the host font the prefix registers (CBDT, bitmap-only). Wine's
+dwritefontface_GetDesignGlyphMetrics calls the Unix get_design_glyph_metrics, which first does FT_Set_Pixel_Sizes(upem):
+FreeType refuses that for a non-scalable face (error 23, Invalid_Pixel_Size), the function returns early and never writes
+the caller's DWRITE_GLYPH_METRICS -- a local on the PE side -- so the app gets that local's stack contents with S_OK, and the
+font face caches them for the glyph. Qt's QWindowsFontEngineDirectWrite::boundingBox() turns them into the glyph box; the
+DirectWrite image path returns nothing for the bitmap glyph, so Qt renders the glyph through its generic path fallback
+(QRasterPaintEngine::drawCachedGlyphs -> QImageTextureGlyphCache::fillTexture -> QFontEngine::alphaMapForGlyph ->
+renderedPathForGlyph) into a QImage of that box: 4990 MB ARGB32, then 1248 MB Alpha8, then a 3822 MB transformed copy on 8
+pool threads (Qt's projective fetchTransformed + floor), repeated on each repaint of the popover -- the 19-23 GB burst and
+the 12 s frozen UI. Whether a launch is heavy depends on what the stack held (zero width = Qt draws nothing = the light
+launches). Out-of-range glyph indices took the same unwritten path for every font (FT_Load_Glyph failure).
+
+Windows behavior: GetDesignGlyphMetrics never returns uninitialized data; design metrics are font units from the font's
+own tables and do not depend on a size (INFERRED from the API contract; probe/dwmetrics.exe prints the values on Windows,
+for Segoe UI Emoji and Noto Color Emoji if installed, and for an out-of-range glyph index).
+
+Fix: get_design_glyph_metrics loads the glyph with FT_LOAD_NO_SCALE even when no pixel size can be set (NO_SCALE does
+not use the size); a glyph FreeType cannot load reports failure, and the PE side zeroes the metrics before the call, so a
+failure returns and caches zeros. A bounded diagnostic (8 lines, "neutron-dwdm") names any glyph that has no metrics.
+Noto Color Emoji U+1F389 now reports adv 2550 lsb 0 rsb 2550 advH 2500 tsb 1900 bsb 600 vorgY 1900 (hmtx advance, empty
+outline); outline fonts are unchanged (Arial 'A' identical).
+
+Not covered: (1) the color emoji itself is still not drawn (Wine dwrite has no CBDT/sbix rendering; blank before and after,
+as on 196 light launches). Windows draws it. (2) The bearings/box of a bitmap-only glyph are 0-width here; Windows may report
+the bitmap's box (probe answers it). (3) His CRASH (use-after-free in Qt6Widgets show_sys after Back in the onboarding,
+cav1) was not reproduced; that it follows from the 12 s stall (queued clicks replayed into a popover being rebuilt) or from
+the giant-glyph path itself is INFERRED, not shown. (4) i386 dwrite built, not exercised. (5) The kill-switch arm is a
+different binary from 196 (the diagnostic changes the PE frame), so its stack garbage differs: in Cavalry it got
+adv 0 ... vorgY -639552 (zero width, light); the A/B that shows the effect is 196 vs this build.
+
+Lab evidence (nested KWin desk 3840x2160 @1.75 + 1920x1080 @2.0, lab copy of his signed-in Cavalry prefix, taskset 8 CPUs,
+24 GB no-swap scope; token revoked during startup in all A/B runs, popover + sign-in dialog shown in each):
+- probe/dwmetrics.exe in the Cavalry prefix (stack pre-filled with 0x5A): 196: U+1F389 -> S_OK and every field 1515870810
+  (= 0x5A5A5A5A), also on the cached second call; out-of-range index -> same for Noto and Arial. This build: values above,
+  out-of-range -> zeros. This build + NEUTRON_DW_DESIGN_METRICS=0: 0x5A5A5A5A again.
+- Cavalry main-thread stack (passive /proc/pid/mem reads, 196, heavy phase, 2 snapshots): the chain drawCachedGlyphs ->
+  fillTexture -> alphaMapForGlyph -> renderedPathForGlyph -> QImage(w,h) -> QWindowsFontEngineDirectWrite::addGlyphsToPath.
+  +virtual (196): main thread allocates 4990.6 / 1248.4 / 3822.4 MB, repeating every ~13 s.
+- Cavalry, kill-switch arm with the diagnostic: "glyph 381 (upem 2048) has no design metrics ... returning UNWRITTEN stack".
+- A/B, ~50 s from launch: 196 G1 19.9 GB, G2 21.9 GB (scope peak 22.8), G3 19.8 GB (21.0), main thread >50 % busy for
+  26-32 s, 8 pool threads busy 24-28 s -> 3/3 heavy. This build F2 1.39 GB, F3 1.38 GB (peak 2.8), F4 1.38 GB (2.8), main
+  thread busy ~4 s at startup only, pool idle, popover painted at once -> 3/3 light. (Earlier today on 196: cav1 8/10 heavy,
+  cav2 A1 P1 Q1 S1 heavy, the only light ones were runs whose popover was never shown.)
+- Photoshop 2026 and Premiere 2026 lab copies start and draw on this build (the changed path was not called at startup).
+
+Kill switch: NEUTRON_DW_DESIGN_METRICS=0 (both the Unix and the PE part; logged once as neutron-gateresolved).
+
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -1110,6 +1110,18 @@
+     return count;
+ }
+ 
++/* NEUTRON dw-design-metrics: kill switch NEUTRON_DW_DESIGN_METRICS=0, same variable as the Unix side (freetype.c). */
++static BOOL neutron_dw_design_metrics_pe(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        char buf[8];
++        on = !(GetEnvironmentVariableA("NEUTRON_DW_DESIGN_METRICS", buf, sizeof(buf)) && buf[0] == '0');
++    }
++    return on;
++}
++
+ static HRESULT WINAPI dwritefontface_GetDesignGlyphMetrics(IDWriteFontFace5 *iface,
+     UINT16 const *glyphs, UINT32 glyph_count, DWRITE_GLYPH_METRICS *ret, BOOL is_sideways)
+ {
+@@ -1140,7 +1152,20 @@
+         if (get_cached_glyph_metrics(fontface, glyphs[i], &metrics) != S_OK)
+         {
+             params.glyph = glyphs[i];
+-            UNIX_CALL(get_design_glyph_metrics, &params);
++            /* NEUTRON dw-design-metrics: the backend leaves the metrics unwritten when it cannot load the glyph
++             * (index out of range, unloadable glyph); return and cache zeros then, never stack garbage. */
++            NTSTATUS status;
++            if (neutron_dw_design_metrics_pe()) memset(&metrics, 0, sizeof(metrics));
++            if ((status = UNIX_CALL(get_design_glyph_metrics, &params)))
++            {
++                static LONG reported;
++                if (InterlockedIncrement(&reported) <= 8)
++                    ERR("neutron-dwdm: glyph %u (upem %u) has no design metrics (status %#lx); returning %s: adv %u lsb %d "
++                        "rsb %d advH %u tsb %d bsb %d vorgY %d\n", glyphs[i], params.upem, (long)status,
++                        neutron_dw_design_metrics_pe() ? "zeros" : "UNWRITTEN stack", metrics.advanceWidth,
++                        metrics.leftSideBearing, metrics.rightSideBearing, metrics.advanceHeight, metrics.topSideBearing,
++                        metrics.bottomSideBearing, metrics.verticalOriginY);
++            }
+             if (FAILED(hr = set_cached_glyph_metrics(fontface, glyphs[i], &metrics))) break;
+         }
+         ret[i] = metrics;
+--- a/dlls/dwrite/freetype.c
++++ b/dlls/dwrite/freetype.c
+@@ -26,6 +26,7 @@
+ 
+ #include <sys/types.h>
+ #include <dlfcn.h>
++#include <stdlib.h>
+ 
+ #ifdef HAVE_FT2BUILD_H
+ #include <ft2build.h>
+@@ -218,14 +219,32 @@
+     { pthread_mutex_unlock(&freetype_lock); return STATUS_SUCCESS; }
+ }
+ 
++/* NEUTRON dw-design-metrics: design glyph metrics are font units (FT_LOAD_NO_SCALE), so they do not depend on a
++ * pixel size. A bitmap-only face (CBDT/sbix color emoji such as Noto Color Emoji, FT_IS_SCALABLE false) refuses
++ * FT_Set_Pixel_Sizes(upem), and the old early return left the caller's DWRITE_GLYPH_METRICS unwritten: the app
++ * got stack garbage with S_OK, cached per glyph. Windows returns the hmtx/vmtx based metrics for such glyphs.
++ * Kill switch NEUTRON_DW_DESIGN_METRICS=0 (also read on the PE side, font.c). */
++static BOOL neutron_dw_design_metrics(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv("NEUTRON_DW_DESIGN_METRICS");
++        on = !(e && e[0] == '0');
++        ERR("neutron-gateresolved: NEUTRON_DW_DESIGN_METRICS = %d (%s)\n", on, e ? "environment" : "default");
++    }
++    return on;
++}
++
+ static NTSTATUS get_design_glyph_metrics(void *args)
+ {
+     pthread_mutex_lock(&freetype_lock);
+     struct get_design_glyph_metrics_params *params = args;
+     FT_Face face = FaceFromObject(params->object);
+     FT_Size size;
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+-    if (!(size = freetype_set_face_size(face, params->upem)))
++    if (!(size = freetype_set_face_size(face, params->upem)) && !neutron_dw_design_metrics())
+         { pthread_mutex_unlock(&freetype_lock); return STATUS_UNSUCCESSFUL; }
+ 
+     if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_SCALE))
+@@ -248,10 +267,11 @@
+                 params->metrics->advanceWidth += (params->upem + 49) / 50;
+         }
+     }
++    else if (neutron_dw_design_metrics()) status = STATUS_UNSUCCESSFUL;  /* metrics left as the caller set them */
+ 
+-    pFT_Done_Size(size);
++    if (size) pFT_Done_Size(size);
+ 
+-    { pthread_mutex_unlock(&freetype_lock); return STATUS_SUCCESS; }
++    { pthread_mutex_unlock(&freetype_lock); return status; }
+ }
+ 
+ struct decompose_context
