@@ -1,0 +1,727 @@
+vMix 29 (his, 11-13/11-14): "vmix crashed after I entered my email for a trial". The crash itself is patch 198
+(d3dx9 effect compiler). This patch is the second Wine gap in the same trace: vMix's audio thread got E_NOTIMPL from
+the Windows audio resampler ~50 times a second (the 1,082 managed exceptions in 21 s of his trace), and audio files
+added to vMix do not play.
+
+Mechanism (SOLID, lab trace): vMix's audio engine drives the Microsoft Audio Resampler DSP (CLSID_CResamplerMediaObject,
+resampledmo -> winegstreamer resampler.c) as a DMO: IMediaObject::SetInputType + SetOutputType (KSDATAFORMAT PCM
+subtype with a WAVEFORMATEXTENSIBLE, e.g. 44100 Hz 16-bit stereo -> 48000 Hz 32-bit float stereo; 48000 float ->
+48000 float for the master), then IWMResamplerProps::SetUserChannelMtx (identity 2x2), then ProcessInput/ProcessOutput
+every 20 ms. Wine's resampler implemented only the IMFTransform side; every IMediaObject method and
+SetUserChannelMtx were E_NOTIMPL stubs. vMix throws, drops the object, creates a new resampler on the next tick
+(~57 creations/s, each also building a GStreamer test pipeline) and never gets audio through: a WAV input stays at
+position 0, meters stay at 0, nothing reaches the output device.
+
+Windows behavior (learn.microsoft.com/windows/win32/medfound/audioresampler "Audio Resampler DSP": one object exposing
+IMFTransform and IMediaObject, PCM and IEEE float input/output in WAVEFORMATEX/WAVEFORMATEXTENSIBLE, rate, channel and
+sample-format conversion; .../api/wmcodecdsp/nf-wmcodecdsp-iwmresamplerprops-setuserchannelmtx: returns S_OK and sets
+the channel conversion matrix): the DMO accepts these types and resamples. Upstream Wine implemented the DMO side after
+11.10 (05e9551f097, 3c4a1ec1148, e3ef49921ef, in wine-11.12) on top of the bundled PE FFmpeg (libs/ffmpeg, 13667a2ac2e:
+307 files / 98k lines + configure FFMPEG_PE_LIBS), which is not portable as a patch. This patch ports upstream's DMO
+semantics (type enumeration as GetInputType/GetOutputType, validation -> DMO_E_INVALIDTYPE, one type state shared with
+the IMFTransform side as upstream's Windows-run tests show) onto the GStreamer audioconvert ! audioresample
+wg_transform the MFT side already uses (the same push_dmo/read_dmo helpers as the WMA decoder DMO), and adds:
+Get{Input,Output}CurrentType, Get{Input,Output}SizeInfo, GetInputStatus, Flush, Discontinuity (drain),
+Allocate/FreeStreamingResources, SetHalfFilterLength (1..60 accepted), and SetUserChannelMtx applied as audioconvert's
+mix-matrix (new wg_transform_attrs fields; zero for every other transform, so they are unchanged).
+
+Not covered / INFERRED: (1) SetUserChannelMtx coefficient order: read output-major ([out][in], as GStreamer and XAudio2).
+Microsoft's page only says it is the transpose of MFPKEY_WMRESAMP_CHANNELMTX, whose own page contradicts itself; for
+identity and symmetric matrices (vMix's) the order does not matter. probe/rsprobe.exe prints which order Windows uses.
+(2) SetHalfFilterLength / filter quality: accepted, GStreamer's audioresample keeps its own filter. (3) The IPropertyStore
+keys (MFPKEY_WMRESAMP_*), GetInput/OutputStreamInfo, Get/SetInputMaxLatency and Lock stay stubs (nothing reached them).
+(4) The MFT side's existing behavior is unchanged (its SetInputType still does not rebuild an existing transform).
+(5) Output is ~35 frames short at end of stream (audioresample's filter delay is not flushed by Discontinuity).
+(6) Without a custom matrix, channel-count changes use GStreamer's default audioconvert mapping, not the Audio
+Resampler DSP's documented default matrices (e.g. its 5.1 -> stereo coefficients; "added channels will be assigned
+values of 0" on upmix, where audioconvert duplicates). vMix sets an explicit matrix, so it is not affected.
+
+Lab evidence (runtime 11.10-199rs = vmx1's 199vx (199 + 198) + this patch's winegstreamer x86_64 dll/so and i386 dll/so;
+reflink of his signin vMix prefix, Documents local; private PipeWire with a null sink, nothing to his speakers; vMix
+driven via its local web API: add a 1 kHz 44100 Hz WAV, AudioOn, Play; meters from the API; 6 s recorded from the sink):
+- Fix arm 2/2 (a5, a6): input + master meters 0.2999 (tone is 0.30), recording RMS 0.212, peak 999.9/1000.0 Hz,
+  100.000% of energy in 980-1020 Hz, 0 dropouts; 0 E_NOTIMPL; 1 resampler per stream (2 total), ~8,600 ProcessInput
+  + ProcessOutput OK per run.
+- Kill arm NEUTRON_RESAMPLER_DMO=0, same build, 2/2 (k1, k2): WAV input state Running but position 0, meters 0,
+  recording silent; 6,124 / 6,121 SetInputType stubs per run (~3,300 E_NOTIMPL per minute). 199vx without the patch
+  (t3): 3,404 stubs in 60 s.
+- Probe (vmx2/probe/rsprobe.exe, float stereo 44100 -> 48000, 1 s 1 kHz sine in 10 ms chunks as a DMO; plus the MFT
+  side): fix 2/2 PASS (47965 frames, 1000.0 Hz, peak 0.500, L/R identical; MFT PASS); kill FAIL (E_NOTIMPL, MFT PASS);
+  199vx FAIL (E_NOTIMPL, MFT PASS, same 47965 frames as the fix -> MFT side unchanged).
+- Builds: x86_64 and i386 winegstreamer (PE + unix) with no warnings.
+
+Kill switch: NEUTRON_RESAMPLER_DMO=0 (every changed IMediaObject / IWMResamplerProps method returns the old E_NOTIMPL
+stub; logs one winediag line).
+
+--- a/dlls/winegstreamer/resampler.c	2026-11-14 10:23:43.750641589 -0500
++++ b/dlls/winegstreamer/resampler.c	2026-11-14 10:23:43.751641628 -0500
+@@ -17,6 +17,7 @@
+ 
+ #include "gst_private.h"
+ 
++#include "mediaerr.h"
+ #include "mfapi.h"
+ #include "mferror.h"
+ #include "mfobjects.h"
+@@ -27,6 +28,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
++WINE_DECLARE_DEBUG_CHANNEL(dmo);
+ 
+ static const GUID *audio_formats[] =
+ {
+@@ -52,8 +54,20 @@
+ 
+     wg_transform_t wg_transform;
+     struct wg_sample_queue *wg_sample_queue;
++
++    /* NEUTRON: IWMResamplerProps::SetUserChannelMtx, [output][input], for these channel counts */
++    UINT32 matrix_in, matrix_out;
++    float matrix[64];
+ };
+ 
++static UINT32 media_type_channels(IMFMediaType *type)
++{
++    UINT32 channels = 0;
++
++    if (type) IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, &channels);
++    return channels;
++}
++
+ static HRESULT try_create_wg_transform(struct resampler *impl)
+ {
+     struct wg_transform_attrs attrs = {0};
+@@ -64,6 +78,14 @@
+         impl->wg_transform = 0;
+     }
+ 
++    if (impl->matrix_in && impl->matrix_in == media_type_channels(impl->input_type)
++            && impl->matrix_out == media_type_channels(impl->output_type))
++    {
++        attrs.mix_matrix_in = impl->matrix_in;
++        attrs.mix_matrix_out = impl->matrix_out;
++        memcpy(attrs.mix_matrix, impl->matrix, impl->matrix_in * impl->matrix_out * sizeof(float));
++    }
++
+     return wg_transform_create_mf(impl->input_type, impl->output_type, &attrs, &impl->wg_transform);
+ }
+ 
+@@ -628,58 +650,316 @@
+     return E_NOTIMPL;
+ }
+ 
++/* NEUTRON: the resampler's IMediaObject (DMO) side was all stubs, so apps that drive CLSID_CResamplerMediaObject as a
++ * DMO (vMix's audio engine) got E_NOTIMPL from SetInputType. As on Windows, the DMO and the MFT are one object with
++ * one set of types: the DMO methods below convert the DMO_MEDIA_TYPE and share the IMFTransform state and its
++ * GStreamer audioconvert ! audioresample transform. Kill switch: NEUTRON_RESAMPLER_DMO=0 (the old stubs). */
++static BOOL neutron_resampler_dmo_enabled(void)
++{
++    static LONG enabled = -1;
++    char value[8];
++
++    if (enabled == -1)
++    {
++        LONG on = !(GetEnvironmentVariableA("NEUTRON_RESAMPLER_DMO", value, sizeof(value)) && value[0] == '0');
++        if (!on) ERR_(winediag)("NEUTRON_RESAMPLER_DMO=0: resampler DMO interface left unimplemented.\n");
++        InterlockedCompareExchange(&enabled, on, -1);
++    }
++    return enabled;
++}
++
++#define NEUTRON_DMO_STUB(...) \
++    do { if (!neutron_resampler_dmo_enabled()) { FIXME(__VA_ARGS__); return E_NOTIMPL; } } while (0)
++
++static const char *debugstr_dmo_audio_type(const DMO_MEDIA_TYPE *type)
++{
++    const WAVEFORMATEXTENSIBLE *wfx;
++
++    if (!type) return "(null)";
++    if (!IsEqualGUID(&type->formattype, &FORMAT_WaveFormatEx) || type->cbFormat < sizeof(WAVEFORMATEX) || !type->pbFormat)
++        return wine_dbg_sprintf("{major %s, sub %s, format %s, cb %lu}", debugstr_guid(&type->majortype),
++                debugstr_guid(&type->subtype), debugstr_guid(&type->formattype), type->cbFormat);
++    wfx = (const WAVEFORMATEXTENSIBLE *)type->pbFormat;
++    if (wfx->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE && type->cbFormat >= sizeof(WAVEFORMATEXTENSIBLE))
++        return wine_dbg_sprintf("{sub %s, tag EXT(%#lx) ch %u rate %lu bits %u valid %u align %u mask %#lx}",
++                debugstr_guid(&type->subtype), wfx->SubFormat.Data1, wfx->Format.nChannels, wfx->Format.nSamplesPerSec,
++                wfx->Format.wBitsPerSample, wfx->Samples.wValidBitsPerSample, wfx->Format.nBlockAlign, wfx->dwChannelMask);
++    return wine_dbg_sprintf("{sub %s, tag %#x ch %u rate %lu bits %u align %u avg %lu}", debugstr_guid(&type->subtype),
++            wfx->Format.wFormatTag, wfx->Format.nChannels, wfx->Format.nSamplesPerSec, wfx->Format.wBitsPerSample,
++            wfx->Format.nBlockAlign, wfx->Format.nAvgBytesPerSec);
++}
++
++static HRESULT get_available_dmo_media_type(DWORD index, DMO_MEDIA_TYPE *type)
++{
++    const GUID *subtype = audio_formats[index % ARRAY_SIZE(audio_formats)];
++    WAVEFORMATEX *wfx;
++
++    if (!(wfx = CoTaskMemAlloc(sizeof(*wfx))))
++        return E_OUTOFMEMORY;
++    memset(wfx, 0, sizeof(*wfx));
++    wfx->wFormatTag = subtype->Data1;
++
++    memset(type, 0, sizeof(*type));
++    type->majortype = MFMediaType_Audio;
++    type->subtype = *subtype;
++    type->formattype = FORMAT_WaveFormatEx;
++    type->pbFormat = (BYTE *)wfx;
++    type->cbFormat = sizeof(*wfx);
++    if (index < ARRAY_SIZE(audio_formats))
++        return S_OK;
++
++    wfx->wBitsPerSample = IsEqualGUID(subtype, &MFAudioFormat_Float) ? 32 : 16;
++    wfx->nChannels = 2;
++    wfx->nSamplesPerSec = 48000;
++    wfx->nBlockAlign = wfx->wBitsPerSample * wfx->nChannels / 8;
++    wfx->nAvgBytesPerSec = wfx->nSamplesPerSec * wfx->nBlockAlign;
++    return S_OK;
++}
++
++static HRESULT media_type_from_dmo(const DMO_MEDIA_TYPE *type, IMFMediaType **media_type, UINT32 *block_alignment)
++{
++    const WAVEFORMATEX *wfx;
++    HRESULT hr;
++    ULONG i;
++
++    if (!IsEqualGUID(&type->majortype, &MEDIATYPE_Audio))
++        return DMO_E_INVALIDTYPE;
++    if (!IsEqualGUID(&type->formattype, &FORMAT_WaveFormatEx) || type->cbFormat < sizeof(*wfx) || !type->pbFormat)
++        return DMO_E_INVALIDTYPE;
++    for (i = 0; i < ARRAY_SIZE(audio_formats); ++i)
++        if (IsEqualGUID(&type->subtype, audio_formats[i]))
++            break;
++    if (i == ARRAY_SIZE(audio_formats))
++        return DMO_E_INVALIDTYPE;
++
++    wfx = (const WAVEFORMATEX *)type->pbFormat;
++    if (!wfx->wBitsPerSample || !wfx->nAvgBytesPerSec || !wfx->nChannels || !wfx->nSamplesPerSec || !wfx->nBlockAlign)
++        return DMO_E_INVALIDTYPE;
++
++    if (FAILED(hr = MFCreateMediaTypeFromRepresentation(AM_MEDIA_TYPE_REPRESENTATION, (void *)type, media_type)))
++        return DMO_E_INVALIDTYPE;
++    if (FAILED(check_media_type(*media_type)))
++    {
++        IMFMediaType_Release(*media_type);
++        *media_type = NULL;
++        return DMO_E_INVALIDTYPE;
++    }
++    *block_alignment = wfx->nBlockAlign;
++    return S_OK;
++}
++
++static void resampler_destroy_transform(struct resampler *impl)
++{
++    if (impl->wg_transform)
++    {
++        wg_transform_destroy(impl->wg_transform);
++        impl->wg_transform = 0;
++    }
++    wg_sample_queue_flush(impl->wg_sample_queue, TRUE);
++}
++
++static void resampler_clear_type(struct resampler *impl, BOOL output)
++{
++    IMFMediaType **slot = output ? &impl->output_type : &impl->input_type;
++
++    resampler_destroy_transform(impl);
++    if (*slot)
++    {
++        IMFMediaType_Release(*slot);
++        *slot = NULL;
++    }
++    if (output) impl->output_info.cbSize = 0;
++    else impl->input_info.cbSize = 0;
++}
++
+ static HRESULT WINAPI media_object_GetInputType(IMediaObject *iface, DWORD index, DWORD type_index,
+         DMO_MEDIA_TYPE *type)
+ {
+-    FIXME("iface %p, index %lu, type_index %lu, type %p stub!\n", iface, index, type_index, type);
+-    return E_NOTIMPL;
++    NEUTRON_DMO_STUB("iface %p, index %lu, type_index %lu, type %p stub!\n", iface, index, type_index, type);
++    TRACE_(dmo)("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (type_index >= ARRAY_SIZE(audio_formats))
++        return DMO_E_NO_MORE_ITEMS;
++    return type ? get_available_dmo_media_type(type_index, type) : S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD index, DWORD type_index,
+         DMO_MEDIA_TYPE *type)
+ {
+-    FIXME("iface %p, index %lu, type_index %lu, type %p stub!\n", iface, index, type_index, type);
+-    return E_NOTIMPL;
++    NEUTRON_DMO_STUB("iface %p, index %lu, type_index %lu, type %p stub!\n", iface, index, type_index, type);
++    TRACE_(dmo)("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (type_index >= 2 * ARRAY_SIZE(audio_formats))
++        return DMO_E_NO_MORE_ITEMS;
++    return type ? get_available_dmo_media_type(type_index, type) : S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index,
+         const DMO_MEDIA_TYPE *type, DWORD flags)
+ {
+-    FIXME("iface %p, index %lu, type %p, flags %#lx stub!\n", iface, index, type, flags);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++    IMFMediaType *media_type;
++    UINT32 block_alignment;
++    HRESULT hr;
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, type %p, flags %#lx stub!\n", iface, index, type, flags);
++    TRACE_(dmo)("iface %p, index %lu, type %s, flags %#lx.\n", iface, index, debugstr_dmo_audio_type(type), flags);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!type || (flags & DMO_SET_TYPEF_CLEAR))
++    {
++        resampler_clear_type(impl, FALSE);
++        return S_OK;
++    }
++
++    if (FAILED(hr = media_type_from_dmo(type, &media_type, &block_alignment)))
++    {
++        TRACE_(dmo)("returning %#lx.\n", hr);
++        return hr;
++    }
++    if (flags & DMO_SET_TYPEF_TEST_ONLY)
++    {
++        IMFMediaType_Release(media_type);
++        return S_OK;
++    }
++
++    resampler_destroy_transform(impl);
++    if (impl->input_type)
++        IMFMediaType_Release(impl->input_type);
++    impl->input_type = media_type;
++    impl->input_info.cbSize = block_alignment;
++
++    /* the output type stays set when the input type changes; rebuild the transform for the pair */
++    if (impl->output_type && FAILED(hr = try_create_wg_transform(impl)))
++    {
++        WARN_(dmo)("failed to create a transform for the new input type, hr %#lx.\n", hr);
++        resampler_clear_type(impl, FALSE);
++        return DMO_E_TYPE_NOT_ACCEPTED;
++    }
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD index,
+         const DMO_MEDIA_TYPE *type, DWORD flags)
+ {
+-    FIXME("iface %p, index %lu, type %p, flags %#lx stub!\n", iface, index, type, flags);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++    IMFMediaType *media_type;
++    UINT32 block_alignment;
++    HRESULT hr;
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, type %p, flags %#lx stub!\n", iface, index, type, flags);
++    TRACE_(dmo)("iface %p, index %lu, type %s, flags %#lx.\n", iface, index, debugstr_dmo_audio_type(type), flags);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!type || (flags & DMO_SET_TYPEF_CLEAR))
++    {
++        resampler_clear_type(impl, TRUE);
++        return S_OK;
++    }
++
++    if (!impl->input_type)
++        return DMO_E_TYPE_NOT_SET;
++    if (FAILED(hr = media_type_from_dmo(type, &media_type, &block_alignment)))
++    {
++        TRACE_(dmo)("returning %#lx.\n", hr);
++        return hr;
++    }
++    if (flags & DMO_SET_TYPEF_TEST_ONLY)
++    {
++        IMFMediaType_Release(media_type);
++        return S_OK;
++    }
++
++    resampler_destroy_transform(impl);
++    if (impl->output_type)
++        IMFMediaType_Release(impl->output_type);
++    impl->output_type = media_type;
++    impl->output_info.cbSize = block_alignment;
++
++    if (FAILED(hr = try_create_wg_transform(impl)))
++    {
++        WARN_(dmo)("failed to create a transform, hr %#lx.\n", hr);
++        resampler_clear_type(impl, TRUE);
++        return DMO_E_TYPE_NOT_ACCEPTED;
++    }
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+ {
+-    FIXME("iface %p, index %lu, type %p stub!\n", iface, index, type);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, type %p stub!\n", iface, index, type);
++    TRACE_(dmo)("iface %p, index %lu, type %p.\n", iface, index, type);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!impl->input_type)
++        return DMO_E_TYPE_NOT_SET;
++    if (!type)
++        return E_POINTER;
++    return MFInitAMMediaTypeFromMFMediaType(impl->input_type, FORMAT_WaveFormatEx, (AM_MEDIA_TYPE *)type);
+ }
+ 
+ static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+ {
+-    FIXME("iface %p, index %lu, type %p stub!\n", iface, index, type);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, type %p stub!\n", iface, index, type);
++    TRACE_(dmo)("iface %p, index %lu, type %p.\n", iface, index, type);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!impl->output_type)
++        return DMO_E_TYPE_NOT_SET;
++    if (!type)
++        return E_POINTER;
++    return MFInitAMMediaTypeFromMFMediaType(impl->output_type, FORMAT_WaveFormatEx, (AM_MEDIA_TYPE *)type);
+ }
+ 
+ static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size,
+         DWORD *lookahead, DWORD *alignment)
+ {
+-    FIXME("iface %p, index %lu, size %p, lookahead %p, alignment %p stub!\n", iface, index, size,
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, size %p, lookahead %p, alignment %p stub!\n", iface, index, size,
+             lookahead, alignment);
+-    return E_NOTIMPL;
++    TRACE_(dmo)("iface %p, index %lu, size %p, lookahead %p, alignment %p.\n", iface, index, size, lookahead, alignment);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!size || !lookahead || !alignment)
++        return E_POINTER;
++    if (!impl->input_type || !impl->output_type)
++        return DMO_E_TYPE_NOT_SET;
++    *size = impl->input_info.cbSize;
++    *lookahead = 0;
++    *alignment = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+ {
+-    FIXME("iface %p, index %lu, size %p, alignment %p stub!\n", iface, index, size, alignment);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, size %p, alignment %p stub!\n", iface, index, size, alignment);
++    TRACE_(dmo)("iface %p, index %lu, size %p, alignment %p.\n", iface, index, size, alignment);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!size || !alignment)
++        return E_POINTER;
++    if (!impl->input_type || !impl->output_type)
++        return DMO_E_TYPE_NOT_SET;
++    *size = impl->output_info.cbSize;
++    *alignment = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_GetInputMaxLatency(IMediaObject *iface, DWORD index, REFERENCE_TIME *latency)
+@@ -696,47 +976,142 @@
+ 
+ static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++    HRESULT hr;
++
++    NEUTRON_DMO_STUB("iface %p stub!\n", iface);
++    TRACE_(dmo)("iface %p.\n", iface);
++
++    if (!impl->wg_transform)
++        return S_OK;
++    if (FAILED(hr = wg_transform_flush(impl->wg_transform)))
++        return hr;
++    wg_sample_queue_flush(impl->wg_sample_queue, TRUE);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_Discontinuity(IMediaObject *iface, DWORD index)
+ {
+-    FIXME("iface %p, index %lu stub!\n", iface, index);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p, index %lu stub!\n", iface, index);
++    TRACE_(dmo)("iface %p, index %lu.\n", iface, index);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!impl->wg_transform)
++        return DMO_E_TYPE_NOT_SET;
++    /* the remaining output is produced by the following ProcessOutput calls, as for any DMO */
++    return wg_transform_drain(impl->wg_transform);
+ }
+ 
+ static HRESULT WINAPI media_object_AllocateStreamingResources(IMediaObject *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p stub!\n", iface);
++    TRACE_(dmo)("iface %p.\n", iface);
++
++    return impl->wg_transform ? S_OK : DMO_E_TYPE_NOT_SET;
+ }
+ 
+ static HRESULT WINAPI media_object_FreeStreamingResources(IMediaObject *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++
++    NEUTRON_DMO_STUB("iface %p stub!\n", iface);
++    TRACE_(dmo)("iface %p.\n", iface);
++
++    if (impl->wg_transform)
++        wg_transform_flush(impl->wg_transform);
++    wg_sample_queue_flush(impl->wg_sample_queue, TRUE);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD index, DWORD *flags)
+ {
+-    FIXME("iface %p, index %lu, flags %p stub!\n", iface, index, flags);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++    bool accepts_input = false;
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, flags %p stub!\n", iface, index, flags);
++    TRACE_(dmo)("iface %p, index %lu, flags %p.\n", iface, index, flags);
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!flags)
++        return E_POINTER;
++    if (!impl->wg_transform)
++        return DMO_E_TYPE_NOT_SET;
++    if (!wg_transform_get_status(impl->wg_transform, &accepts_input))
++        return E_FAIL;
++    *flags = accepts_input ? DMO_INPUT_STATUSF_ACCEPT_DATA : 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
+         IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
+ {
+-    FIXME("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s stub!\n", iface,
++    struct resampler *impl = impl_from_IMediaObject(iface);
++    HRESULT hr;
++
++    NEUTRON_DMO_STUB("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s stub!\n", iface,
+             index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
+-    return E_NOTIMPL;
++    TRACE_(dmo)("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s.\n", iface,
++            index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
++
++    if (index > 0)
++        return DMO_E_INVALIDSTREAMINDEX;
++    if (!buffer)
++        return E_POINTER;
++    if (!impl->wg_transform)
++        return DMO_E_TYPE_NOT_SET;
++
++    hr = wg_transform_push_dmo(impl->wg_transform, buffer, flags, timestamp, timelength, impl->wg_sample_queue);
++    if (hr == MF_E_NOTACCEPTING)
++        hr = DMO_E_NOTACCEPTING;
++    TRACE_(dmo)("returning %#lx.\n", hr);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
+         DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+ {
+-    FIXME("iface %p, flags %#lx, count %lu, buffers %p, status %p stub!\n", iface, flags, count, buffers, status);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IMediaObject(iface);
++    DWORD length = 0;
++    HRESULT hr;
++
++    NEUTRON_DMO_STUB("iface %p, flags %#lx, count %lu, buffers %p, status %p stub!\n", iface, flags, count,
++            buffers, status);
++    TRACE_(dmo)("iface %p, flags %#lx, count %lu, buffers %p, status %p.\n", iface, flags, count, buffers, status);
++
++    if (count != 1 || !buffers)
++        return E_INVALIDARG;
++    if (status)
++        *status = 0;
++    if (!impl->wg_transform)
++        return DMO_E_TYPE_NOT_SET;
++    buffers[0].dwStatus = 0;
++    if (!buffers[0].pBuffer)
++        return E_POINTER;
++
++    if ((hr = wg_transform_read_dmo(impl->wg_transform, buffers)) == MF_E_TRANSFORM_STREAM_CHANGE)
++        hr = wg_transform_read_dmo(impl->wg_transform, buffers);
++
++    if (SUCCEEDED(hr))
++        wg_sample_queue_flush(impl->wg_sample_queue, false);
++    else if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
++    {
++        buffers[0].dwStatus = 0;
++        hr = S_FALSE;
++    }
++
++    if (TRACE_ON(dmo))
++    {
++        BYTE *data;
++        IMediaBuffer_GetBufferAndLength(buffers[0].pBuffer, &data, &length);
++        TRACE_(dmo)("returning %#lx, length %lu, status %#lx.\n", hr, length, buffers[0].dwStatus);
++    }
++    return hr;
+ }
+ 
+ static HRESULT WINAPI media_object_Lock(IMediaObject *iface, LONG lock)
+@@ -899,14 +1274,63 @@
+ 
+ static HRESULT WINAPI resampler_props_SetHalfFilterLength(IWMResamplerProps *iface, LONG length)
+ {
+-    FIXME("iface %p, count %lu stub!\n", iface, length);
+-    return E_NOTIMPL;
++    NEUTRON_DMO_STUB("iface %p, count %lu stub!\n", iface, length);
++    /* NEUTRON: 1..60 is the documented quality range; GStreamer's audioresample keeps its own filter length. */
++    TRACE_(dmo)("iface %p, length %ld.\n", iface, length);
++    if (length < 1 || length > 60)
++        return E_INVALIDARG;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI resampler_props_SetUserChannelMtx(IWMResamplerProps *iface, ChMtxType *conversion_matrix)
+ {
+-    FIXME("iface %p, userChannelMtx %p stub!\n", iface, conversion_matrix);
+-    return E_NOTIMPL;
++    struct resampler *impl = impl_from_IWMResamplerProps(iface);
++    UINT32 in, out, i, o;
++    BOOL identity;
++    HRESULT hr;
++
++    NEUTRON_DMO_STUB("iface %p, userChannelMtx %p stub!\n", iface, conversion_matrix);
++    TRACE_(dmo)("iface %p, userChannelMtx %p.\n", iface, conversion_matrix);
++
++    /* the matrix has input x output coefficients, so both types must be set to know its size */
++    if (!conversion_matrix)
++        return E_POINTER;
++    in = media_type_channels(impl->input_type);
++    out = media_type_channels(impl->output_type);
++    if (!in || !out)
++        return DMO_E_TYPE_NOT_SET;
++    if (in * out > ARRAY_SIZE(impl->matrix))
++        return E_INVALIDARG;
++
++    /* Coefficients are read output-major (output o, input i at o * inputs + i), as GStreamer's
++     * mix-matrix and XAudio2's level matrix; for symmetric matrices the order does not matter. */
++    identity = in == out;
++    for (o = 0; o < out; ++o)
++        for (i = 0; i < in; ++i)
++        {
++            impl->matrix[o * in + i] = conversion_matrix[o * in + i];
++            if (conversion_matrix[o * in + i] != (o == i ? 1.0f : 0.0f)) identity = FALSE;
++        }
++    if (TRACE_ON(dmo))
++        for (o = 0; o < out; ++o)
++            TRACE_(dmo)("output %u: %s\n", o, wine_dbg_sprintf("%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f", in > 0 ? impl->matrix[o * in] : 0,
++                    in > 1 ? impl->matrix[o * in + 1] : 0, in > 2 ? impl->matrix[o * in + 2] : 0, in > 3 ? impl->matrix[o * in + 3] : 0,
++                    in > 4 ? impl->matrix[o * in + 4] : 0, in > 5 ? impl->matrix[o * in + 5] : 0, in > 6 ? impl->matrix[o * in + 6] : 0,
++                    in > 7 ? impl->matrix[o * in + 7] : 0));
++
++    /* an identity matrix is what the converter does by itself for equal channel counts */
++    impl->matrix_in = identity ? 0 : in;
++    impl->matrix_out = identity ? 0 : out;
++
++    resampler_destroy_transform(impl);
++    if (FAILED(hr = try_create_wg_transform(impl)))
++    {
++        WARN_(dmo)("failed to create a transform with the channel matrix, hr %#lx.\n", hr);
++        impl->matrix_in = impl->matrix_out = 0;
++        try_create_wg_transform(impl);
++        return E_INVALIDARG;
++    }
++    return S_OK;
+ }
+ 
+ static const IWMResamplerPropsVtbl resampler_props_vtbl =
+--- a/dlls/winegstreamer/unixlib.h	2026-11-14 10:23:43.751641628 -0500
++++ b/dlls/winegstreamer/unixlib.h	2026-11-14 10:23:43.752641667 -0500
+@@ -340,6 +340,10 @@
+     BOOL allow_format_change;
+     BOOL low_latency;
+     BOOL preserve_timestamps;
++    /* NEUTRON: audioconvert mix-matrix, [output][input], set when mix_matrix_out and mix_matrix_in are nonzero */
++    UINT32 mix_matrix_in;
++    UINT32 mix_matrix_out;
++    float mix_matrix[64];
+ };
+ 
+ struct wg_transform_create_params
+--- a/dlls/winegstreamer/wg_transform.c	2026-11-14 10:23:43.753641706 -0500
++++ b/dlls/winegstreamer/wg_transform.c	2026-11-14 10:23:43.754641745 -0500
+@@ -629,6 +629,33 @@
+     return ret;
+ }
+ 
++/* NEUTRON: a channel matrix the caller set (the audio resampler's IWMResamplerProps::SetUserChannelMtx). */
++static void set_audio_mix_matrix(GstElement *element, const struct wg_transform_attrs *attrs)
++{
++    GValue matrix = G_VALUE_INIT;
++    UINT32 i, o;
++
++    g_value_init(&matrix, GST_TYPE_ARRAY);
++    for (o = 0; o < attrs->mix_matrix_out; ++o)
++    {
++        GValue row = G_VALUE_INIT;
++
++        g_value_init(&row, GST_TYPE_ARRAY);
++        for (i = 0; i < attrs->mix_matrix_in; ++i)
++        {
++            GValue value = G_VALUE_INIT;
++
++            g_value_init(&value, G_TYPE_FLOAT);
++            g_value_set_float(&value, attrs->mix_matrix[o * attrs->mix_matrix_in + i]);
++            gst_value_array_append_and_take_value(&row, &value);
++        }
++        gst_value_array_append_and_take_value(&matrix, &row);
++    }
++    g_object_set_property(G_OBJECT(element), "mix-matrix", &matrix);
++    g_value_unset(&matrix);
++    GST_INFO("Set a %ux%u mix-matrix on %" GST_PTR_FORMAT, attrs->mix_matrix_out, attrs->mix_matrix_in, element);
++}
++
+ static bool transform_create_converter_elements(struct wg_transform *transform,
+         const gchar *output_mime, GstElement **first, GstElement **last)
+ {
+@@ -648,6 +675,10 @@
+         if (!(element = create_element("audioconvert", "base"))
+                 || !append_element(transform->container, element, first, last))
+             return false;
++        if (transform->attrs.mix_matrix_in && transform->attrs.mix_matrix_out
++                && transform->attrs.mix_matrix_in * transform->attrs.mix_matrix_out
++                <= ARRAY_SIZE(transform->attrs.mix_matrix))
++            set_audio_mix_matrix(element, &transform->attrs);
+         if (!(element = create_element("audioresample", "base"))
+                 || !append_element(transform->container, element, first, last))
+             return false;

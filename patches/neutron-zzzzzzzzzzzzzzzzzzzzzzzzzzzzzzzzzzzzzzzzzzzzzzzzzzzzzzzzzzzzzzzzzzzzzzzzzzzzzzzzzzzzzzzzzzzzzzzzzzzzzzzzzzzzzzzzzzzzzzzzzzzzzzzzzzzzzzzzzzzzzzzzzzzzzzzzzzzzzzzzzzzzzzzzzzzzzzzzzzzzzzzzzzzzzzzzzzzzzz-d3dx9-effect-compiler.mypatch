@@ -1,0 +1,271 @@
+vMix 29 (his, 11-13 and 11-14 on 199): "vmix crashed after I entered my email for a trial" / "vmix crashed again."
+He saw vMix's own error dialog ("vMix Error -- Attempted to read or write protected memory ... D3DStartup", which he
+read as a d2d error); dismissing it ends vMix.
+
+Mechanism (SOLID): vMix starts its Direct3D 9 engine right after registration. Its SlimDX layer creates every shader
+with D3DXCreateEffectCompiler + GetFunctionByName("main") + CompileShader("vs_3_0"/"ps_3_0"). vMix ships Microsoft's
+d3dx9_43.dll, but Wine loads its BUILTIN d3dx9_43 (load-order heuristics: vendor Microsoft -> builtin). Wine's
+ID3DXEffectCompiler was a stub: D3DXCreateEffectCompiler returned D3D_OK without ever writing *messages, and
+GetFunctionByName / CompileShader / CompileEffect returned NULL / E_NOTIMPL. SlimDX passes an uninitialized
+ID3DXBuffer* for the messages and reads it back unconditionally -> call through a garbage vtable -> access violation
+in SlimDX.Utilities.BufferToString (vMix's log: "D3DStartup ... AccessViolationException ... EffectCompiler..ctor").
+With only the messages fixed, CompileShader's E_NOTIMPL still stops the engine ("Direct3D9Exception").
+
+Windows behavior (documented D3DX9 contract, and what the vMix release does on Windows): D3DXCreateEffectCompiler
+always sets ppCompilationErrors (messages or NULL); a source without techniques is a valid effect for the compiler;
+GetFunctionByName returns a handle for a function; CompileShader compiles that function for the target and returns
+bytecode + constant table; CompileEffect returns the compiled effect binary. This patch implements that: creation
+preprocesses the source (resolving #include/#define while the caller's ID3DXInclude is alive), CompileShader goes
+through D3DXCompileShader on that source with the function as the entry point, CompileEffect through D3DCompile
+"fx_2_0" (the same path D3DXCreateEffect already uses for text effects). Handles are names (as everywhere in d3dx9).
+
+Not covered: GetDesc/GetFunction(index)/technique/parameter queries and Set*/Get* on the compiler stay stubs (would
+need an effect parser; nothing in vMix calls them). GetFunctionByName does not parse the source, so an unknown name
+gets a handle and fails at CompileShader instead of returning NULL; a syntax error fails at CompileShader /
+CompileEffect instead of at creation. CompileEffect is limited by vkd3d's fx_2_0 writer exactly like
+D3DXCreateEffect from source (passes with state assignments: "E5017 not yet implemented"). Separate, NOT this patch:
+vMix's audio thread calls the resampler DMO (resampledmo -> winegstreamer resampler.c IMediaObject, all stubs)
+SetInputType ~50x/s -> E_NOTIMPL (the 1,082 managed exceptions in his trace); vMix stays up with it.
+
+Lab evidence (runtime 11.10-199vx = 199 + this patch's d3dx9_43/d3dx9_36 x86_64 (i386 d3dx9_43 also builds clean); reflink of his signin vMix prefix,
+already trial-registered, no new registration; nested desk at 1.75; vMix 29.0.0.49 x64):
+- 199 (unpatched) 1/1 and kill switch 2/2: "vMix Error ... D3DStartup" dialog in every shot, a new D3DStartup entry
+  in vMix's own log each run.
+- Patch on 2/2 (+1 traced run): main window "vMix Trial - 29.0.0.49 x64" in every shot, alive at 150 s, 30 fps,
+  Audio Mixer button shown, no D3DStartup entry; +d3dx trace: 12 vs_3_0 + 10 ps_3_0 CompileShader calls succeed.
+- Probe (vmx1/probe/fxprobe.exe, Wine): patched -> create sets errs NULL, CompileShader vs_3_0 836 bytes + constant
+  table (2 constants); unpatched/kill switch -> errs UNTOUCHED, E_NOTIMPL.
+- Premiere 2026 / Photoshop 2026: their binaries reference no d3dx9_* DLL (0 files; d3d11.dll found in 116 / 5),
+  so this patch cannot reach them.
+
+Kill switch: NEUTRON_D3DX_FXCOMPILER=0 restores the stub.
+
+--- a/dlls/d3dx9_36/effect.c
++++ b/dlls/d3dx9_36/effect.c
+@@ -218,8 +218,59 @@
+ {
+     ID3DXEffectCompiler ID3DXEffectCompiler_iface;
+     LONG ref;
++
++    /* NEUTRON: the effect source with its #includes and macros resolved at creation (the caller's ID3DXInclude
++     * and macros need not outlive D3DXCreateEffectCompiler), and the creation flags. */
++    ID3DBlob *source;
++    DWORD flags;
++    /* NEUTRON: function handles handed out by GetFunctionByName(); a handle is the function's name, stable for
++     * the compiler's lifetime. */
++    char **function_names;
++    unsigned int function_count;
+ };
+ 
++/* NEUTRON: kill switch for the ID3DXEffectCompiler implementation (NEUTRON_D3DX_FXCOMPILER=0 restores the stub). */
++static BOOL neutron_fxcompiler_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        const char *e = getenv("NEUTRON_D3DX_FXCOMPILER");
++        enabled = !(e && e[0] == '0');
++        ERR("neutron-gateresolved: NEUTRON_D3DX_FXCOMPILER = %d%s\n", enabled, e ? "" : " (default)");
++    }
++    return enabled;
++}
++
++/* Effect compiler flags are D3DXSHADER_* plus the D3DXFX_* creation flags; only the former reach the HLSL compiler,
++ * as in d3dx9_effect_init(). */
++static HRESULT neutron_fxcompiler_compile(ID3DBlob *source, DWORD flags, ID3DBlob **binary, ID3DBlob **errors)
++{
++#if D3DX_SDK_VERSION <= 36
++    UINT compile_flags = D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
++#else
++    UINT compile_flags = 0;
++#endif
++    HRESULT hr;
++
++    compile_flags |= flags & ~(D3DXFX_NOT_CLONEABLE | D3DXFX_LARGEADDRESSAWARE);
++    *binary = NULL;
++    hr = D3DCompile(ID3D10Blob_GetBufferPointer(source), ID3D10Blob_GetBufferSize(source), NULL, NULL, NULL,
++            NULL, "fx_2_0", compile_flags, 0, binary, errors);
++    if (SUCCEEDED(hr) && !*binary)
++    {
++        FIXME("No output from effect compilation.\n");
++        hr = D3DERR_INVALIDCALL;
++    }
++    if (FAILED(hr) && *binary)
++    {
++        ID3D10Blob_Release(*binary);
++        *binary = NULL;
++    }
++    return hr;
++}
++
+ static HRESULT d3dx9_effect_init_from_binary(struct d3dx_effect *effect,
+         struct IDirect3DDevice9 *device, const char *data, SIZE_T data_size,
+         unsigned int flags, struct ID3DXEffectPool *pool, const char *skip_constants_string);
+@@ -4720,6 +4771,13 @@
+ 
+     if (!refcount)
+     {
++        unsigned int i;
++
++        if (compiler->source)
++            ID3D10Blob_Release(compiler->source);
++        for (i = 0; i < compiler->function_count; ++i)
++            free(compiler->function_names[i]);
++        free(compiler->function_names);
+         free(compiler);
+     }
+ 
+@@ -4836,6 +4894,34 @@
+ 
+ static D3DXHANDLE WINAPI ID3DXEffectCompilerImpl_GetFunctionByName(ID3DXEffectCompiler *iface, const char *name)
+ {
++    struct ID3DXEffectCompilerImpl *compiler = impl_from_ID3DXEffectCompiler(iface);
++
++    if (neutron_fxcompiler_enabled() && compiler->source)
++    {
++        unsigned int i;
++        char **names, *copy;
++
++        TRACE("iface %p, name %s.\n", iface, debugstr_a(name));
++
++        /* NEUTRON: the handle is a private copy of the name, which CompileShader() compiles as the entry point.
++         * The source is not parsed here, so an unknown name is reported by CompileShader(), not by a NULL
++         * handle as on native. */
++        if (!name || !*name)
++            return NULL;
++        for (i = 0; i < compiler->function_count; ++i)
++        {
++            if (!strcmp(compiler->function_names[i], name))
++                return compiler->function_names[i];
++        }
++        if (!(names = realloc(compiler->function_names, (compiler->function_count + 1) * sizeof(*names))))
++            return NULL;
++        compiler->function_names = names;
++        if (!(copy = strdup(name)))
++            return NULL;
++        compiler->function_names[compiler->function_count++] = copy;
++        return copy;
++    }
++
+     FIXME("iface %p, name %s stub!\n", iface, debugstr_a(name));
+ 
+     return NULL;
+@@ -5165,15 +5251,79 @@
+ static HRESULT WINAPI ID3DXEffectCompilerImpl_CompileEffect(ID3DXEffectCompiler *iface, DWORD flags,
+         ID3DXBuffer **effect, ID3DXBuffer **error_msgs)
+ {
+-    FIXME("iface %p, flags %#lx, effect %p, error_msgs %p stub!\n", iface, flags, effect, error_msgs);
++    struct ID3DXEffectCompilerImpl *compiler = impl_from_ID3DXEffectCompiler(iface);
++    ID3DBlob *binary = NULL, *errors = NULL;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    if (!neutron_fxcompiler_enabled() || !compiler->source)
++    {
++        FIXME("iface %p, flags %#lx, effect %p, error_msgs %p stub!\n", iface, flags, effect, error_msgs);
++        return E_NOTIMPL;
++    }
++
++    TRACE("iface %p, flags %#lx, effect %p, error_msgs %p.\n", iface, flags, effect, error_msgs);
++
++    /* NEUTRON: like native d3dx9, hand back the compiled effect binary (loadable with D3DXCreateEffect) and the
++     * compiler's messages, or NULL when there are none. */
++    if (error_msgs)
++        *error_msgs = NULL;
++    if (!effect)
++        return D3DERR_INVALIDCALL;
++    *effect = NULL;
++
++    if (FAILED(hr = neutron_fxcompiler_compile(compiler->source, flags, &binary, &errors)))
++    {
++        WARN("Failed to compile effect, hr %#lx.\n", hr);
++        if (error_msgs)
++            *error_msgs = (ID3DXBuffer *)errors;
++        else if (errors)
++            ID3D10Blob_Release(errors);
++        return hr;
++    }
++
++    if (error_msgs)
++        *error_msgs = (ID3DXBuffer *)errors;
++    else if (errors)
++        ID3D10Blob_Release(errors);
++    *effect = (ID3DXBuffer *)binary;
++    return D3D_OK;
+ }
+ 
+ static HRESULT WINAPI ID3DXEffectCompilerImpl_CompileShader(ID3DXEffectCompiler *iface, D3DXHANDLE function,
+         const char *target, DWORD flags, ID3DXBuffer **shader, ID3DXBuffer **error_msgs,
+         ID3DXConstantTable **constant_table)
+ {
++    struct ID3DXEffectCompilerImpl *compiler = impl_from_ID3DXEffectCompiler(iface);
++
++    if (neutron_fxcompiler_enabled() && compiler->source)
++    {
++        TRACE("iface %p, function %p, target %s, flags %#lx, shader %p, error_msgs %p, constant_table %p.\n",
++                iface, function, debugstr_a(target), flags, shader, error_msgs, constant_table);
++
++        if (error_msgs)
++            *error_msgs = NULL;
++        if (constant_table)
++            *constant_table = NULL;
++        /* NEUTRON: compile that function of the effect source for the target, which is what native does. The
++         * handle is one of ours from GetFunctionByName() (a copy of the name) or, as everywhere in d3dx9
++         * effects unless the effect was created D3DXFX_LARGEADDRESSAWARE, the function's name itself. */
++        if (!function || !target || !shader)
++            return D3DERR_INVALIDCALL;
++        if (compiler->flags & D3DXFX_LARGEADDRESSAWARE)
++        {
++            unsigned int i;
++
++            for (i = 0; i < compiler->function_count; ++i)
++                if (function == compiler->function_names[i]) break;
++            if (i == compiler->function_count)
++                return D3DERR_INVALIDCALL;
++        }
++        TRACE("Compiling function %s for %s.\n", debugstr_a(function), debugstr_a(target));
++        return D3DXCompileShader(ID3D10Blob_GetBufferPointer(compiler->source),
++                ID3D10Blob_GetBufferSize(compiler->source), NULL, NULL, function, target,
++                flags & ~(D3DXFX_NOT_CLONEABLE | D3DXFX_LARGEADDRESSAWARE), shader, error_msgs, constant_table);
++    }
++
+     FIXME("iface %p, function %p, target %s, flags %#lx, shader %p, error_msgs %p, constant_table %p stub!\n",
+             iface, function, debugstr_a(target), flags, shader, error_msgs, constant_table);
+ 
+@@ -6895,6 +7045,35 @@
+     compiler->ID3DXEffectCompiler_iface.lpVtbl = &ID3DXEffectCompiler_Vtbl;
+     compiler->ref = 1;
+ 
++    if (neutron_fxcompiler_enabled())
++    {
++        ID3DBlob *errors = NULL;
++        HRESULT hr;
++
++        /* NEUTRON: like native d3dx9, *messages always receives the messages or NULL: SlimDX's EffectCompiler
++         * passes an uninitialized ID3DXBuffer * and reads it back unconditionally (vMix "D3DStartup" access
++         * violation). The source is preprocessed here, so #include/#define errors fail creation; it is
++         * compiled by CompileEffect() / CompileShader(). A source without techniques is valid here: vMix
++         * hands over a single vertex shader function and compiles it with CompileShader(). */
++        if (messages)
++            *messages = NULL;
++        compiler->flags = eflags;
++        hr = D3DPreprocess(data, data_size, NULL, defines, include, &compiler->source, &errors);
++        if (messages)
++            *messages = errors;
++        else if (errors)
++            ID3D10Blob_Release(errors);
++        if (FAILED(hr))
++        {
++            WARN("Failed to preprocess effect, hr %#lx.\n", hr);
++            if (compiler->source)
++                ID3D10Blob_Release(compiler->source);
++            compiler->source = NULL;
++            return hr;
++        }
++        return D3D_OK;
++    }
++
+     FIXME("ID3DXEffectCompiler implementation is only a stub.\n");
+ 
+     return D3D_OK;

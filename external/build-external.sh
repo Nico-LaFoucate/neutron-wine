@@ -210,7 +210,10 @@ must = {
                                       b"NEUTRON_DXVK_COMPOSITION_PRESENT",    # 0007, 11.10-185
                                       b"NEUTRON_DISABLE_INLINE_COPY_SKIP",    # 0008, 11.10-185
                                       b"NEUTRON_DXVK_SWAPSTATE_UNLOCKED"],    # 0009, 11.10-190
-    "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd"],
+    "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
+                                     b"NEUTRON_DXVK_HIDE_NVIDIA"],            # dxvk-dxgi 0007: the real GPU vendor
+    # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.
+    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA"],
     # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
     "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
     "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
@@ -239,7 +242,8 @@ dxgi_never = [b"\xa1\xf6\xd0\xb5\x4e\x7c\x2a\x4d\x9b\x8e\x3f\x5a\x2c\x1d\x0e\x9f
 # sleep instead of spin, NEUTRON_DXVK_VBLANK_SPIN=1 brings back the spin.
 # 0006 (11.10-188) never reports a vblank early or twice.
 dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN",
-                 b"NEUTRON_DXVK_VBLANK_EARLY"}   # 0006 (11.10-188): =1 brings back 0005's single sleep
+                 b"NEUTRON_DXVK_VBLANK_EARLY",   # 0006 (11.10-188): =1 brings back 0005's single sleep
+                 b"NEUTRON_DXVK_HIDE_NVIDIA"}    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
 home_needles = [home.encode() + b"/", (home + "/").encode("utf-16-le"),
                 home.replace("/", "\\").encode(), home.replace("/", "\\").encode("utf-16-le")]
 # DXVK's version is `git describe --dirty=+`; the hash abbreviation length varies by clone.

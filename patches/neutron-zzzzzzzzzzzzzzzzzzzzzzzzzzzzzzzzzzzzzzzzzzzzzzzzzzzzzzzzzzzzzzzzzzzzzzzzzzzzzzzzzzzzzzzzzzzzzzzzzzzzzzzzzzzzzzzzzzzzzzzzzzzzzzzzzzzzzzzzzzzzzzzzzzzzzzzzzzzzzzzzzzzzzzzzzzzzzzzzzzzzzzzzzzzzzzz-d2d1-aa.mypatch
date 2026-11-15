@@ -1,0 +1,1080 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] d2d1: Antialias PER_PRIMITIVE fills and strokes like Windows (NEUTRON_D2D_AA).
+
+What he saw: "some UI elements have a jagged step/aliased look to them. On Windows these UI elements looks smooth."
+Premiere's scrollbar circles, timeline buttons and workspace icons have stair-stepped edges.
+
+Mechanism (SOLID): d2d1 stored the antialias mode and never used it. Targets are single-sample and the shape pixel shader
+decides each pixel by a pixel-centre pass/fail test, so PER_PRIMITIVE (the D2D default; 97% of Premiere's draws) drew
+exactly like ALIASED. Premiere's round shapes arrive as pre-flattened polygons, so only antialiasing straight triangle
+edges reaches them.
+
+Windows behavior (his Windows PC, aaprobe/aaprobe2, DC render target): PER_PRIMITIVE shades edge pixels by the exact
+area the shape covers (his numbers match the exact box-filtered area within a few pixels; a fractional-position
+FillRectangle matches it exactly); ALIASED shades none.
+
+Fix (dlls/d2d1/device.c, d2d1_private.h), PER_PRIMITIVE only:
+- axis-aligned rectangles: exact pixel overlap, one draw;
+- other fills: the exact area of each pixel inside the shape, computed in the pixel shader from the shape's edges (Wine's
+  unchanged tessellation, curves cut into 16 straight steps); one draw, no mask, no render-target switch;
+- strokes, and fills over the edge budget (4096 edges or 2^25 edge x pixel work): two-pass coverage mask, 32 samples per
+  pixel (2x2 sub-pixels x 8 samples).
+ALIASED is unchanged. Kill switch: NEUTRON_D2D_AA=0 restores the old aliased behavior for every mode.
+
+Not covered: strokes are mask-based (32 coverage levels, ~2x stroke cost, curved strokes slightly wide: DrawEllipse 372
+vs Windows 359 lit at 168 dpi); curves cut into 16 steps, so very large arcs are slightly polygonal; large outline text
+now gets antialiasing (as on Windows).
+
+Lab evidence (runtime 11.10-194jg, probes at 168 / 96 dpi, PER_PRIMITIVE lit/partial, Windows vs fix):
+  FillEllipse 1437/126 vs 1460/155 | 489/75 vs 498/91      FillRndRect 2671/190 vs 2686/207 | 888/110 vs 894/116
+  DrawEllipse 359/191 vs 372/211 | 141/112 vs 150/123      PolyCircle 1459/152 vs 1461/160 | 497/87 vs 498/91
+  PolyTri 647/128 vs 649/129 | 229/75 vs 230/74            FracRect 1440/148 vs 1440/148 | 504/86 vs 504/86
+  Line1DIP 147/108 vs 151/120 | 62/62 vs 64/64
+  Kill switch: 0 partial on every row (n=2). ALIASED: 0 partial, same lit with and without the fix.
+  Wine d2d1 tests (d2d1_full.exe --single): wined3d 0/17045 stock, fix and kill; DXVK prefix 2 failures in every arm
+  incl. stock 194 (d2d1.c:15665 Map E_INVALIDARG, DXVK).
+  Cost (aaperf, 168 dpi, wall per frame, fix vs kill): 150 polygon fills 1315/1320 vs 1560 us; 150 fractional rects 1165 vs
+  1655 us; 50 strokes 2361 vs 1138 us.
+  Premiere 2026 (lab PgM-jag1-a, final build): scrollbar circles and timeline button corners graded (crops x8: 59-73 grey
+  levels vs 5-6 with NEUTRON_D2D_AA=0); icon bars at fractional positions get graded edges too (as FracRect on Windows).
+  CPU, all prefix processes: hover 30 s fix 5.38/4.05 s vs kill 8.05 (earlier kill runs 3.28/3.02: noisy); timeline zoom
+  25 s fix 7.18/8.64 vs kill 8.60 (earlier 8.79/7.41). No measurable slowdown (an 8-sample-mask-for-everything design
+  cost ~3.5x hover CPU and was dropped). Lightroom Classic / Photoshop not yet checked.
+---
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -570,6 +570,16 @@
+     BOOL pad[2];
+     struct d2d_brush_cb colour_brush;
+     struct d2d_brush_cb opacity_brush;
++    /* NEUTRON PER-PRIMITIVE AA: appended so the packing above is untouched.
++     * aa_mode 0 = binary edges (ALIASED, or the kill switch), 1 = writing the coverage
++     * mask, 2 = covering from the mask, 3 = axis-aligned rectangle (analytic coverage), 4 = exact
++ * area coverage from the shape's edge list (aa_edges edges).
++     * aa_rect = mask origin (mode 2) or the device-pixel rectangle (mode 3). */
++    float aa_rect[4];
++    unsigned int aa_mode;
++    unsigned int aa_samples;
++    unsigned int aa_edges;
++    unsigned int aa_pad;
+ };
+ 
+ struct d2d_vec4
+@@ -744,6 +754,23 @@
+     ID3D11DepthStencilState *stencil_state_test;
+     ID3D11BlendState *stencil_bs_nocolour;
+     unsigned int stencil_depth;         /* how many path masks are currently in force */
++    /* NEUTRON PER-PRIMITIVE AA: per-shape multisampled coverage mask (see device.c). */
++    int aa_state;                       /* 0 = not set up yet, 1 = ready, -1 = unavailable */
++    unsigned int aa_pass;               /* the d2d_ps_cb aa_mode of the draws in flight */
++    unsigned int aa_samples;
++    ID3D11Texture2D *aa_mask_tex;
++    ID3D11RenderTargetView *aa_mask_rtv;
++    ID3D11ShaderResourceView *aa_mask_srv;
++    unsigned int aa_mask_w, aa_mask_h;
++    ID3D11BlendState *aa_bs_mask;
++    ID3D11RasterizerState *aa_rs_mask;
++    D3D11_RECT aa_mask_scissor;
++    float aa_rect[4];
++    ID3D11Buffer *aa_edge_buf;          /* device-space edges of the fill being covered */
++    ID3D11ShaderResourceView *aa_edge_srv;
++    unsigned int aa_edge_count;
++    D2D1_RECT_F *aa_edge_tmp;           /* (x0, y0, x1, y1) per edge */
++    size_t aa_edge_tmp_size;
+     int stencil_pass;                   /* +1 = writing a mask, -1 = unwriting, 0 = normal draw */
+     ID2D1Geometry *stencil_mask[64];    /* kept so PopLayer can unwrite exactly what it wrote */
+     D2D1_MATRIX_3X2_F stencil_mask_transform[64];
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -1012,6 +1012,15 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON PER-PRIMITIVE AA: the passes of an antialiased shape (= d2d_ps_cb aa_mode). */
++#define NEUTRON_AA_PASS_MASK  1u
++#define NEUTRON_AA_PASS_COVER 2u
++#define NEUTRON_AA_PASS_RECT  3u
++#define NEUTRON_AA_PASS_EDGES 4u
++/* the mask has NEUTRON_AA_SS x NEUTRON_AA_SS pixels per device pixel, each multisampled */
++#define NEUTRON_AA_SS 2
++static void d2d_aa_release_mask(struct d2d_device_context *context);
++
+ static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
+         struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+@@ -1069,6 +1078,30 @@
+         scissor_rect.right = render_target->pixel_size.width;
+         scissor_rect.bottom = render_target->pixel_size.height;
+     }
++    /* NEUTRON PER-PRIMITIVE AA: the mask pass draws the shape into the multisampled coverage
++     * mask instead of the target. The viewport is shifted so that device pixel (x, y) lands on
++     * mask pixel (x, y) - origin; no clip, layer mask or blending applies here -- they all apply
++     * to the cover pass that follows, exactly as they would to the shape itself. */
++    if (render_target->aa_pass == NEUTRON_AA_PASS_MASK)
++    {
++        vp.TopLeftX = -NEUTRON_AA_SS * render_target->aa_rect[0];
++        vp.TopLeftY = -NEUTRON_AA_SS * render_target->aa_rect[1];
++        vp.Width *= NEUTRON_AA_SS;
++        vp.Height *= NEUTRON_AA_SS;
++        ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
++        ID3D11DeviceContext1_RSSetScissorRects(context, 1, &render_target->aa_mask_scissor);
++        ID3D11DeviceContext1_RSSetState(context, render_target->aa_rs_mask);
++        ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->aa_mask_rtv, NULL);
++        ID3D11DeviceContext1_OMSetBlendState(context, render_target->aa_bs_mask, NULL, D3D11_DEFAULT_SAMPLE_MASK);
++        ID3D11DeviceContext1_OMSetDepthStencilState(context, NULL, 0);
++        render_target->perf_prims++;
++        render_target->perf_extra_draws++;
++        if (ib)
++            ID3D11DeviceContext1_DrawIndexed(context, index_count, 0, 0);
++        else
++            ID3D11DeviceContext1_Draw(context, index_count, 0);
++        goto done;
++    }
+     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
+     ID3D11DeviceContext1_RSSetState(context, render_target->rs);
+     /* NEUTRON PATH-MASK STENCIL: bind the stencil when a shaped mask is in force, or when this
+@@ -1118,6 +1151,10 @@
+     }
+     if (opacity_brush)
+         d2d_brush_bind_resources(opacity_brush, render_target, 1);
++    if (render_target->aa_pass == NEUTRON_AA_PASS_COVER)
++        ID3D11DeviceContext1_PSSetShaderResources(context, 4, 1, &render_target->aa_mask_srv);
++    else if (render_target->aa_pass == NEUTRON_AA_PASS_EDGES)
++        ID3D11DeviceContext1_PSSetShaderResources(context, 5, 1, &render_target->aa_edge_srv);
+ 
+     /* NEUTRON LAYER-MASK RECTS: when a layer's mask is a set of rectangles, scissor the draw
+      * to each piece in turn instead of to their bounding box. D3D scissors one rect per draw,
+@@ -1161,6 +1198,15 @@
+             ID3D11DeviceContext1_Draw(context, index_count, 0);
+     }
+ 
++    if (render_target->aa_pass == NEUTRON_AA_PASS_COVER)
++    {
++        /* the mask becomes a render target again for the next shape */
++        ID3D11ShaderResourceView *null_srv = NULL;
++
++        ID3D11DeviceContext1_PSSetShaderResources(context, 4, 1, &null_srv);
++    }
++
++done:
+     /* NEUTRON: the state stays installed -- released at EndDraw/Flush. */
+     if (render_target->d3d_state_borrowed)
+     {
+@@ -1576,6 +1622,17 @@
+             ID3D11DepthStencilState_Release(context->stencil_state_test);
+         if (context->stencil_bs_nocolour)
+             ID3D11BlendState_Release(context->stencil_bs_nocolour);
++        /* NEUTRON PER-PRIMITIVE AA */
++        d2d_aa_release_mask(context);
++        if (context->aa_bs_mask)
++            ID3D11BlendState_Release(context->aa_bs_mask);
++        if (context->aa_rs_mask)
++            ID3D11RasterizerState_Release(context->aa_rs_mask);
++        if (context->aa_edge_srv)
++            ID3D11ShaderResourceView_Release(context->aa_edge_srv);
++        if (context->aa_edge_buf)
++            ID3D11Buffer_Release(context->aa_edge_buf);
++        free(context->aa_edge_tmp);
+         IDWriteRenderingParams_Release(context->default_text_rendering_params);
+         if (context->text_rendering_params)
+             IDWriteRenderingParams_Release(context->text_rendering_params);
+@@ -2188,6 +2245,12 @@
+     cb_data->is_arc = is_arc;
+     cb_data->pad[0] = 0;
+     cb_data->pad[1] = 0;
++    /* NEUTRON PER-PRIMITIVE AA: the pass in flight (0 outside the AA paths). */
++    memcpy(cb_data->aa_rect, context->aa_rect, sizeof(cb_data->aa_rect));
++    cb_data->aa_mode = context->aa_pass;
++    cb_data->aa_samples = context->aa_samples;
++    cb_data->aa_edges = context->aa_edge_count;
++    cb_data->aa_pad = 0;
+     if (!d2d_brush_fill_cb(brush, &cb_data->colour_brush))
+         WARN("Failed to initialize colour brush buffer.\n");
+     if (!d2d_brush_fill_cb(opacity_brush, &cb_data->opacity_brush))
+@@ -2255,6 +2318,645 @@
+     return S_OK;
+ }
+ 
++/* NEUTRON PER-PRIMITIVE AA ---------------------------------------------------------------------
++ *
++ * Direct2D's default antialias mode is D2D1_ANTIALIAS_MODE_PER_PRIMITIVE: every fill and stroke is
++ * blended with its own edge coverage. Wine stored the mode and ignored it -- single-sample targets
++ * and a pixel-center test (clip()) for every edge -- so PER_PRIMITIVE drew exactly like ALIASED and
++ * round UI shapes stair-stepped.
++ *
++ * Each fill and stroke in PER_PRIMITIVE mode is now blended with its edge coverage, as Direct2D does
++ * (measured on Windows: its partial-coverage pixel counts match the exact box-filtered area of the
++ * shape to within a few pixels, see the lab probes aaprobe/aaprobe2):
++ *   - an axis-aligned rectangle (FillRectangle, a rectangle geometry under an axis-aligned
++ *     transform): the exact overlap of the rectangle with each pixel, one draw;
++ *   - any other fill: the exact area of each pixel inside the shape, integrated in the pixel shader
++ *     from the shape's edges (taken from its unchanged tessellation, curves flattened), one draw
++ *     over the shape's bounds (see d2d_aa_fill_edges);
++ *   - strokes, and fills too large for the edge path: a two-pass coverage mask. MASK draws the
++ *     shape's own triangles (stroke quads and joins included) into a multisampled R8 mask with
++ *     2x2 mask pixels per device pixel, 8 samples each (32 per device pixel): straight edges are
++ *     sampled by the rasterizer, curved ones give their analytic coverage as alpha for
++ *     alpha-to-coverage, and overlapping triangles of one stroke are a union, never counted twice.
++ *     COVER then blends the brush over the shape's bounds scaled by the mean of the samples.
++ * Every cover draw goes through the normal clip, layer-mask and blend path. A pixel-aligned edge
++ * gives exactly the binary result, so aligned rectangles are unchanged, and ALIASED drawing is
++ * untouched. Kill switch: NEUTRON_D2D_AA=0 restores the old aliased behavior for every mode. */
++#define NEUTRON_AA_TILE 256u
++
++static BOOL neutron_d2d_aa(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        const char *e = getenv("NEUTRON_D2D_AA");
++        enabled = !(e && e[0] == '0');
++    }
++    return enabled;
++}
++
++static BOOL d2d_aa_setup(struct d2d_device_context *context)
++{
++    D3D11_RASTERIZER_DESC rs_desc;
++    D3D11_BLEND_DESC blend_desc;
++    UINT quality = 0;
++    HRESULT hr;
++
++    if (context->aa_state)
++        return context->aa_state > 0;
++    context->aa_state = -1;
++
++    if (SUCCEEDED(ID3D11Device1_CheckMultisampleQualityLevels(context->d3d_device,
++            DXGI_FORMAT_R8_UNORM, 8, &quality)) && quality)
++        context->aa_samples = 8;
++    else if (SUCCEEDED(ID3D11Device1_CheckMultisampleQualityLevels(context->d3d_device,
++            DXGI_FORMAT_R8_UNORM, 4, &quality)) && quality)
++        context->aa_samples = 4;
++    else
++    {
++        WARN("neutron-aa: no 8x or 4x R8 multisampling, shapes stay aliased.\n");
++        return FALSE;
++    }
++
++    memset(&blend_desc, 0, sizeof(blend_desc));
++    blend_desc.AlphaToCoverageEnable = TRUE;
++    blend_desc.RenderTarget[0].BlendEnable = FALSE;
++    blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
++    if (FAILED(hr = ID3D11Device1_CreateBlendState(context->d3d_device, &blend_desc, &context->aa_bs_mask)))
++    {
++        WARN("neutron-aa: CreateBlendState failed, hr %#lx.\n", hr);
++        return FALSE;
++    }
++
++    ID3D11RasterizerState_GetDesc(context->rs, &rs_desc);
++    rs_desc.MultisampleEnable = TRUE;
++    if (FAILED(hr = ID3D11Device1_CreateRasterizerState(context->d3d_device, &rs_desc, &context->aa_rs_mask)))
++    {
++        WARN("neutron-aa: CreateRasterizerState failed, hr %#lx.\n", hr);
++        ID3D11BlendState_Release(context->aa_bs_mask);
++        context->aa_bs_mask = NULL;
++        return FALSE;
++    }
++
++    TRACE("neutron-aa: %ux coverage mask.\n", context->aa_samples);
++    context->aa_state = 1;
++    return TRUE;
++}
++
++static void d2d_aa_release_mask(struct d2d_device_context *context)
++{
++    if (context->aa_mask_srv)
++        ID3D11ShaderResourceView_Release(context->aa_mask_srv);
++    if (context->aa_mask_rtv)
++        ID3D11RenderTargetView_Release(context->aa_mask_rtv);
++    if (context->aa_mask_tex)
++        ID3D11Texture2D_Release(context->aa_mask_tex);
++    context->aa_mask_srv = NULL;
++    context->aa_mask_rtv = NULL;
++    context->aa_mask_tex = NULL;
++    context->aa_mask_w = context->aa_mask_h = 0;
++}
++
++/* Grow the mask to hold a w x h device-pixel tile (it never exceeds NEUTRON_AA_TILE square;
++ * larger shapes are done tile by tile). */
++static BOOL d2d_aa_ensure_mask(struct d2d_device_context *context, unsigned int w, unsigned int h)
++{
++    D3D11_TEXTURE2D_DESC desc;
++    HRESULT hr;
++
++    if (context->aa_mask_tex && w <= context->aa_mask_w && h <= context->aa_mask_h)
++        return TRUE;
++
++    w = max(w, context->aa_mask_w);
++    h = max(h, context->aa_mask_h);
++    w = min((w + 63) & ~63u, NEUTRON_AA_TILE);
++    h = min((h + 63) & ~63u, NEUTRON_AA_TILE);
++    d2d_aa_release_mask(context);
++
++    desc.Width = w * NEUTRON_AA_SS;
++    desc.Height = h * NEUTRON_AA_SS;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = DXGI_FORMAT_R8_UNORM;
++    desc.SampleDesc.Count = context->aa_samples;
++    desc.SampleDesc.Quality = 0;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    desc.CPUAccessFlags = 0;
++    desc.MiscFlags = 0;
++    if (FAILED(hr = ID3D11Device1_CreateTexture2D(context->d3d_device, &desc, NULL, &context->aa_mask_tex)))
++    {
++        WARN("neutron-aa: CreateTexture2D %ux%u x%u failed, hr %#lx.\n", w, h, context->aa_samples, hr);
++        context->aa_mask_tex = NULL;
++        return FALSE;
++    }
++    if (FAILED(hr = ID3D11Device1_CreateRenderTargetView(context->d3d_device,
++            (ID3D11Resource *)context->aa_mask_tex, NULL, &context->aa_mask_rtv))
++            || FAILED(hr = ID3D11Device1_CreateShaderResourceView(context->d3d_device,
++            (ID3D11Resource *)context->aa_mask_tex, NULL, &context->aa_mask_srv)))
++    {
++        WARN("neutron-aa: mask views failed, hr %#lx.\n", hr);
++        d2d_aa_release_mask(context);
++        return FALSE;
++    }
++    context->aa_mask_w = w;
++    context->aa_mask_h = h;
++    return TRUE;
++}
++
++static BOOL d2d_aa_wanted(struct d2d_device_context *context)
++{
++    return !context->aa_pass && neutron_d2d_aa()
++            && context->drawing_state.antialiasMode == D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
++            && !context->stencil_pass && context->target.type == D2D_TARGET_BITMAP
++            && d2d_aa_setup(context);
++}
++
++/* World (DIP) -> device pixels: the render target transform scaled by the DPI, as the shape
++ * vertex shaders apply it. */
++static void d2d_aa_device_transform(const struct d2d_device_context *context, D2D1_MATRIX_3X2_F *m)
++{
++    const D2D1_MATRIX_3X2_F *w = &context->drawing_state.transform;
++    float sx = context->desc.dpiX / 96.0f, sy = context->desc.dpiY / 96.0f;
++
++    m->_11 = w->_11 * sx; m->_21 = w->_21 * sx; m->_31 = w->_31 * sx;
++    m->_12 = w->_12 * sy; m->_22 = w->_22 * sy; m->_32 = w->_32 * sy;
++}
++
++static void d2d_aa_bounds_add(D2D1_RECT_F *b, const D2D1_MATRIX_3X2_F *g, const D2D1_POINT_2F *p)
++{
++    float x = p->x * g->_11 + p->y * g->_21 + g->_31;
++    float y = p->x * g->_12 + p->y * g->_22 + g->_32;
++
++    if (x < b->left) b->left = x;
++    if (x > b->right) b->right = x;
++    if (y < b->top) b->top = y;
++    if (y > b->bottom) b->bottom = y;
++}
++
++/* The device-pixel rectangle a shape can touch: its vertices (curve control points bound their
++ * curves) through the geometry transform, widened by the stroke's reach in world units, through
++ * the device transform, grown by a pixel for the coverage fringe, then clipped. */
++/* Device-pixel float rect -> whole pixels, grown by "margin", inside the current clip and the
++ * target. FALSE when nothing is left. */
++static BOOL d2d_aa_clip_rect(const struct d2d_device_context *context, const D2D1_RECT_F *d,
++        float margin, D3D11_RECT *out)
++{
++    float l = 0.0f, t = 0.0f, r = context->pixel_size.width, b = context->pixel_size.height;
++
++    if (context->clip_stack.count)
++    {
++        const D2D1_RECT_F *c = &context->clip_stack.stack[context->clip_stack.count - 1];
++
++        l = max(l, ceilf(c->left - 0.5f));
++        t = max(t, ceilf(c->top - 0.5f));
++        r = min(r, ceilf(c->right - 0.5f));
++        b = min(b, ceilf(c->bottom - 0.5f));
++    }
++    l = max(l, floorf(d->left) - margin);
++    t = max(t, floorf(d->top) - margin);
++    r = min(r, ceilf(d->right) + margin);
++    b = min(b, ceilf(d->bottom) + margin);
++    if (!(r > l && b > t))
++        return FALSE;
++    out->left = l;
++    out->top = t;
++    out->right = r;
++    out->bottom = b;
++    return TRUE;
++}
++
++static BOOL d2d_aa_shape_rect(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        BOOL outline, float reach, D3D11_RECT *out)
++{
++    D2D1_RECT_F b = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX}, d = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
++    const D2D1_MATRIX_3X2_F *g = &geometry->transform;
++    D2D1_MATRIX_3X2_F m;
++    D2D1_POINT_2F c[4];
++    size_t i;
++
++    if (outline)
++    {
++        for (i = 0; i < geometry->outline.vertex_count; ++i)
++            d2d_aa_bounds_add(&b, g, &geometry->outline.vertices[i].position);
++        for (i = 0; i < geometry->outline.bezier_count; ++i)
++            d2d_aa_bounds_add(&b, g, &geometry->outline.beziers[i].position);
++        for (i = 0; i < geometry->outline.arc_count; ++i)
++            d2d_aa_bounds_add(&b, g, &geometry->outline.arcs[i].position);
++    }
++    else
++    {
++        for (i = 0; i < geometry->fill.vertex_count; ++i)
++            d2d_aa_bounds_add(&b, g, &geometry->fill.vertices[i]);
++        for (i = 0; i < geometry->fill.bezier_vertex_count; ++i)
++            d2d_aa_bounds_add(&b, g, &geometry->fill.bezier_vertices[i].position);
++        for (i = 0; i < geometry->fill.arc_vertex_count; ++i)
++            d2d_aa_bounds_add(&b, g, &geometry->fill.arc_vertices[i].position);
++    }
++    if (b.left > b.right || b.top > b.bottom)
++        return FALSE;
++
++    c[0].x = b.left - reach;  c[0].y = b.top - reach;
++    c[1].x = b.right + reach; c[1].y = b.top - reach;
++    c[2].x = b.left - reach;  c[2].y = b.bottom + reach;
++    c[3].x = b.right + reach; c[3].y = b.bottom + reach;
++    d2d_aa_device_transform(context, &m);
++    for (i = 0; i < 4; ++i)
++        d2d_aa_bounds_add(&d, &m, &c[i]);
++
++    return d2d_aa_clip_rect(context, &d, 1.0f, out);
++}
++
++static void d2d_device_context_fill_geometry(struct d2d_device_context *render_target,
++        const struct d2d_geometry *geometry, struct d2d_brush *brush, struct d2d_brush *opacity_brush);
++static void d2d_device_context_draw_geometry(struct d2d_device_context *render_target,
++        const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width,
++        float miter_limit, float turn_extension);
++
++/* Blend the brush over the device rectangle r with the coverage of the pass in flight (COVER:
++ * from the mask, RECT: analytic), using the context's unit quad mapped back to world space so
++ * brushes sample where they would for the shape itself. */
++static void d2d_aa_cover(struct d2d_device_context *context, const D3D11_RECT *r,
++        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
++{
++    D2D1_MATRIX_3X2_F w, inv, q;
++    float det, hx, hy, cx, cy;
++
++    d2d_aa_device_transform(context, &w);
++    det = w._11 * w._22 - w._21 * w._12;
++    if (!(fabsf(det) > 1e-20f))
++        return;
++    inv._11 = w._22 / det;
++    inv._21 = -w._21 / det;
++    inv._12 = -w._12 / det;
++    inv._22 = w._11 / det;
++    inv._31 = -(inv._11 * w._31 + inv._21 * w._32);
++    inv._32 = -(inv._12 * w._31 + inv._22 * w._32);
++
++    hx = (r->right - r->left) * 0.5f;
++    hy = (r->bottom - r->top) * 0.5f;
++    cx = r->left + hx;
++    cy = r->top + hy;
++    q._11 = inv._11 * hx;
++    q._21 = inv._21 * hy;
++    q._31 = inv._11 * cx + inv._21 * cy + inv._31;
++    q._12 = inv._12 * hx;
++    q._22 = inv._22 * hy;
++    q._32 = inv._12 * cx + inv._22 * cy + inv._32;
++
++    if (FAILED(d2d_device_context_update_vs_cb(context, &q, 0.0f, D2D1_DEFAULT_MITER_LIMIT, 0.0f))
++            || FAILED(d2d_device_context_update_ps_cb(context, brush, opacity_brush, FALSE, FALSE)))
++        return;
++    d2d_device_context_draw(context, D2D_SHAPE_TYPE_TRIANGLE, context->ib, 6, context->vb,
++            context->vb_stride, brush, opacity_brush);
++}
++
++/* MASK + COVER over r, tile by tile. */
++static BOOL d2d_aa_tiles(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        const D3D11_RECT *r, struct d2d_brush *brush, struct d2d_brush *opacity_brush,
++        BOOL outline, float stroke_width, float miter_limit, float turn_extension)
++{
++    static const float zero[4];
++    ID3D11DeviceContext *d3d_context;
++    LONG x, y;
++
++    if (!d2d_aa_ensure_mask(context, r->right - r->left, r->bottom - r->top))
++        return FALSE;
++
++    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
++    for (y = r->top; y < r->bottom; y += context->aa_mask_h)
++    {
++        for (x = r->left; x < r->right; x += context->aa_mask_w)
++        {
++            D3D11_RECT t;
++
++            t.left = x;
++            t.top = y;
++            t.right = min(x + (LONG)context->aa_mask_w, r->right);
++            t.bottom = min(y + (LONG)context->aa_mask_h, r->bottom);
++
++            ID3D11DeviceContext_ClearRenderTargetView(d3d_context, context->aa_mask_rtv, zero);
++            context->aa_rect[0] = x;
++            context->aa_rect[1] = y;
++            context->aa_rect[2] = context->aa_rect[3] = 0.0f;
++            context->aa_mask_scissor.left = 0;
++            context->aa_mask_scissor.top = 0;
++            context->aa_mask_scissor.right = (t.right - x) * NEUTRON_AA_SS;
++            context->aa_mask_scissor.bottom = (t.bottom - y) * NEUTRON_AA_SS;
++
++            context->aa_pass = NEUTRON_AA_PASS_MASK;
++            if (outline)
++                d2d_device_context_draw_geometry(context, geometry, brush, stroke_width,
++                        miter_limit, turn_extension);
++            else
++                d2d_device_context_fill_geometry(context, geometry, brush, opacity_brush);
++
++            context->aa_pass = NEUTRON_AA_PASS_COVER;
++            d2d_aa_cover(context, &t, brush, opacity_brush);
++            context->aa_pass = 0;
++        }
++    }
++    ID3D11DeviceContext_Release(d3d_context);
++    return TRUE;
++}
++
++/* An axis-aligned rectangle under an axis-aligned transform: exact pixel overlap, one pass. */
++static BOOL d2d_aa_fill_rect(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
++{
++    D2D1_RECT_F rect, d;
++    D2D1_MATRIX_3X2_F m;
++    D3D11_RECT r;
++    float x0, x1, y0, y1;
++
++    if (!d2d_geometry_as_axis_aligned_rect((ID2D1Geometry *)&geometry->ID2D1Geometry_iface, &rect))
++        return FALSE;
++    d2d_aa_device_transform(context, &m);
++    if (m._12 != 0.0f || m._21 != 0.0f)
++        return FALSE;
++
++    x0 = rect.left * m._11 + m._31;
++    x1 = rect.right * m._11 + m._31;
++    y0 = rect.top * m._22 + m._32;
++    y1 = rect.bottom * m._22 + m._32;
++    d.left = min(x0, x1);
++    d.right = max(x0, x1);
++    d.top = min(y0, y1);
++    d.bottom = max(y0, y1);
++    if (!(d.right > d.left && d.bottom > d.top))
++        return TRUE;
++    if (!d2d_aa_clip_rect(context, &d, 0.0f, &r))
++        return TRUE;
++
++    context->aa_rect[0] = d.left;
++    context->aa_rect[1] = d.top;
++    context->aa_rect[2] = d.right;
++    context->aa_rect[3] = d.bottom;
++    context->aa_pass = NEUTRON_AA_PASS_RECT;
++    d2d_aa_cover(context, &r, brush, opacity_brush);
++    context->aa_pass = 0;
++    return TRUE;
++}
++
++/* ---- exact-area fills ----------------------------------------------------------------------
++ * A fill's tessellation is a set of non-overlapping pieces: plain triangles, and Bezier/arc
++ * triangles shaded on one side of their curve. Each piece becomes a closed polygon (curves
++ * flattened), all oriented the same way; an edge shared by two pieces then appears once in each
++ * direction and the two cancel, leaving the shape's own boundary. The pixel shader integrates
++ * the edges over each pixel's square: the exact box-filtered coverage, one draw, no mask. */
++#define NEUTRON_AA_EDGE_CAP 4096u           /* edges per fill; more -> the mask path */
++#define NEUTRON_AA_EDGE_WORK (1u << 25)     /* edges x pixels per fill; more -> the mask path */
++#define NEUTRON_AA_CURVE_STEPS 16
++
++static BOOL d2d_aa_edges_push(struct d2d_device_context *context, const D2D1_POINT_2F *p, unsigned int n,
++        const D2D1_MATRIX_3X2_F *m)
++{
++    D2D1_POINT_2F q[NEUTRON_AA_CURVE_STEPS + 3];
++    unsigned int i, j;
++    float a = 0.0f;
++
++    for (i = 0; i < n; ++i)
++    {
++        q[i].x = p[i].x * m->_11 + p[i].y * m->_21 + m->_31;
++        q[i].y = p[i].x * m->_12 + p[i].y * m->_22 + m->_32;
++    }
++    for (i = 0, j = n - 1; i < n; j = i++)
++        a += q[j].x * q[i].y - q[i].x * q[j].y;
++    if (!(a == a))
++        return FALSE;
++    if (!d2d_array_reserve((void **)&context->aa_edge_tmp, &context->aa_edge_tmp_size,
++            context->aa_edge_count + n, sizeof(*context->aa_edge_tmp)))
++        return FALSE;
++    for (i = 0; i < n; ++i)
++    {
++        /* one orientation for every piece, so shared edges cancel */
++        const D2D1_POINT_2F *s = &q[i], *t = &q[(i + 1) % n];
++        D2D1_RECT_F *e = &context->aa_edge_tmp[context->aa_edge_count++];
++
++        if (a < 0.0f)
++        {
++            const D2D1_POINT_2F *x = s; s = t; t = x;
++        }
++        e->left = s->x; e->top = s->y; e->right = t->x; e->bottom = t->y;
++    }
++    return TRUE;
++}
++
++/* A curve piece: p0, p1, p2 and the curve from p0 to p2, shaded towards p1 or towards the chord. */
++static BOOL d2d_aa_edges_curve(struct d2d_device_context *context, const struct d2d_curve_vertex *v,
++        BOOL arc, const D2D1_MATRIX_3X2_F *m)
++{
++    D2D1_POINT_2F p[NEUTRON_AA_CURVE_STEPS + 3], c[NEUTRON_AA_CURVE_STEPS + 1];
++    const D2D1_POINT_2F *p0 = &v[0].position, *p1 = &v[1].position, *p2 = &v[2].position;
++    unsigned int i, n = 0;
++
++    for (i = 0; i <= NEUTRON_AA_CURVE_STEPS; ++i)
++    {
++        float t = (float)i / NEUTRON_AA_CURVE_STEPS;
++
++        if (arc)
++        {
++            /* texture space (u, v) = (sin, cos) from p0 (0, 1) to p2 (1, 0); p1 is (1, 1) */
++            float u = sinf(t * 1.57079633f) - 1.0f, w = cosf(t * 1.57079633f) - 1.0f;
++
++            c[i].x = p1->x + u * (p1->x - p0->x) + w * (p1->x - p2->x);
++            c[i].y = p1->y + u * (p1->y - p0->y) + w * (p1->y - p2->y);
++        }
++        else
++        {
++            float a = (1.0f - t) * (1.0f - t), b = 2.0f * t * (1.0f - t), d = t * t;
++
++            c[i].x = a * p0->x + b * p1->x + d * p2->x;
++            c[i].y = a * p0->y + b * p1->y + d * p2->y;
++        }
++    }
++    c[0] = *p0;
++    c[NEUTRON_AA_CURVE_STEPS] = *p2;
++
++    if (v[0].texcoord.sign > 0.0f)
++    {
++        /* between the curve and the control point */
++        p[n++] = *p0;
++        p[n++] = *p1;
++        for (i = NEUTRON_AA_CURVE_STEPS; i > 0; --i)
++            p[n++] = c[i];
++    }
++    else
++    {
++        /* between the chord and the curve */
++        for (i = 0; i <= NEUTRON_AA_CURVE_STEPS; ++i)
++            p[n++] = c[i];
++    }
++    return d2d_aa_edges_push(context, p, n, m);
++}
++
++/* Build the fill's device-space boundary into aa_edge_tmp; FALSE if it cannot be used. */
++static BOOL d2d_aa_build_edges(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        D2D1_RECT_F *bounds)
++{
++    D2D1_MATRIX_3X2_F w, m;
++    const D2D1_MATRIX_3X2_F *g = &geometry->transform;
++    unsigned int i, j, n;
++    D2D1_POINT_2F t[3];
++
++    d2d_aa_device_transform(context, &w);
++    m._11 = g->_11 * w._11 + g->_12 * w._21;
++    m._12 = g->_11 * w._12 + g->_12 * w._22;
++    m._21 = g->_21 * w._11 + g->_22 * w._21;
++    m._22 = g->_21 * w._12 + g->_22 * w._22;
++    m._31 = g->_31 * w._11 + g->_32 * w._21 + w._31;
++    m._32 = g->_31 * w._12 + g->_32 * w._22 + w._32;
++
++    context->aa_edge_count = 0;
++    for (i = 0; i < geometry->fill.face_count; ++i)
++    {
++        for (j = 0; j < 3; ++j)
++            t[j] = geometry->fill.vertices[geometry->fill.faces[i].v[j]];
++        if (!d2d_aa_edges_push(context, t, 3, &m))
++            return FALSE;
++    }
++    for (i = 0; i + 2 < geometry->fill.bezier_vertex_count; i += 3)
++        if (!d2d_aa_edges_curve(context, &geometry->fill.bezier_vertices[i], FALSE, &m))
++            return FALSE;
++    for (i = 0; i + 2 < geometry->fill.arc_vertex_count; i += 3)
++        if (!d2d_aa_edges_curve(context, &geometry->fill.arc_vertices[i], TRUE, &m))
++            return FALSE;
++
++    /* Shared edges are kept: they come in opposite pairs whose contributions cancel in the
++     * shader's sum (sorting them out cost more CPU than the GPU spends on them). Horizontal edges
++     * contribute nothing and are dropped. */
++    bounds->left = bounds->top = FLT_MAX;
++    bounds->right = bounds->bottom = -FLT_MAX;
++    for (i = 0, n = 0; i < context->aa_edge_count; ++i)
++    {
++        const D2D1_RECT_F *e = &context->aa_edge_tmp[i];
++
++        if (e->top == e->bottom)
++            continue;
++        bounds->left = min(bounds->left, min(e->left, e->right));
++        bounds->right = max(bounds->right, max(e->left, e->right));
++        bounds->top = min(bounds->top, min(e->top, e->bottom));
++        bounds->bottom = max(bounds->bottom, max(e->top, e->bottom));
++        context->aa_edge_tmp[n++] = *e;
++    }
++    context->aa_edge_count = n;
++    return TRUE;
++}
++
++static BOOL d2d_aa_upload_edges(struct d2d_device_context *context)
++{
++    D3D11_MAPPED_SUBRESOURCE map_desc;
++    ID3D11DeviceContext *d3d_context;
++    HRESULT hr;
++
++    if (!context->aa_edge_buf)
++    {
++        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
++        D3D11_BUFFER_DESC desc;
++
++        desc.ByteWidth = NEUTRON_AA_EDGE_CAP * sizeof(*context->aa_edge_tmp);
++        desc.Usage = D3D11_USAGE_DYNAMIC;
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++        desc.MiscFlags = 0;
++        desc.StructureByteStride = 0;
++        if (FAILED(hr = ID3D11Device1_CreateBuffer(context->d3d_device, &desc, NULL, &context->aa_edge_buf)))
++        {
++            WARN("neutron-aa: edge buffer failed, hr %#lx.\n", hr);
++            context->aa_edge_buf = NULL;
++            return FALSE;
++        }
++        srv_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
++        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
++        srv_desc.Buffer.FirstElement = 0;
++        srv_desc.Buffer.NumElements = NEUTRON_AA_EDGE_CAP;
++        if (FAILED(hr = ID3D11Device1_CreateShaderResourceView(context->d3d_device,
++                (ID3D11Resource *)context->aa_edge_buf, &srv_desc, &context->aa_edge_srv)))
++        {
++            WARN("neutron-aa: edge view failed, hr %#lx.\n", hr);
++            ID3D11Buffer_Release(context->aa_edge_buf);
++            context->aa_edge_buf = NULL;
++            return FALSE;
++        }
++    }
++
++    ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_context);
++    hr = ID3D11DeviceContext_Map(d3d_context, (ID3D11Resource *)context->aa_edge_buf, 0,
++            D3D11_MAP_WRITE_DISCARD, 0, &map_desc);
++    if (SUCCEEDED(hr))
++    {
++        memcpy(map_desc.pData, context->aa_edge_tmp, context->aa_edge_count * sizeof(*context->aa_edge_tmp));
++        ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->aa_edge_buf, 0);
++    }
++    ID3D11DeviceContext_Release(d3d_context);
++    return SUCCEEDED(hr);
++}
++
++/* TRUE when the fill was drawn with exact area coverage (or had nothing to draw). */
++static BOOL d2d_aa_fill_edges(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
++{
++    D2D1_RECT_F b;
++    D3D11_RECT r;
++    BOOL ret = FALSE;
++
++    if (!d2d_aa_build_edges(context, geometry, &b))
++        goto done;
++    if (!context->aa_edge_count || !(b.right > b.left && b.bottom > b.top))
++    {
++        ret = TRUE;
++        goto done;
++    }
++    if (!d2d_aa_clip_rect(context, &b, 0.0f, &r))
++    {
++        ret = TRUE;
++        goto done;
++    }
++    if (context->aa_edge_count > NEUTRON_AA_EDGE_CAP || (UINT64)context->aa_edge_count
++            * (r.right - r.left) * (r.bottom - r.top) > NEUTRON_AA_EDGE_WORK)
++        goto done;
++    if (!d2d_aa_upload_edges(context))
++        goto done;
++
++    context->aa_pass = NEUTRON_AA_PASS_EDGES;
++    d2d_aa_cover(context, &r, brush, opacity_brush);
++    context->aa_pass = 0;
++    ret = TRUE;
++
++done:
++    context->aa_edge_count = 0;
++    return ret;
++}
++
++/* TRUE when the fill was drawn (or there was nothing to draw) antialiased. */
++static BOOL d2d_aa_fill(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        struct d2d_brush *brush, struct d2d_brush *opacity_brush)
++{
++    D3D11_RECT r;
++
++    if (FAILED(d2d_geometry_require_tessellation((struct d2d_geometry *)geometry)))
++        return FALSE;
++    if (d2d_aa_fill_rect(context, geometry, brush, opacity_brush))
++        return TRUE;
++    if (d2d_aa_fill_edges(context, geometry, brush, opacity_brush))
++        return TRUE;
++    if (!d2d_aa_shape_rect(context, geometry, FALSE, 0.0f, &r))
++        return TRUE;
++    return d2d_aa_tiles(context, geometry, &r, brush, opacity_brush, FALSE, 0.0f, 0.0f, 0.0f);
++}
++
++static BOOL d2d_aa_stroke(struct d2d_device_context *context, const struct d2d_geometry *geometry,
++        struct d2d_brush *brush, float stroke_width, float miter_limit, float turn_extension)
++{
++    float reach = 0.5f * fabsf(stroke_width) * max(1.0f, max(miter_limit, sqrtf(1.0f + turn_extension * turn_extension)));
++    D3D11_RECT r;
++
++    if (!d2d_aa_shape_rect(context, geometry, TRUE, reach, &r))
++        return TRUE;
++    return d2d_aa_tiles(context, geometry, &r, brush, NULL, TRUE, stroke_width, miter_limit, turn_extension);
++}
++
+ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_target,
+         const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width,
+         float miter_limit, float turn_extension)
+@@ -2263,6 +2965,10 @@
+      * path is built, and that build is deferred -- force it before reading below. */
+     if (FAILED(d2d_geometry_require_outline((struct d2d_geometry *)geometry)))
+         return;
++    /* NEUTRON PER-PRIMITIVE AA */
++    if (d2d_aa_wanted(render_target) && d2d_aa_stroke(render_target, geometry, brush, stroke_width,
++            miter_limit, turn_extension))
++        return;
+ 
+     D3D11_SUBRESOURCE_DATA buffer_data;
+     D3D11_BUFFER_DESC buffer_desc;
+@@ -2438,6 +3144,10 @@
+     ID3D11Buffer *ib, *vb;
+     HRESULT hr;
+ 
++    /* NEUTRON PER-PRIMITIVE AA */
++    if (d2d_aa_wanted(render_target) && d2d_aa_fill(render_target, geometry, brush, opacity_brush))
++        return;
++
+     buffer_desc.Usage = D3D11_USAGE_DEFAULT;
+     buffer_desc.CPUAccessFlags = 0;
+     buffer_desc.MiscFlags = 0;
+@@ -6950,15 +7660,34 @@
+     "    float4 data[3];\n"
+     "} colour_brush, opacity_brush;\n"
+     "\n"
++    "/* NEUTRON PER-PRIMITIVE AA */\n"
++    "#define AA_MODE_MASK  1\n"
++    "#define AA_MODE_COVER 2\n"
++    "#define AA_MODE_RECT  3\n"
++    "#define AA_MODE_EDGES 4\n"
++    "float4 aa_rect;\n"
++    "uint aa_mode;\n"
++    "uint aa_samples;\n"
++    "uint aa_edges;\n"
++    "\n"
+     "SamplerState s0, s1;\n"
+     "Texture2D t0, t1;\n"
+     "Buffer<float4> b0, b1;\n"
++    "Texture2DMS<float, 8> aa_mask : register(t4);\n"
++    "Buffer<float4> aa_edge : register(t5);\n"
++    "\n"
++    "/* NEUTRON PER-PRIMITIVE AA: antiderivative of saturate(g). */\n"
++    "float aa_h(float g)\n"
++    "{\n"
++    "    return g <= 0.0f ? 0.0f : g < 1.0f ? 0.5f * g * g : g - 0.5f;\n"
++    "}\n"
+     "\n"
+     "struct input\n"
+     "{\n"
+     "    float2 p : WORLD_POSITION;\n"
+     "    float4 b : BEZIER;\n"
+     "    nointerpolation float2x2 stroke_transform : STROKE_TRANSFORM;\n"
++    "    float4 pos : SV_POSITION;\n"
+     "};\n"
+     "\n"
+     "float4 sample_gradient(Buffer<float4> gradient, uint stop_count, float position)\n"
+@@ -7075,10 +7804,89 @@
+     "float4 main(struct input i) : SV_Target\n"
+     "{\n"
+     "    float4 colour;\n"
++    "    float cov = 1.0f, f, g;\n"
++    "\n"
++    "    /* NEUTRON PER-PRIMITIVE AA: cover a shape from its coverage mask (the mean of the\n"
++    "     * mask's samples under this pixel), or an axis-aligned rectangle from its exact\n"
++    "     * overlap with this pixel. */\n"
++    "    if (aa_mode == AA_MODE_COVER)\n"
++    "    {\n"
++    "        /* the mask is 2x2 mask pixels per device pixel */\n"
++    "        int2 m = (int2(i.pos.xy) - int2(aa_rect.xy)) * 2;\n"
++    "        int s, k;\n"
++    "\n"
++    "        /* ps_4_0 needs literal sample indices */\n"
++    "        cov = 0.0f;\n"
++    "        [unroll] for (k = 0; k < 4; ++k)\n"
++    "        {\n"
++    "            int2 mk = m + int2(k & 1, k >> 1);\n"
++    "\n"
++    "            if (aa_samples == 8)\n"
++    "            {\n"
++    "                [unroll] for (s = 0; s < 8; ++s)\n"
++    "                    cov += aa_mask.Load(mk, s) * 0.03125f;\n"
++    "            }\n"
++    "            else\n"
++    "            {\n"
++    "                [unroll] for (s = 0; s < 4; ++s)\n"
++    "                    cov += aa_mask.Load(mk, s) * 0.0625f;\n"
++    "            }\n"
++    "        }\n"
++    "    }\n"
++    "    else if (aa_mode == AA_MODE_EDGES)\n"
++    "    {\n"
++    "        /* Exact area of this pixel's square inside the shape: by Green's theorem, the sum\n"
++    "         * over the oriented boundary edges of the integral, over the square's rows, of how\n"
++    "         * much of each row lies left of the edge (+ downward, - upward edges). */\n"
++    "        float2 lo = i.pos.xy - 0.5f;\n"
++    "        float4 e;\n"
++    "        float ya, yb, ga, gb;\n"
++    "        uint k;\n"
++    "\n"
++    "        cov = 0.0f;\n"
++    "        [loop]\n"
++    "        for (k = 0; k < aa_edges; ++k)\n"
++    "        {\n"
++    "            e = aa_edge.Load(k);\n"
++    "            ya = max(min(e.y, e.w), lo.y);\n"
++    "            yb = min(max(e.y, e.w), lo.y + 1.0f);\n"
++    "            if (ya >= yb)\n"
++    "                continue;\n"
++    "            ga = e.x + (ya - e.y) * (e.z - e.x) / (e.w - e.y) - lo.x;\n"
++    "            gb = e.x + (yb - e.y) * (e.z - e.x) / (e.w - e.y) - lo.x;\n"
++    "            if (max(ga, gb) <= 0.0f)\n"
++    "                continue;\n"
++    "            if (abs(gb - ga) < 1e-4f)\n"
++    "                f = saturate(0.5f * (ga + gb)) * (yb - ya);\n"
++    "            else\n"
++    "                f = (aa_h(gb) - aa_h(ga)) * (yb - ya) / (gb - ga);\n"
++    "            cov += e.w > e.y ? f : -f;\n"
++    "        }\n"
++    "        cov = saturate(abs(cov));\n"
++    "    }\n"
++    "    else if (aa_mode == AA_MODE_RECT)\n"
++    "    {\n"
++    "        float2 o = saturate(min(i.pos.xy + 0.5f, aa_rect.zw) - max(i.pos.xy - 0.5f, aa_rect.xy));\n"
++    "\n"
++    "        cov = o.x * o.y;\n"
++    "    }\n"
++    "    if (aa_mode == AA_MODE_COVER || aa_mode == AA_MODE_RECT || aa_mode == AA_MODE_EDGES)\n"
++    "    {\n"
++    "        clip(cov - 1.0f / 512.0f);\n"
++    "        colour = sample_brush(colour_brush, t0, s0, b0, i.p);\n"
++    "        if (opacity_brush.type < BRUSH_TYPE_COUNT)\n"
++    "            colour *= sample_brush(opacity_brush, t1, s1, b1, i.p).a;\n"
++    "        return colour * cov;\n"
++    "    }\n"
+     "\n"
+-    "    colour = sample_brush(colour_brush, t0, s0, b0, i.p);\n"
+-    "    if (opacity_brush.type < BRUSH_TYPE_COUNT)\n"
+-    "        colour *= sample_brush(opacity_brush, t1, s1, b1, i.p).a;\n"
++    "    if (aa_mode == AA_MODE_MASK)\n"
++    "        colour = float4(1.0f, 1.0f, 1.0f, 1.0f);\n"
++    "    else\n"
++    "    {\n"
++    "        colour = sample_brush(colour_brush, t0, s0, b0, i.p);\n"
++    "        if (opacity_brush.type < BRUSH_TYPE_COUNT)\n"
++    "            colour *= sample_brush(opacity_brush, t1, s1, b1, i.p).a;\n"
++    "    }\n"
+     "\n"
+     "    if (outline)\n"
+     "    {\n"
+@@ -7109,32 +7917,49 @@
+     "        if (!is_arc)\n"
+     "        {\n"
+     "            df = 2.0f * uv.x * du - dv;\n"
+-    "\n"
+-    "            clip(dot(df, uv.zw));\n"
+-    "            clip(length(mul(i.stroke_transform, df)) - abs(uv.x * uv.x - uv.y));\n"
++    "            f = uv.x * uv.x - uv.y;\n"
+     "        }\n"
+     "        else\n"
+     "        {\n"
+     "            df = 2.0f * uv.x * du + 2.0f * uv.y * dv;\n"
+-    "\n"
+-    "            clip(dot(df, uv.zw));\n"
+-    "            clip(length(mul(i.stroke_transform, df)) - abs(uv.x * uv.x + uv.y * uv.y - 1.0f));\n"
++    "            f = uv.x * uv.x + uv.y * uv.y - 1.0f;\n"
+     "        }\n"
++    "\n"
++    "        clip(dot(df, uv.zw));\n"
++    "        g = length(df);\n"
++    "        /* NEUTRON PER-PRIMITIVE AA: in the mask pass a curved stroke edge gives its\n"
++    "         * coverage (half width minus distance, in device pixels) as alpha, which\n"
++    "         * alpha-to-coverage turns into mask samples. Straight segments have no curve\n"
++    "         * (df = 0); their edges are the triangles' own, sampled by the rasterizer. */\n"
++    "        /* (the mask has 2x2 pixels per device pixel: the half width, which\n"
++    "         * stroke_transform gives per device pixel, doubles in mask pixels) */\n"
++    "        if (aa_mode == AA_MODE_MASK && g > 1e-8f)\n"
++    "            cov = saturate((2.0f * length(mul(i.stroke_transform, df)) - abs(f)) / g + 0.5f);\n"
++    "        else\n"
++    "            clip(length(mul(i.stroke_transform, df)) - abs(f));\n"
+     "    }\n"
+     "    else\n"
+     "    {\n"
+     "        /* Evaluate the implicit form of the curve in texture space.\n"
+     "         * \"i.b.z\" determines which side of the curve is shaded. */\n"
+     "        if (!is_arc)\n"
+-    "        {\n"
+-    "            clip((i.b.x * i.b.x - i.b.y) * i.b.z);\n"
+-    "        }\n"
++    "            f = (i.b.x * i.b.x - i.b.y) * i.b.z;\n"
+     "        else\n"
+-    "        {\n"
+-    "            clip((i.b.x * i.b.x + i.b.y * i.b.y - 1.0) * i.b.z);\n"
+-    "        }\n"
++    "            f = (i.b.x * i.b.x + i.b.y * i.b.y - 1.0) * i.b.z;\n"
++    "        g = length(float2(ddx(f), ddy(f)));\n"
++    "        /* NEUTRON PER-PRIMITIVE AA: signed distance to the curve in device pixels, as\n"
++    "         * above. Plain triangles (constant f) keep the binary test. */\n"
++    "        if (aa_mode == AA_MODE_MASK && g > 1e-6f)\n"
++    "            cov = saturate(f / g + 0.5f);\n"
++    "        else\n"
++    "            clip(f);\n"
+     "    }\n"
+     "\n"
++    "    if (aa_mode == AA_MODE_MASK)\n"
++    "    {\n"
++    "        clip(cov - 1.0f / 512.0f);\n"
++    "        return float4(1.0f, 1.0f, 1.0f, cov);\n"
++    "    }\n"
+     "    return colour;\n"
+     "}\n";
+ static const struct shape_info
+@@ -7791,7 +8616,7 @@
+ 
+ static HRESULT d2d_compile_shape_shaders(void)
+ {
+-    ID3D10Blob *compiled;
++    ID3D10Blob *compiled, *errors = NULL;
+     unsigned int i;
+     HRESULT hr = S_OK;
+ 
+@@ -7815,11 +8640,17 @@
+     }
+ 
+     if (FAILED(hr = D3DCompile(shape_ps_code, sizeof(shape_ps_code) - 1, "ps", NULL, NULL,
+-            "main", "ps_4_0", 0, 0, &compiled, NULL)))
++            "main", "ps_4_0", 0, 0, &compiled, &errors)))
+     {
+-        WARN("Failed to compile the pixel shader, hr %#lx.\n", hr);
++        /* NEUTRON: say why (the compiler's messages), not just that it failed. */
++        WARN("Failed to compile the pixel shader, hr %#lx: %s\n", hr,
++                errors ? debugstr_a(ID3D10Blob_GetBufferPointer(errors)) : "");
++        if (errors)
++            ID3D10Blob_Release(errors);
+         goto done;
+     }
++    if (errors)
++        ID3D10Blob_Release(errors);
+     d2d_cached_shape_ps = compiled;
+ 
+ done:
