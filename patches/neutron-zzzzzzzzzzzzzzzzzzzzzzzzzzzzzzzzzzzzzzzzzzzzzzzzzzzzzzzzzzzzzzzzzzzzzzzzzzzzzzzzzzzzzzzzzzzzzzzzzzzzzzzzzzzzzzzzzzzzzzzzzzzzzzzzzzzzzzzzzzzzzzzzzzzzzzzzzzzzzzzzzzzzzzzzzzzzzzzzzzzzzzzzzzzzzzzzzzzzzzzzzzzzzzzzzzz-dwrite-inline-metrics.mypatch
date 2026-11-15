@@ -1,0 +1,187 @@
+neutron: dwrite: ask inline objects for their size on every layout query, not only when clusters are built
+
+What he'll see (lab finding c27, 11-15; same on PS 2027 on 205/187 and PS 2026 on 205 -- old, not a regression):
+In Photoshop's Adjustments panel the two tab labels "Presets" and "Single adjustments" are drawn ON TOP OF EACH OTHER.
+Lab (psa) also: with the Presets tab active, the preset categories (Landscape, Photo Repair, Creative, Black & White)
+run side by side off the right edge of the panel ("Black & W" clipped) instead of one per row (their CSS is width:100%).
+
+Mechanism (SOLID, instrumented dwrite trace, PS 2026 on 208):
+  The panel is the UXP plugin Required/UXP/com.adobe.photoshop.adjustments-panel: two div.tab (display:inline-block,
+  padding 10px) whose label spans are EMPTY in index.html; ps-tab.js fills "Presets"/"Single adjustments" a frame later.
+  UXP (dynamic-torqnative.dll) lays out an inline formatting context as ONE IDWriteTextLayout, each inline-block an
+  IDWriteInlineObject on a U+FFFC (tab strip: "\200b\00a0\fffc\00a0\200b\200b\00a0\fffc\00a0\200b \00a0", objects at
+  2 and 7). It KEEPS that layout and re-measures it on every relayout: SetMaxWidth(FLT_MAX) + GetMetrics (max-content),
+  DetermineMinWidth (min-content), SetMaxWidth(<box>) + GetMetrics, Draw. Its objects answer per call: in the
+  FLT_MAX pass 55 / 112 DIP with height 0, inside DetermineMinWidth 55 / 80, in the real pass 55 / 112 with height 41.
+  Wine called IDWriteInlineObject::GetMetrics only in layout_compute_runs() (clusters, once per layout). The first
+  measure ran while the labels were empty, so each tab was 20 DIP (its padding), and Wine kept 20 + 20 for the
+  layout's life: GetMetrics width 40, DrawInlineObject for tab 2 at x = 20 -> "Single adjustments" starts 20 DIP after
+  "Presets" starts. The label texts themselves measured right (34.464 / 91.5 DIP): not a font, DPI or glyph problem.
+
+Windows behavior:
+  IDWriteInlineObject::GetMetrics: "TextLayout calls this callback function to get the measurement of the inline
+  object." No caching is documented. UXP's objects returning different sizes inside GetMetrics vs DetermineMinWidth
+  only work if the layout asks during each call, and the panel renders right on Windows.
+  https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwriteinlineobject-getmetrics
+  Not measured on Windows: probe psa/probe/inlineprobe.exe (self-stopping, prints 10 lines) shows exactly which calls
+  re-ask; see "Not covered".
+
+Fix (dlls/dwrite/layout.c only, no per-app logic):
+  - layout_refresh_inline_objects(): before every query that reads cluster widths -- GetMetrics/GetMetrics1, Draw,
+    GetLineMetrics, GetOverhangMetrics, HitTest*, GetClusterMetrics, DetermineMinWidth (all via
+    layout_compute_effective_runs, or directly) -- each inline object is asked again. A changed width/height/baseline
+    updates the cluster and run and marks lines, overhangs and minimal width for recompute. Layouts whose clusters are
+    being built right now (they ask then) or that hold no inline object are untouched.
+  - DetermineMinWidth restarts from 0 when it recomputes (it only ever grew; with changing sizes it must shrink too).
+  Kill switch NEUTRON_DWRITE_INLINE_METRICS=0 = the old behavior (ask once).
+
+Not covered / differs from Windows (INFERRED):
+  - Exactly WHICH calls re-ask on Windows (e.g. a bare GetMetrics with no setter in between) is unmeasured; this asks on
+    every query, which is a superset. Extra cost: one GetMetrics callback per inline object per query, only for layouts
+    that have inline objects.
+  - A first version that re-asked only when lines were reformatted fixed the strip in a traced run (t3) but not in an
+    untraced one (f1): a pass with no maxWidth change read stale widths. That is why every query asks.
+
+Lab evidence (runtime 11.10-208psa = 208 + this dwrite.dll, x86_64 only built; PS 2026 27.x lab copy Pd-psa-26, desk
+neutron-sl-psa; crops team/psa/shots/):
+  - base 208, 168 dpi: overlap 2/2 (r1, b96a [that one ran at 168 dpi]); 96 dpi (desk output at scale 1, dpi 96
+    confirmed in the log): overlap 2/2 (b96b, b96c).
+  - fix, 168 dpi: correct 2/2 (f2, f3) + traced t3; 96 dpi: correct 2/2 (f96a, f96b); Presets tab active and tab switch
+    correct (ppS, ppP); PS 2027 (Pd-psa-27): kill overlapped + categories off-panel, fix correct + categories stacked.
+  - kill switch on the same build, 168 dpi: overlap 2/2 (k1, k2). Whole primary output fix vs kill (f3 vs k1/k2):
+    the ONLY differing pixels are the tab strip box (3755..4010 x 637..679).
+  - Regression, fix vs kill same build: Premiere 2026 project view (Metadata, Effect Controls, Program, Properties [UXP],
+    Project, timeline tabs) 27 px differ (narrow 7x582 strip, x 1675-1682); Illustrator 2027 new document with
+    Comments + AI Assistant UXP panels: 0 px differ. PS Properties/Libraries/Layers/Channels/Paths/Color tabs unchanged.
+  - Offline probe: 208 never re-asks (width stays 54.977 after the objects grow); fix re-asks every call (179.977
+    after growing, 34.977 after shrinking); kill switch = 208.
+  - 0 Unhandled exceptions in every run; every teardown CLEAN.
+Main: folded into neutron-wine main as patch 211 (11-15, fold210; his "it can fold the fixes into main"); first build 11.10-210 (test build). Made on 208's tree; layout.c is identical on main, applies unchanged.
+--- a/dlls/dwrite/layout.c
++++ b/dlls/dwrite/layout.c
+@@ -2615,6 +2615,85 @@
+     return hr;
+ }
+ 
++/* NEUTRON inline-object metrics (kill switch NEUTRON_DWRITE_INLINE_METRICS=0) ------------------
++ * An inline object's size belongs to the CLIENT and can change between layout passes: a browser-
++ * style engine (Adobe UXP, used by Photoshop's Adjustments panel) keeps one IDWriteTextLayout per
++ * inline formatting context, puts every inline-block in it as an IDWriteInlineObject, and on each
++ * relayout calls SetMaxWidth() + GetMetrics()/DetermineMinWidth() again, expecting the layout to
++ * ask each object for its CURRENT size. Wine asked once, while building clusters, and kept that
++ * width for the life of the layout. UXP measures the tab strip first while the tab labels are still
++ * empty (each inline-block = its padding, 20 DIP), sets the label text a frame later, and relayouts:
++ * Wine kept placing the second tab 20 DIP after the first, on top of "Presets".
++ * UXP's objects even answer per pass: max-content width (height 0) inside GetMetrics() at
++ * maxWidth FLT_MAX, min-content width inside DetermineMinWidth(), the final box inside the real
++ * pass -- so it relies on the layout asking during EACH of those calls.
++ * Here, every query that reads cluster widths (GetMetrics, Draw, line/cluster metrics, hit tests,
++ * DetermineMinWidth) first asks each inline object again; if one changed, the dependent results
++ * (lines, overhangs, min width) are recomputed. Layouts without inline objects are untouched.
++ * Windows: IDWriteInlineObject::GetMetrics is documented as the callback the text layout calls "to
++ * get the measurement of the inline object"; it states no caching, and UXP renders right there. */
++static BOOL neutron_inline_requery(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        char buf[8];
++        v = (GetEnvironmentVariableA("NEUTRON_DWRITE_INLINE_METRICS", buf, sizeof(buf)) && buf[0] == '0') ? 0 : 1;
++    }
++    return v;
++}
++
++/* Returns TRUE if any inline object reported a different size than the clusters hold. */
++static BOOL layout_update_inline_object_metrics(struct dwrite_textlayout *layout)
++{
++    BOOL changed = FALSE;
++    UINT32 i;
++
++    for (i = 0; i < layout->cluster_count; ++i)
++    {
++        struct layout_run *r = (struct layout_run *)layout->clusters[i].run;
++        DWRITE_INLINE_OBJECT_METRICS m;
++
++        if (!r || r->kind != LAYOUT_RUN_INLINE)
++            continue;
++
++        /* same rule as layout_compute_runs(): a failing GetMetrics() counts as all zero */
++        if (FAILED(IDWriteInlineObject_GetMetrics(r->u.object.object, &m)))
++            memset(&m, 0, sizeof(m));
++
++        if (layout->clustermetrics[i].width != m.width || r->baseline != m.baseline || r->height != m.height)
++        {
++            layout->clustermetrics[i].width = m.width;
++            r->baseline = m.baseline;
++            r->height = m.height;
++            changed = TRUE;
++        }
++    }
++
++    if (changed)
++        layout->recompute |= RECOMPUTE_LINES_AND_OVERHANGS | RECOMPUTE_MINIMAL_WIDTH;
++    return changed;
++}
++
++/* Called by every query that reads cluster widths. A layout whose clusters are about to be built
++ * asks its objects then; one without inline objects has nothing to ask. */
++static void layout_refresh_inline_objects(struct dwrite_textlayout *layout)
++{
++    const struct layout_run *r;
++
++    if ((layout->recompute & RECOMPUTE_CLUSTERS) || !neutron_inline_requery())
++        return;
++
++    LIST_FOR_EACH_ENTRY(r, &layout->runs, struct layout_run, entry)
++    {
++        if (r->kind == LAYOUT_RUN_INLINE)
++        {
++            layout_update_inline_object_metrics(layout);
++            return;
++        }
++    }
++}
++
+ static HRESULT layout_compute_effective_runs(struct dwrite_textlayout *layout)
+ {
+     BOOL is_rtl = layout->format.readingdir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT;
+@@ -2622,6 +2701,9 @@
+     struct layout_line *line;
+     HRESULT hr;
+ 
++    /* NEUTRON inline-object metrics: an object that changed size invalidates the lines */
++    layout_refresh_inline_objects(layout);
++
+     if (!(layout->recompute & RECOMPUTE_LINES))
+         return S_OK;
+ 
+@@ -4336,6 +4418,8 @@
+ 
+     TRACE("%p, %p, %u, %p.\n", iface, metrics, max_count, count);
+ 
++    /* NEUTRON inline-object metrics */
++    layout_refresh_inline_objects(layout);
+     hr = layout_compute(layout);
+     if (FAILED(hr))
+         return hr;
+@@ -4359,6 +4443,9 @@
+     if (!min_width)
+         return E_INVALIDARG;
+ 
++    /* NEUTRON inline-object metrics: the minimal width depends on the objects' current sizes too */
++    layout_refresh_inline_objects(layout);
++
+     if (!(layout->recompute & RECOMPUTE_MINIMAL_WIDTH))
+         goto width_done;
+ 
+@@ -4367,6 +4454,10 @@
+     if (FAILED(hr))
+         return hr;
+ 
++    /* NEUTRON inline-object metrics: start from zero, cluster widths may have shrunk since */
++    if (neutron_inline_requery())
++        layout->minwidth = 0.0f;
++
+     /* Find widest word without emergency breaking between clusters, trailing whitespaces
+        preceding breaking point do not contribute to word width. */
+     for (start = 0; start < layout->cluster_count;)
