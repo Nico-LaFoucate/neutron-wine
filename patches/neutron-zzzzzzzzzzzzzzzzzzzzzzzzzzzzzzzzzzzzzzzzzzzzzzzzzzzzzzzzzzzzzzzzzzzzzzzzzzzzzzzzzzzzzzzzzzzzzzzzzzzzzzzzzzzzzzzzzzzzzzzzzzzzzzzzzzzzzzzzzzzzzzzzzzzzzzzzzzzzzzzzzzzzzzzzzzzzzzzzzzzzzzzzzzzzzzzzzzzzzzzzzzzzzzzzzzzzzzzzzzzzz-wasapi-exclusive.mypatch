@@ -1,0 +1,181 @@
+mmdevapi, winepulse: WASAPI exclusive mode, emulated over PulseAudio/PipeWire (Pro Tools "AAE -6131")
+
+What he saw (11-15 ~8:26 PM): "I got this error in ProTools when using the defaults for my audio hardware preferences. The app
+would not allow me to proceed past that point and I could only quit the app" -- "Currently selected input device could not be
+initialized because it's not supported or has exclusive mode disabled ... (AAE -6131)" [Quit].
+Mechanism (SOLID, +mmdevapi trace): Pro Tools' default Playback Engine is "Windows Audio Device", Device Mode "Exclusive". It
+asks IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE) for every rate (44.1-192 kHz) x 16/24/32-bit PCM and float on each input and
+output (60 queries), after reading PKEY_AudioEngine_DeviceFormat. winepulse answered AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED to all
+(mmdevapi turns it into AUDCLNT_E_UNSUPPORTED_FORMAT for capture), so no format was usable: -6131. Even with a format, mmdevapi
+refused exclusive + AUDCLNT_STREAMFLAGS_EVENTCALLBACK with AUDCLNT_E_DEVICE_IN_USE ("FIXME EXCLUSIVE mode with EVENTCALLBACK"),
+which is what Pro Tools then asks for (Initialize(EXCLUSIVE, EVENTCALLBACK, duration == period == 5.8 ms)).
+Windows: exclusive mode is allowed by default (Sound control panel > device > Advanced > "Allow applications to take exclusive
+control of this device", checked); IsFormatSupported(EXCLUSIVE) returns S_OK for the device's native formats; event-driven
+exclusive mode needs hnsBufferDuration == hnsPeriodicity and the buffer is one period (Microsoft Learn, IAudioClient::Initialize,
+"Exclusive-Mode Streams").
+Fix: winepulse accepts exclusive mode for a format PulseAudio can take (PCM 8/16/24/32 or float, 1-8 channels) at a standard rate
+(8 kHz-192 kHz) -- PipeWire gives no device access, so it is an ordinary stream in that format; in event mode it keeps three periods
+inside and shows the app a one-period buffer (GetBufferSize = the period, GetCurrentPadding relative to it), so a whole buffer can
+be written at each event; mmdevapi lets exclusive + event callback through.
+Not covered: no real device ownership (other apps keep playing; PipeWire may resample); a format the hardware lacks is accepted;
+latency is PipeWire's, not the device's; ALSA/OSS/CoreAudio backends reach the mmdevapi change too (only winepulse emulates).
+Lab (his signed-in ProTools copy, in place, unpinned per his OK, desk avid, runtime 11.10-208avu = 208avt + this):
+ 208avt: 60/60 exclusive queries refused, 0 Initialize (pt4-1); 208avu: Playback Engine (Windows Audio Device, Microphone /
+ Speakers, Exclusive) -> OK -> Initialize(EXCLUSIVE, EVENTCALLBACK) on input and output succeed -> Pro Tools Dashboard
+ ("Pro Tools Ultimate 2026.11", New Session) 2/2 (pt4-2, pt4-on2), PipeWire shows Pro Tools' streams (float32 2ch/1ch);
+ NEUTRON_WASAPI_EXCLUSIVE=0 (kill switch): "AAE -6131" again 1/1 (pt4-ks1).
+Kill switch: NEUTRON_WASAPI_EXCLUSIVE=0.
+--- a/dlls/mmdevapi/client.c
++++ b/dlls/mmdevapi/client.c
+@@ -24,6 +24,7 @@
+ #include "ntstatus.h"
+ 
+ #include <wchar.h>
++#include <stdlib.h>
+ 
+ #include <audiopolicy.h>
+ #include <mmdeviceapi.h>
+@@ -145,9 +146,14 @@
+                 if (*duration != *period)
+                     return AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL;
+ 
+-                FIXME("EXCLUSIVE mode with EVENTCALLBACK\n");
+-
+-                return AUDCLNT_E_DEVICE_IN_USE;
++                /* neutron 2026-11-15: the backend may emulate it (winepulse); NEUTRON_WASAPI_EXCLUSIVE=0: refused as
++                 * before. */
++                const char *env = getenv("NEUTRON_WASAPI_EXCLUSIVE");
++                if (env && env[0] == '0')
++                {
++                    FIXME("EXCLUSIVE mode with EVENTCALLBACK\n");
++                    return AUDCLNT_E_DEVICE_IN_USE;
++                }
+             } else if (*duration < 8 * *period)
+                 *duration = 8 * *period; /* May grow above 2s. */
+         }
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -74,6 +74,7 @@
+     INT32 locked;
+     BOOL started;
+     SIZE_T bufsize_frames, real_bufsize_bytes, period_bytes;
++    SIZE_T excl_frames; /* exclusive event mode: the buffer size the app sees (one period); 0 otherwise */
+     SIZE_T peek_ofs, read_offs_bytes, lcl_offs_bytes, pa_offs_bytes;
+     SIZE_T tmp_buffer_bytes, held_bytes, peek_len, peek_buffer_len, pa_held_bytes;
+     BYTE *local_buffer, *tmp_buffer, *peek_buffer;
+@@ -1222,6 +1223,39 @@
+     return E_FAIL;
+ }
+ 
++/* Exclusive mode (neutron 2026-11-15). On Windows exclusive mode is allowed by default ("Allow applications to take
++ * exclusive control of this device"), and IsFormatSupported(EXCLUSIVE) answers S_OK for the formats the device
++ * takes. PulseAudio/PipeWire gives no device access, so it is emulated: a format PulseAudio can take at a standard rate
++ * is accepted, and the stream is an ordinary PulseAudio stream in that format. In event-driven exclusive mode the
++ * buffer is one period (duration == period); the stream keeps three periods inside and shows the app one, so a whole
++ * buffer can be written at every event. Pro Tools refused to start without it ("AAE -6131: ... has exclusive mode
++ * disabled"). NEUTRON_WASAPI_EXCLUSIVE=0: exclusive mode not allowed, as before. */
++static BOOL exclusive_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        const char *env = getenv("NEUTRON_WASAPI_EXCLUSIVE");
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
++static HRESULT exclusive_format_supported(const WAVEFORMATEX *fmt)
++{
++    static const UINT32 rates[] = { 8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
++    struct pulse_stream tmp;
++    unsigned int i;
++
++    if (!fmt || fmt->nChannels < 1 || fmt->nChannels > 8) return AUDCLNT_E_UNSUPPORTED_FORMAT;
++    for (i = 0; i < ARRAY_SIZE(rates); i++) if (fmt->nSamplesPerSec == rates[i]) break;
++    if (i == ARRAY_SIZE(rates)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
++    memset(&tmp, 0, sizeof(tmp));
++    if (FAILED(pulse_spec_from_waveformat(&tmp, fmt)) || !pa_sample_spec_valid(&tmp.ss))
++        return AUDCLNT_E_UNSUPPORTED_FORMAT;
++    return S_OK;
++}
++
+ static NTSTATUS pulse_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+@@ -1230,9 +1264,20 @@
+     HRESULT hr;
+     char *name;
+ 
++    REFERENCE_TIME duration = params->duration;
++    SIZE_T excl_frames = 0;
++
+     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE) {
+-        params->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
+-        return STATUS_SUCCESS;
++        if (!exclusive_enabled()) {
++            params->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
++            return STATUS_SUCCESS;
++        }
++        if (FAILED(params->result = exclusive_format_supported(params->fmt)))
++            return STATUS_SUCCESS;
++        if (params->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) {
++            excl_frames = ceil((params->duration / 10000000.) * params->fmt->nSamplesPerSec);
++            duration = 3 * params->period;
++        }
+     }
+ 
+     pulse_lock();
+@@ -1265,7 +1310,8 @@
+         goto exit;
+ 
+     stream->def_period = params->period;
+-    stream->duration = params->duration;
++    stream->duration = duration;
++    stream->excl_frames = excl_frames;
+ 
+     stream->period_bytes = pa_frame_size(&stream->ss) * muldiv(params->period,
+                                                                stream->ss.rate,
+@@ -1277,7 +1323,7 @@
+         goto exit;
+     }
+ 
+-    stream->bufsize_frames = ceil((params->duration / 10000000.) * params->fmt->nSamplesPerSec);
++    stream->bufsize_frames = ceil((duration / 10000000.) * params->fmt->nSamplesPerSec);
+     bufsize_bytes = stream->bufsize_frames * pa_frame_size(&stream->ss);
+     stream->mmdev_period_usec = params->period / 10;
+ 
+@@ -2168,9 +2214,9 @@
+ {
+     struct is_format_supported_params *params = args;
+ 
+-    /* This driver does not support exclusive mode. */
+     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+-        params->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
++        params->result = exclusive_enabled() ? exclusive_format_supported(params->fmt_in)
++                                             : AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
+     else
+         params->result = S_OK;
+ 
+@@ -2299,7 +2345,7 @@
+     if (!pulse_stream_valid(stream))
+         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+     else
+-        *params->frames = stream->bufsize_frames;
++        *params->frames = stream->excl_frames ? stream->excl_frames : stream->bufsize_frames;
+     pulse_unlock();
+ 
+     return STATUS_SUCCESS;
+@@ -2347,6 +2393,12 @@
+         *params->padding = pulse_render_padding(stream);
+     else
+         *params->padding = pulse_capture_padding(stream);
++    /* exclusive event mode: what the app may not overwrite of its one-period buffer */
++    if (stream->excl_frames && stream->dataflow == eRender)
++    {
++        SIZE_T room = stream->bufsize_frames - stream->excl_frames;
++        *params->padding = *params->padding > room ? min(*params->padding - room, stream->excl_frames) : 0;
++    }
+     pulse_unlock();
+ 
+     TRACE("%p Pad: %u ms (%u)\n", stream, muldiv(*params->padding, 1000, stream->ss.rate),

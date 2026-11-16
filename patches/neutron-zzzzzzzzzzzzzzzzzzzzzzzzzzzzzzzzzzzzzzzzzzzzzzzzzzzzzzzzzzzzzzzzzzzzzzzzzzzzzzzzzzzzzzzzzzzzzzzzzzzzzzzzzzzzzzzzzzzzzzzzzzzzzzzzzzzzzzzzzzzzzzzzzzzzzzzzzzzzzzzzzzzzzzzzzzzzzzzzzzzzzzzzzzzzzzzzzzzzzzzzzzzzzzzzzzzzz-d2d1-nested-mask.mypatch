@@ -1,0 +1,127 @@
+d2d1: stencil a shaped layer mask nested under an ancestor's rect list (NEUTRON_D2D_NESTED_MASK)
+
+What he saw / the lab saw (prc 11-14, wiki item "PREMIERE ROUNDED LIST CLIP SKIPPED AT RANDOM"): Premiere 2026 clips
+its lists to a rounded frame (the Project panel's scroll thumb is rounded at its list's corner every time), but the
+Metadata lists' top-right corner was rounded on only about half of first starts (187 2/5, 205 3/5); the SQUARE corner
+is the bug, fixed for the whole session once it happens.
+
+Mechanism (SOLID: prc's switch arms + the harness below): the rounding is our stencilled layer mask
+(NEUTRON_D2D_STENCIL=0 removes it everywhere). When an OUTER layer's mask is a group of disjoint rectangles (a dirty
+region), install_mask_rects() records them as the rect list and sets mask_owner. For a layer nested inside it,
+install_mask_rects() returns early ("an ancestor layer already installed the rect list", no decline counted) and
+push_layer_stencil() required !mask_rect_count, so the nested rounded mask was neither stencilled nor reported (no
+MASKFALLBACK line): the inner layer was clipped to its bounding box = square corner. Whether Premiere's final
+first-start paint of those lists runs inside a dirty-region layer depends on invalidation timing (INFERRED), hence the
+coin flip.
+
+Windows behavior (Microsoft Learn): ID2D1RenderTarget::PushLayer "adds the specified layer to the render target so that
+it receives all subsequent drawing operations until PopLayer is called"; D2D1_LAYER_PARAMETERS.geometricMask is "the
+area ... to which the layer should be clipped"; Layers Overview: "Popping the layer results in the image being clipped
+to the ... shape", and popping "composites the layer's content back to the render target". A nested layer's target is
+the enclosing layer, which is itself composited through its own mask, so nested content is clipped by EVERY enclosing
+mask (the docs do not say "nested" in one sentence; this follows from push/pop composition). So both masks apply.
+
+Fix: skip the stencil only when THIS layer's own mask is carried by the rect list (mask_owner == layer_depth + 1). A
+list installed by an ancestor is the ancestor's clip; the shape is now stencilled as well, and the two compose: every
+draw is scissored to each ancestor rect AND stencil-tested against the shape (the stencil write/unwrite run under the
+same ancestor rect list, so they promote and demote the same pixels). One ERR line per process says which way a nested
+shaped mask went (stencilled, or NOT stencilled + why). Kill switch NEUTRON_D2D_NESTED_MASK=0 = old behavior.
+
+Not covered: our stencil masks are aliased (binary stencil); Windows antialiases a layer mask per maskAntialiasMode
+(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE), so the corner is a staircase here and smooth on Windows -- separate gap (an AA
+layer mask needs a coverage mask texture multiplied into every draw inside the layer, not a cheap change). Wine's
+ID2D1RoundedRectangleGeometry::GetBounds is still a stub (E_NOTIMPL): a layer with only a rounded mask and an infinite
+contentBounds gets no bounding-box clip (the stencil still clips it). Nested shaped masks under a rect list cost one
+stencil write + one unwrite per push (per ancestor rect), as un-nested shaped masks already do.
+
+Lab evidence (team/prm, 11-15; lab runtime 11.10-208pm = 208 + this d2d1, 64+32; kill-switch A/B on the same build):
+- Harness team/prm/harness/nestmask.c (D3D11 + ID2D1DeviceContext, outer layer mask = WINDING group of 2 disjoint rects,
+  nested rounded-rect mask r=40, corner probe): 208 SQUARE; fix ROUNDED, stencil clean after pop, gap between the outer
+  rects still excluded (both clips compose); NEUTRON_D2D_NESTED_MASK=0 SQUARE; 64 and 32 bit; same on main's d2d1 + patch.
+- Premiere 2026, fresh provisioned copy per first start (prc's method): fix 8/8 Metadata corner rounded (both lists) vs
+  kill 5/10 (prc's base 187+205: 5/10). The nested case logged on 18/18 starts. Full-desk diff: every fix run = every
+  kill-rounded run 0 px; kill-square runs differ only in the 24 corner px. Project panel thumb rounded in all 16 starts
+  that showed it.
+- Wine's d2d1 tests (17045, --single): 0 failures, 245 todo, identical sets on 208, 208 + patch, main + patch.
+- Regression, fix vs kill n=2 each: Photoshop 2026 start + new document 0 px; Illustrator 2026 start + new document 0 px
+  in 3 of 4 (one kill start had a blank Libraries panel: its web panel never started, no d2d1 nested case in either
+  Illustrator arm); After Effects 2026 with a comp open 0 px except the Frame Render Time digits (same-arm runs differ
+  the same way), nested case logged 4/4. Photoshop and Illustrator never reach the changed branch (no log line).
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -4099,6 +4099,19 @@
+     context->drawing_state.transform = saved;
+ }
+ 
++/* NEUTRON NESTED SHAPED MASK: NEUTRON_D2D_NESTED_MASK=0 restores the old behavior (a shaped mask
++ * inside a layer whose ancestor installed a rect list is clipped to its bounding box only). */
++static BOOL neutron_nested_mask(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        char buf[8];
++        v = (GetEnvironmentVariableA("NEUTRON_D2D_NESTED_MASK", buf, sizeof(buf)) && buf[0] == '0') ? 0 : 1;
++    }
++    return v;
++}
++
+ /* NEUTRON PATH-MASK STENCIL: the layer clip is the mask's BOUNDING BOX, correct only when the
+  * mask is that rectangle or was decomposed into mask_rects. When it is a genuine shape --
+  * Lightroom masks each histogram channel to its curve, then fills the whole box -- the box lets
+@@ -4111,12 +4124,23 @@
+ static void d2d_device_context_push_layer_stencil(struct d2d_device_context *context,
+         const D2D1_LAYER_PARAMETERS *layer_parameters)
+ {
++    /* NEUTRON NESTED SHAPED MASK: the rect list only stands in for THIS layer's mask when this layer
++     * installed it (install_mask_rects sets mask_owner to layer_depth + 1). A list installed by an
++     * ANCESTOR is that ancestor's clip; this layer's own mask still has to be applied. D2D clips
++     * the content of a nested layer by every enclosing layer's geometric mask (ID2D1RenderTarget::
++     * PushLayer, "Layers Overview"), so the two compose: the draw is scissored to each ancestor
++     * rect AND stencil-tested against this shape. Requiring !mask_rect_count dropped the shape
++     * silently whenever an ancestor dirty-region layer was in force -- Premiere's Metadata lists
++     * lost their rounded corner on about half of first starts. */
++    BOOL own_rects = context->mask_rect_count && context->mask_owner == context->layer_depth + 1;
++    BOOL ancestor_rects = context->mask_rect_count && !own_rects;
+     BOOL stencilled = FALSE;
+ 
+     if (context->layer_depth < ARRAY_SIZE(context->layer_stencilled))
+         context->layer_stencilled[context->layer_depth] = 0;
+     if (neutron_stencil()
+-            && layer_parameters && layer_parameters->geometricMask && !context->mask_rect_count
++            && layer_parameters && layer_parameters->geometricMask
++            && !own_rects && (!ancestor_rects || neutron_nested_mask())
+             && context->layer_depth < ARRAY_SIZE(context->stencil_mask)
+             && context->target.type == D2D_TARGET_BITMAP
+             && d2d_device_context_mask_is_stencillable(layer_parameters->geometricMask)
+@@ -4151,6 +4175,28 @@
+         stencilled = TRUE;
+     }
+ 
++    /* NEUTRON NESTED SHAPED MASK: say once which way a nested shaped mask went. Before, the skip
++     * left no trace at all (install_mask_rects returns early for it without counting a decline, so
++     * no MASKFALLBACK line either), and a square corner was the only evidence. */
++    if (ancestor_rects && layer_parameters && layer_parameters->geometricMask)
++    {
++        static LONG nested_on, nested_off;
++
++        if (stencilled)
++        {
++            if (!InterlockedExchange(&nested_on, 1))
++                ERR("neutron-stencil: shaped mask nested under an ancestor's rect list (%u rects, "
++                    "layer depth %u) -- stencilled inside the rects (NEUTRON_D2D_NESTED_MASK=0 "
++                    "restores the bounding-box clip)\n", context->mask_rect_count, context->layer_depth);
++        }
++        else if (!InterlockedExchange(&nested_off, 1))
++            ERR("neutron-stencil: shaped mask nested under an ancestor's rect list (%u rects, layer "
++                "depth %u) NOT stencilled (%s) -- clipped to its bounding box inside the rects\n",
++                context->mask_rect_count, context->layer_depth,
++                !neutron_nested_mask() ? "NEUTRON_D2D_NESTED_MASK=0" : !neutron_stencil()
++                ? "NEUTRON_D2D_STENCIL=0" : "mask not stencillable / no stencil buffer / not a bitmap target");
++    }
++
+     /* Now -- and only now -- is the outcome known. Report what happened, not what the rect
+      * decomposition wanted. Declining to decompose is NOT a defect if the stencil then carries
+      * the mask exactly; saying "bounding box in force" there sent a reader hunting a closed bug.

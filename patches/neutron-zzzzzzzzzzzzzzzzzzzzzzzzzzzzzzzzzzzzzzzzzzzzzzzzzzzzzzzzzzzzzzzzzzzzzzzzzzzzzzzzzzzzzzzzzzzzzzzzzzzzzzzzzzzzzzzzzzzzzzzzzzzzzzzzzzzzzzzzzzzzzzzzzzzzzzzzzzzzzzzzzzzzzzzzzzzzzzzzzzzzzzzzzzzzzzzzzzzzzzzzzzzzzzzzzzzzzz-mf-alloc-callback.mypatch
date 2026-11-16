@@ -1,0 +1,110 @@
+From: Neutron lab agent crc
+Subject: [PATCH] mf/session: Do not use a sink's sample allocator that has no IMFVideoSampleAllocatorCallback.
+
+THE CRASH (lab finding by agent btw, 11-15; reproduced by crc): Bridge 2026, Camera Raw opened from Bridge (Ctrl+R, runs in
+Bridge.exe), press C (Crop tool) -> Bridge crashes ("Error Report for Bridge", or the window just vanishes). Photoshop 2026
+(27.11.0) opening a raw file into Camera Raw, press C -> "Error Report for Release" (Photoshop). Both: EXCEPTION_ACCESS_VIOLATION
+reading 0x0 at MF.dll+0x1c985 on an rtworkq work-queue thread, rax = 0x80004002 (E_NOINTERFACE). The Crop tool shows a
+"Generative Expand" help card whose clip plays through a Media Foundation media session into the EVR media sink (dvaplayer.dll;
+mfmediaengine.dll is NOT loaded, so this is not patch 204's path).
+
+MECHANISM: session_append_node(), output node: MFGetService(stream sink, MR_VIDEO_ACCELERATION_SERVICE, IID_IMFVideoSampleAllocator)
+succeeds, then IMFVideoSampleAllocator_QueryInterface(IID_IMFVideoSampleAllocatorCallback) is not checked and SetCallback is
+called through the NULL it returned. The allocator comes from evr.dll's MFCreateVideoSampleAllocator. In the crashing prefixes
+system32\evr.dll is NOT Wine's: it is Windows Vista SP2's evr.dll 6.0.6002.18084 (file date 2010-03-18), which Microsoft's .NET
+Framework 4.0 package carries as a downlevel copy (netfx_Core.mzz: Evr_amd64.dll, same sha256 f8912c8d..) and writes when it is
+installed as Windows XP (`neutron programs dotnet`, winetricks-style). Vista's allocator predates IMFVideoSampleAllocatorCallback.
+The unchecked call is upstream code since e272e1a1c32 (2020-11-12); 11.10-187's mf.dll has the same bytes at +0x1c985.
+
+WINDOWS BEHAVIOR (Microsoft Learn; cited from the published pages, not re-fetched in the lab):
+- IUnknown::QueryInterface: if the object does not support the interface, *ppvObject is set to NULL and E_NOINTERFACE is returned
+  -- a caller must check the result.
+  https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iunknown-queryinterface(refiid_void)
+- IMFVideoSampleAllocatorCallback: minimum supported client Windows 7; MFCreateVideoSampleAllocator (evr.dll): Windows Vista.
+  So a Vista-era allocator legitimately answers E_NOINTERFACE.
+  https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nn-mfidl-imfvideosampleallocatorcallback
+  https://learn.microsoft.com/en-us/windows/win32/api/evr/nf-evr-mfcreatevideosampleallocator
+- On Windows 10 evr.dll is an operating-system file that installers cannot replace (Windows Resource Protection), so Windows
+  never pairs a Win10 media session with a Vista EVR; the help clip plays there (his Windows: Crop tool does not crash).
+  https://learn.microsoft.com/en-us/windows/win32/wfp/about-windows-resource-protection
+FIX: check the QueryInterface. Without the callback the session cannot learn when a sample returns to the allocator
+(NotifyRelease -> sa_ready_callback), so it releases that allocator and uses session-allocated samples, the path it already takes
+when a sink offers no allocator. With Wine's own evr/mfplat allocators (both expose the callback) nothing changes.
+Kill switch: NEUTRON_MF_ALLOC_CB=0 (old unchecked call). No per-app logic.
+
+NOT COVERED: with the Vista evr the help clip still does not PLAY (the card stays white with "Try it now"); it plays only with
+Wine's evr. That half is the CLI's: pin evr/dxva2/uiautomationcore builtin (lab diff crc/cli/neutron-downlevel-pins.diff). The
+same .NET drop also left a 2010 uiautomationcore.dll (agent lrl's Lightroom quit crash) and dxva2.dll (no failure seen).
+Not run: 11.10-187 (the CLI refused a 208-stamped copy; static: same code), AMD/Intel, Premiere playback / Photoshop tip video
+(source: the media engine's sink returns no allocator for MR_VIDEO_ACCELERATION_SERVICE, so neither reaches the changed lines).
+His prefixes Adobe2026/Adobe2027/.premiere2025 have Wine's evr (330794 B) -> INFERRED he does not hit this today; the crashing
+lab prefixes all carry the .NET 4.0 files.
+
+LAB EVIDENCE (runtime 11.10-208 vs 11.10-208crc = 208 + this mf.dll, prefix Bt-crc = Bridge 16.0.8 + Photoshop 2026, 175% desk):
+Bridge, Ctrl+R -> C, 15 s:
+  208, Vista evr:              crash 3/3 (2 dumps MF.dll+0x1c985, 1 vanished) + btw 2/2
+  208, WINEDLLOVERRIDES=evr=b: no crash 2/2, help clip PLAYS
+  208crc:                      no crash 2/2, ERR "...has no IMFVideoSampleAllocatorCallback...; not using it." once per run
+  208crc NEUTRON_MF_ALLOC_CB=0: crash 2/2 (1 dump MF.dll+0x1c98f, 1 vanished)
+Photoshop 2026, open DSC00001.ARW -> Camera Raw -> E, C, 15 s:
+  208, Vista evr:              crash 2/3 (dumps MF.dll+0x1c985); 1 run showed the card white with no crash
+  208, evr=b:                  no crash, help clip PLAYS (1/1)
+  208crc:                      no crash 2/2 (ERR line once each)
+  208crc NEUTRON_MF_ALLOC_CB=0: crash 1/1 (MF.dll+0x1c98f)
+  Camera Raw Filter: has no Crop tool; cannot reach this.
+--- a/dlls/mf/session.c
++++ b/dlls/mf/session.c
+@@ -1948,15 +1948,50 @@
+                     if (SUCCEEDED(MFGetService(topo_node->object.object, &MR_VIDEO_ACCELERATION_SERVICE,
+                         &IID_IMFVideoSampleAllocator, (void **)&topo_node->u.sink.allocator)))
+                     {
++                        HRESULT cb_hr;
++
+                         if (FAILED(hr = IMFVideoSampleAllocator_InitializeSampleAllocator(topo_node->u.sink.allocator,
+                                 2, media_type)))
+                         {
+                             WARN("Failed to initialize sample allocator for the stream, hr %#lx.\n", hr);
+                         }
+-                        IMFVideoSampleAllocator_QueryInterface(topo_node->u.sink.allocator,
++                        /* Neutron: the session pulls samples from this allocator and relies on its
++                         * IMFVideoSampleAllocatorCallback to learn when one is free again (NotifyRelease ->
++                         * sa_ready_callback). QueryInterface may fail (E_NOINTERFACE, *ppv = NULL): an EVR
++                         * older than Windows 7, e.g. the Vista evr.dll that the .NET Framework 4.0
++                         * redistributable drops into system32 when installed as Windows XP, has no such
++                         * interface. The old code called SetCallback on the NULL pointer and crashed the
++                         * process on the work-queue thread (Camera Raw's Crop tool help video in Bridge).
++                         * Without the callback the allocator cannot be used safely, so drop it and fall
++                         * back to session-allocated samples, the path taken when a sink offers no
++                         * allocator. Kill switch NEUTRON_MF_ALLOC_CB=0 keeps the unchecked call. */
++                        cb_hr = IMFVideoSampleAllocator_QueryInterface(topo_node->u.sink.allocator,
+                                 &IID_IMFVideoSampleAllocatorCallback, (void **)&topo_node->u.sink.allocator_cb);
+-                        IMFVideoSampleAllocatorCallback_SetCallback(topo_node->u.sink.allocator_cb,
+-                                &topo_node->u.sink.notify_cb);
++                        if (SUCCEEDED(cb_hr))
++                        {
++                            IMFVideoSampleAllocatorCallback_SetCallback(topo_node->u.sink.allocator_cb,
++                                    &topo_node->u.sink.notify_cb);
++                        }
++                        else
++                        {
++                            const char *ks = getenv("NEUTRON_MF_ALLOC_CB");
++
++                            if (ks && ks[0] == '0' && !ks[1])
++                            {
++                                WARN("NEUTRON_MF_ALLOC_CB=0: allocator %p has no callback interface, hr %#lx, calling SetCallback anyway.\n",
++                                        topo_node->u.sink.allocator, cb_hr);
++                                IMFVideoSampleAllocatorCallback_SetCallback(topo_node->u.sink.allocator_cb,
++                                        &topo_node->u.sink.notify_cb);
++                            }
++                            else
++                            {
++                                ERR("Sample allocator %p of stream sink %p has no IMFVideoSampleAllocatorCallback, hr %#lx;"
++                                        " not using it.\n", topo_node->u.sink.allocator, topo_node->object.object, cb_hr);
++                                IMFVideoSampleAllocator_Release(topo_node->u.sink.allocator);
++                                topo_node->u.sink.allocator = NULL;
++                                topo_node->u.sink.allocator_cb = NULL;
++                            }
++                        }
+                     }
+                     IMFMediaType_Release(media_type);
+                 }

@@ -1,0 +1,89 @@
+ntdll: call a Unix library's OWN __wine_unix_lib_init, never a dependency's (win32u thread state reset)
+
+What he saw: part of the Media Composer start-up crash (11-15): the IME relays found in every level of the overflowed stack.
+
+Mechanism: get_unixlib_funcs() used dlsym(handle, "__wine_unix_lib_init"), which also searches the library's
+dependencies. winevulkan.so, opengl32.so, winewayland.so and wineps.so link win32u.so and have no init of their own, so
+each load of their PE side ran win32u's init again. Since upstream c9e4e015254 (11.10, "win32u: Use pthread instead of
+the TEB...") that init creates the pthread key holding every thread's user_thread_info: a re-run makes every thread start
+over with an empty one (new default input context, no default IME window, hook/message depth counters zero) while the old
+IME record stays in imm's thread list. keyspy LD_PRELOAD: win32u init ran 3x in one process (display driver load,
+vkCreateInstance). In MC each DXVK D3D9 start reset the main thread (4 default input contexts in m1); it then had two
+default IME windows and the IME UI window's WM_IME_SETCONTEXT bounced between them (DefWindowProc forwards to the stale
+one, not its owner).
+
+Windows: loading a DLL never resets a thread's window state; one default IME window per thread (ImmGetDefaultIMEWnd).
+
+Not covered: glibc only (dlinfo link map vs dladdr); other platforms keep the old lookup. Not needed by itself for MC to
+reach its project window (kill switch run m8 reached it with the winewayland fix present).
+
+Lab evidence: probe/tinfo.exe (ImmGetDefaultIMEWnd(0) vs (first window) after a step): 208mcs d3d9 x2, d3d11, plain
+vkCreateInstance -> DIFFERENT; fixed -> same (d3d9 x2, vk); kill switch on the fixed build -> DIFFERENT. MC m2: one default
+input context and one default IME window on the main thread (m1: 4 and several).
+Kill switch: NEUTRON_UNIXLIB_OWN_INIT=0. Applies on top of mc-soft-virtual-lock.mypatch (same file).
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -60,6 +60,9 @@
+ #endif
+ #include <unistd.h>
+ #include <dlfcn.h>
++#ifdef HAVE_LINK_H
++# include <link.h>
++#endif
+ #ifdef HAVE_VALGRIND_VALGRIND_H
+ # include <valgrind/valgrind.h>
+ #endif
+@@ -849,10 +852,53 @@
+ /***********************************************************************
+  *           get_unixlib_funcs
+  */
++/* NEUTRON: a Unix library's init entry point is its OWN __wine_unix_lib_init, never one of its dependencies'.
++ *
++ * dlsym() on a dlopen() handle searches the library AND its dependencies. winevulkan.so, opengl32.so, winewayland.so and
++ * wineps.so link win32u.so and define no __wine_unix_lib_init of their own, so every load of their PE side ran win32u's
++ * init again. Since 11.10 (win32u: "Use pthread instead of the TEB to access internal per-thread data") that init creates
++ * the pthread key holding each thread's win32u state: a second run replaces the key and every thread silently starts over
++ * with an empty user_thread_info (a new default input context, no default IME window, hook/message recursion counters
++ * reset), while the old per-thread IME record stays registered. On Windows loading a DLL never resets a thread's window
++ * state; ImmGetDefaultIMEWnd() names one default IME window per thread for the life of its windows.
++ * Seen in Media Composer (neutron 2026-11-15): each Direct3D 9 start loads winevulkan, the main thread lost its state 3
++ * times, ended up with two default IME windows, and the IME UI window's WM_IME_SETCONTEXT bounced between them inside
++ * every modal loop -- window after window, then a stack overflow. Probe probe/tinfo.c: one vkCreateInstance is enough.
++ * NEUTRON_UNIXLIB_OWN_INIT=0: take whatever dlsym() finds, as before. */
++static BOOL neutron_unixlib_own_init(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_UNIXLIB_OWN_INIT" );
++        on = !(e && e[0] == '0');
++    }
++    return on;
++}
++
++static BOOL symbol_is_own( void *so_handle, const void *ptr )
++{
++#if defined(HAVE_DLINFO) && defined(HAVE_LINK_H) && defined(__GLIBC__)
++    struct link_map *map = NULL;
++    Dl_info info;
++
++    if (dlinfo( so_handle, RTLD_DI_LINKMAP, &map ) || !map || !map->l_name) return TRUE;
++    if (!dladdr( ptr, &info ) || !info.dli_fname) return TRUE;
++    return !strcmp( info.dli_fname, map->l_name );
++#else
++    return TRUE;
++#endif
++}
++
+ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs, NTSTATUS (**entry)(void) )
+ {
+     *funcs = dlsym( so_handle, wow ? "__wine_unix_call_wow64_funcs" : "__wine_unix_call_funcs" );
+     *entry = dlsym( so_handle, "__wine_unix_lib_init" );
++    if (*entry && neutron_unixlib_own_init() && !symbol_is_own( so_handle, *entry ))
++    {
++        TRACE( "ignoring a dependency's __wine_unix_lib_init %p\n", *entry );
++        *entry = NULL;
++    }
+     return *funcs || *entry ? STATUS_SUCCESS : STATUS_ENTRYPOINT_NOT_FOUND;
+ }
+ 

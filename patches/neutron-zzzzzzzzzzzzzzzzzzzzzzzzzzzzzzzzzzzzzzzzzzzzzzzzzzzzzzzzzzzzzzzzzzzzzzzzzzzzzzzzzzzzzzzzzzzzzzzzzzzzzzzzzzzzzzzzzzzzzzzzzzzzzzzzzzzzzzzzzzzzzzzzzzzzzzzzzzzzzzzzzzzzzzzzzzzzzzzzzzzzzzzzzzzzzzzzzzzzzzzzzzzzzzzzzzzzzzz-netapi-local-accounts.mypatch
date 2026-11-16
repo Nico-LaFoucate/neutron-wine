@@ -1,0 +1,470 @@
+netapi32, advapi32: local accounts that outlive the process; LogonUser for them (Media Composer "CWinAdminCredential: #UM003: 1008")
+
+What he saw (11-15 ~6:46 PM): "Media composer crashed" -- after the Trial splash, "Avid Media Composer 24.12 -- Exception:
+std::exception, what: CWinAdminCredential: #UM003: 1008".
+
+Mechanism (SOLID):
+1. CoreUtils.dll CImpersonation ctor (CoreUtils+0x17e8): RegOpenKeyExA(HKLM, "Software\Avid Technology\User Mode", KEY_QUERY_VALUE)
+   fails -> throws "#UM003: %d" with GetLastError(), a stale 1008 (RegOpenKeyEx does not set the last error). The key is
+   written by the installer's custom action CreateUser.B3BD9DBC... = `cmd /c CreateUser.exe -replace` (Avid\Utilities\CreateUser),
+   whose exit code the MSI ignores. CreateUser creates a hidden local account (NetUserAdd), looks it up (LsaLookupNames2),
+   grants rights, sets the password (NetUserSetInfo 1003), stores user/encrypted password in usermode0..2 and grants the account
+   Full Control of HKLM\Software\Avid Technology. On 208: NetUserAdd kept the account in its own process only, LsaLookupNames2
+   "mapped 0 out of 1", CreateUser exited 255, no key. Reproduced in the signed-in copy with probe/imp.cpp (constructs
+   CImpersonation from MC's own CoreUtils.dll): "CWinAdminCredential: #UM003: 1008" 2/2 (208, and 208av before CreateUser ran).
+2. With the key present, the ctor calls LogonUserA(account, password) -> DuplicateTokenEx -> SetThreadToken. Wine's LogonUserW
+   was a stub returning TRUE and the handle 0xdeadbeef -> "#UM008: 6" (ERROR_INVALID_HANDLE).
+Windows behavior (Microsoft Learn): NetUserAdd creates the account in the local SAM; LsaLookupNames2/LookupAccountName resolve
+it (SID = machine SID + RID, SidTypeUser, domain = computer name); NetUserSetInfo level 1003 sets the password; LogonUser returns
+a primary token for a local account with the right password, else FALSE/ERROR_LOGON_FAILURE.
+Fix: NetUserAdd stores the account under HKLM\SAM\SAM\Domains\Account\Users (Names\<name>\Rid, <RID>\Name/NTHash/Flags/Comment;
+NT one-way function of the password, never the password); NetUserDel removes it; NetUserSetInfo implemented (1, 2, 3, 4, 1003,
+1007, 1008; other levels accepted); lookup_local_user_name resolves stored accounts; LogonUserW checks the NT hash and returns
+a duplicate of the process token (TokenPrimary); Wine's own user logs on without a password check (it has none); anything else
+-> ERROR_LOGON_FAILURE; LogonUserA passed the user name as the domain (fixed).
+Not covered: the token is the process's (Wine has one Unix user): no different user SID, no separate profile; LookupAccountSid
+of a stored account's SID is not mapped back to its name; LsaAddAccountRights stays a stub; RIDs never reused.
+Existing installs: the account/key exist only after CreateUser.exe -replace runs again (MSI repair or by hand) on the fixed runtime.
+
+Lab evidence (probe probe/imp.cpp, CImpersonation(true) from MC's CoreUtils.dll):
+- signed-in copy, after CreateUser -replace on 208av (rc 0, "saved in Registry", "Full Control has been granted"):
+  208av: constructed, impersonating 2/2 (s-on1, s-on2); NEUTRON_LOCAL_ACCOUNTS=0: "#UM008: 6" 2/2 (s-ks1, s-ks2);
+  208: "#UM008: 6" 1/1 (s-base2). Before CreateUser: "#UM003: 1008" 2/2 (= his dialog).
+- lab copy pfx/AvMC-o: same pattern (on1 ok; ks1 and base2 #UM008: 6).
+- CreateUser.exe -replace: 208 rc 255 (NetUserAdd stub, LsaLookupNames2 0 of 1), 208av rc 0 (2 prefixes).
+Kill switch: NEUTRON_LOCAL_ACCOUNTS=0 (process-only accounts, stub LogonUser as before).
+NOT SHOWN: Media Composer reaching its project window -- in the lab (pinned to CPUs 16-23) the signed-in copy shows the
+Activation dialog again on 208 and 208av (3/3), so the trial path was not reached; see NOTES.
+--- a/dlls/netapi32/netapi32.c
++++ b/dlls/netapi32/netapi32.c
+@@ -1045,6 +1045,103 @@
+ 
+ static struct list user_list = LIST_INIT( user_list );
+ 
++/* Local accounts that outlive the process (neutron, 2026-11-15). On Windows NetUserAdd creates an account in the
++ * machine's SAM: another process finds it by name (LsaLookupNames2, LookupAccountName), can log on to it with its
++ * password (LogonUser) and can delete it (NetUserDel). Wine kept the account in this process only, so a program's
++ * installer that creates an account for the program to log on to later (Avid's CreateUser.exe for Media Composer)
++ * failed, and the program refused to start ("CWinAdminCredential: #UM003"). The account goes under Windows' SAM key:
++ * HKLM\SAM\SAM\Domains\Account\Users\Names\<name> (Rid) and Users\<RID> (Name, NTHash = the NT one-way function of
++ * the password, as the SAM keeps it, never the password, Flags, Comment); advapi32 reads the same keys. Its SID is
++ * the computer's SID + RID; RIDs start at 1001 (1000 is Wine's own user). NEUTRON_LOCAL_ACCOUNTS=0: this process's
++ * list only, as before. */
++static const WCHAR sam_users_key[] = L"SAM\\SAM\\Domains\\Account\\Users";
++NTSTATUS WINAPI SystemFunction007( const UNICODE_STRING *string, BYTE *hash );
++
++static BOOL local_accounts_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        WCHAR env[4];
++        enabled = !(GetEnvironmentVariableW( L"NEUTRON_LOCAL_ACCOUNTS", env, ARRAY_SIZE(env) ) && env[0] == '0');
++    }
++    return enabled;
++}
++
++static BOOL stored_user_rid( const WCHAR *name, DWORD *rid )
++{
++    WCHAR path[MAX_PATH];
++    DWORD size = sizeof(*rid);
++    if (!name || wcslen( name ) > LM20_UNLEN) return FALSE;
++    swprintf( path, ARRAY_SIZE(path), L"%s\\Names\\%s", sam_users_key, name );
++    return !RegGetValueW( HKEY_LOCAL_MACHINE, path, L"Rid", RRF_RT_REG_DWORD, NULL, rid, &size );
++}
++
++static void hash_password( const WCHAR *password, BYTE hash[16] )
++{
++    UNICODE_STRING str;
++    RtlInitUnicodeString( &str, password ? password : L"" );
++    SystemFunction007( &str, hash );
++}
++
++static DWORD store_user( const WCHAR *name, const WCHAR *password, DWORD flags, const WCHAR *comment )
++{
++    WCHAR path[MAX_PATH];
++    DWORD rid = 1001, size = sizeof(rid), next;
++    BYTE hash[16];
++    HKEY key;
++    LSTATUS ret;
++
++    RegGetValueW( HKEY_LOCAL_MACHINE, L"SAM\\SAM\\Domains\\Account", L"NextRid", RRF_RT_REG_DWORD, NULL, &rid, &size );
++    if (rid < 1001) rid = 1001;
++    next = rid + 1;
++    if ((ret = RegSetKeyValueW( HKEY_LOCAL_MACHINE, L"SAM\\SAM\\Domains\\Account", L"NextRid", REG_DWORD, &next,
++                                sizeof(next) ))) return ret;
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%08X", sam_users_key, rid );
++    if ((ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL ))) return ret;
++    hash_password( password, hash );
++    RegSetValueExW( key, L"Name", 0, REG_SZ, (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++    RegSetValueExW( key, L"NTHash", 0, REG_BINARY, hash, sizeof(hash) );
++    RegSetValueExW( key, L"Flags", 0, REG_DWORD, (const BYTE *)&flags, sizeof(flags) );
++    if (comment)
++        RegSetValueExW( key, L"Comment", 0, REG_SZ, (const BYTE *)comment, (wcslen( comment ) + 1) * sizeof(WCHAR) );
++    RegCloseKey( key );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\Names\\%s", sam_users_key, name );
++    if ((ret = RegSetKeyValueW( HKEY_LOCAL_MACHINE, path, L"Rid", REG_DWORD, &rid, sizeof(rid) ))) return ret;
++    TRACE( "stored %s as RID %lu\n", debugstr_w(name), rid );
++    return ERROR_SUCCESS;
++}
++
++static void delete_stored_user( const WCHAR *name, DWORD rid )
++{
++    WCHAR path[MAX_PATH];
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%08X", sam_users_key, rid );
++    RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\Names\\%s", sam_users_key, name );
++    RegDeleteTreeW( HKEY_LOCAL_MACHINE, path );
++}
++
++static DWORD update_stored_user( DWORD rid, const WCHAR *password, const DWORD *flags, const WCHAR *comment )
++{
++    WCHAR path[MAX_PATH];
++    BYTE hash[16];
++    HKEY key;
++    LSTATUS ret;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%08X", sam_users_key, rid );
++    if ((ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, &key ))) return ret;
++    if (password)
++    {
++        hash_password( password, hash );
++        RegSetValueExW( key, L"NTHash", 0, REG_BINARY, hash, sizeof(hash) );
++    }
++    if (flags) RegSetValueExW( key, L"Flags", 0, REG_DWORD, (const BYTE *)flags, sizeof(*flags) );
++    if (comment)
++        RegSetValueExW( key, L"Comment", 0, REG_SZ, (const BYTE *)comment, (wcslen( comment ) + 1) * sizeof(WCHAR) );
++    RegCloseKey( key );
++    return ERROR_SUCCESS;
++}
++
+ /************************************************************
+  *                NETAPI_ValidateServername
+  *
+@@ -1125,11 +1222,25 @@
+     NET_API_STATUS status;
+     struct sam_user * su = NULL;
+ 
+-    FIXME("(%s, %ld, %p, %p) stub!\n", debugstr_w(servername), level, bufptr, parm_err);
++    DWORD rid;
++
++    TRACE("(%s, %ld, %p, %p)\n", debugstr_w(servername), level, bufptr, parm_err);
+ 
+     if((status = NETAPI_ValidateServername(servername)) != NERR_Success)
+         return status;
+ 
++    /* levels 1 to 4 start with USER_INFO_1's fields */
++    if (local_accounts_enabled() && level >= 1 && level <= 4 && bufptr)
++    {
++        PUSER_INFO_1 ui = (PUSER_INFO_1) bufptr;
++        if (!ui->usri1_name || !ui->usri1_name[0]) return NERR_BadUsername;
++        if (lstrlenW(ui->usri1_name) > LM20_UNLEN) return NERR_BadUsername;
++        if (ui->usri1_password && lstrlenW(ui->usri1_password) > PWLEN) return NERR_PasswordTooShort;
++        if (stored_user_rid( ui->usri1_name, &rid ) || NETAPI_FindUser( ui->usri1_name )) return NERR_UserExists;
++        if ((status = store_user( ui->usri1_name, ui->usri1_password, ui->usri1_flags, ui->usri1_comment )))
++            return status == ERROR_ACCESS_DENIED ? ERROR_ACCESS_DENIED : NERR_InternalError;
++    }
++
+     switch(level)
+     {
+     /* Level 3 and 4 are identical for the purposes of NetUserAdd */
+@@ -1198,13 +1309,19 @@
+     NET_API_STATUS status;
+     struct sam_user *user;
+ 
++    DWORD rid;
++    BOOL stored;
++
+     TRACE("(%s, %s)\n", debugstr_w(servername), debugstr_w(username));
+ 
+     if((status = NETAPI_ValidateServername(servername))!= NERR_Success)
+         return status;
+ 
++    stored = local_accounts_enabled() && stored_user_rid( username, &rid );
++    if (stored) delete_stored_user( username, rid );
++
+     if ((user = NETAPI_FindUser(username)) == NULL)
+-        return NERR_UserNotFound;
++        return stored ? NERR_Success : NERR_UserNotFound;
+ 
+     list_remove(&user->entry);
+ 
+@@ -1216,6 +1333,61 @@
+     return NERR_Success;
+ }
+ 
++/************************************************************
++ *                NetUserSetInfo  (NETAPI32.@)
++ *
++ * Changes an account NetUserAdd made: its password (levels 1003, 1, 2, 3, 4), flags (1008), comment (1007).
++ * The other levels' fields (home folder, logon hours, ...) have nothing in Wine that reads them: accepted.
++ */
++NET_API_STATUS WINAPI NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWORD level, LPBYTE buf, LPDWORD parm_err)
++{
++    NET_API_STATUS status;
++    struct sam_user *user;
++    DWORD rid = 0;
++
++    TRACE("(%s, %s, %ld, %p, %p)\n", debugstr_w(servername), debugstr_w(username), level, buf, parm_err);
++    if (!local_accounts_enabled())
++    {
++        FIXME("(%s, %s, %ld) stub\n", debugstr_w(servername), debugstr_w(username), level);
++        return ERROR_CALL_NOT_IMPLEMENTED;
++    }
++    if ((status = NETAPI_ValidateServername(servername)) != NERR_Success) return status;
++    if (!username || !buf) return ERROR_INVALID_PARAMETER;
++    user = NETAPI_FindUser( username );
++    if (!stored_user_rid( username, &rid ) && !user && !NETAPI_IsCurrentUser( username )) return NERR_UserNotFound;
++
++    switch (level)
++    {
++    case 1: case 2: case 3: case 4:
++    {
++        USER_INFO_1 *ui = (USER_INFO_1 *)buf;
++        if (rid) update_stored_user( rid, ui->usri1_password, &ui->usri1_flags, ui->usri1_comment );
++        if (user && ui->usri1_password && lstrlenW(ui->usri1_password) <= PWLEN)
++            lstrcpyW( user->user_password, ui->usri1_password );
++        break;
++    }
++    case 1003:
++    {
++        USER_INFO_1003 *ui = (USER_INFO_1003 *)buf;
++        if (ui->usri1003_password && lstrlenW(ui->usri1003_password) > PWLEN) return NERR_PasswordTooShort;
++        if (rid) update_stored_user( rid, ui->usri1003_password, NULL, NULL );
++        if (user && ui->usri1003_password) lstrcpyW( user->user_password, ui->usri1003_password );
++        break;
++    }
++    case 1007:
++        if (rid) update_stored_user( rid, NULL, NULL, ((USER_INFO_1007 *)buf)->usri1007_comment );
++        break;
++    case 1008:
++        if (rid) update_stored_user( rid, NULL, &((USER_INFO_1008 *)buf)->usri1008_flags, NULL );
++        if (user) user->user_flags = ((USER_INFO_1008 *)buf)->usri1008_flags;
++        break;
++    default:
++        FIXME("level %ld accepted, nothing stored\n", level);
++        break;
++    }
++    return NERR_Success;
++}
++
+ /************************************************************
+  *                NetUserGetInfo  (NETAPI32.@)
+  */
+--- a/dlls/netapi32/netapi32.spec
++++ b/dlls/netapi32/netapi32.spec
+@@ -217,7 +217,7 @@
+ @ stdcall NetUserModalsGet(wstr long ptr)
+ @ stub NetUserModalsSet
+ @ stub NetUserSetGroups
+-@ stub NetUserSetInfo
++@ stdcall NetUserSetInfo(wstr wstr long ptr ptr)
+ @ stdcall NetValidatePasswordPolicy(wstr ptr long ptr ptr)
+ @ stdcall NetValidatePasswordPolicyFree(ptr)
+ @ stdcall NetWkstaGetInfo(wstr long ptr)
+--- a/dlls/advapi32/advapi.c
++++ b/dlls/advapi32/advapi.c
+@@ -36,6 +36,9 @@
+ #include "wine/debug.h"
+ 
+ #include "advapi32_misc.h"
++#include "lmcons.h"
++
++NTSTATUS WINAPI SystemFunction007( const UNICODE_STRING *string, BYTE *hash );
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(advapi);
+ 
+@@ -246,7 +249,7 @@
+           debugstr_a(lpszDomain), lpszPassword, dwLogonType, dwLogonProvider, phToken);
+ 
+     if (lpszUsername && !(usernameW = strdupAW( lpszUsername ))) return FALSE;
+-    if (lpszDomain && !(domainW = strdupAW( lpszUsername ))) goto done;
++    if (lpszDomain && !(domainW = strdupAW( lpszDomain ))) goto done;
+     if (lpszPassword && !(passwordW = strdupAW( lpszPassword ))) goto done;
+ 
+     ret = LogonUserW( usernameW, domainW, passwordW, dwLogonType, dwLogonProvider, phToken );
+@@ -261,11 +264,73 @@
+ BOOL WINAPI LogonUserW( LPCWSTR lpszUsername, LPCWSTR lpszDomain, LPCWSTR lpszPassword,
+                         DWORD dwLogonType, DWORD dwLogonProvider, PHANDLE phToken )
+ {
+-    FIXME("%s %s %p 0x%08lx 0x%08lx %p - stub\n", debugstr_w(lpszUsername),
+-          debugstr_w(lpszDomain), lpszPassword, dwLogonType, dwLogonProvider, phToken);
++    WCHAR name[UNLEN + 1], computer[MAX_COMPUTERNAME_LENGTH + 1];
++    const WCHAR *at;
++    DWORD len, rid;
++    BYTE hash[16], given[16];
++    UNICODE_STRING pw;
++    HANDLE process;
++    BOOL ret;
+ 
+-    *phToken = (HANDLE *)0xdeadbeef;
+-    return TRUE;
++    if (!local_accounts_enabled())
++    {
++        FIXME("%s %s %p 0x%08lx 0x%08lx %p - stub\n", debugstr_w(lpszUsername),
++              debugstr_w(lpszDomain), lpszPassword, dwLogonType, dwLogonProvider, phToken);
++        *phToken = (HANDLE *)0xdeadbeef;
++        return TRUE;
++    }
++    TRACE("%s %s %p 0x%08lx 0x%08lx %p\n", debugstr_w(lpszUsername), debugstr_w(lpszDomain), lpszPassword,
++          dwLogonType, dwLogonProvider, phToken);
++    if (!lpszUsername || !phToken)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    *phToken = NULL;
++    /* user@domain (UPN) carries its own domain; the domain must be this computer ("." or its name). */
++    lstrcpynW( name, lpszUsername, ARRAY_SIZE(name) );
++    if ((at = wcschr( lpszUsername, '@' )) && at - lpszUsername < ARRAY_SIZE(name))
++    {
++        name[at - lpszUsername] = 0;
++        lpszDomain = at + 1;
++    }
++    len = ARRAY_SIZE(computer);
++    if (lpszDomain && lpszDomain[0] && wcscmp( lpszDomain, L"." ) &&
++        (!GetComputerNameW( computer, &len ) || wcsicmp( lpszDomain, computer )))
++    {
++        WARN("domain %s is not this computer\n", debugstr_w(lpszDomain));
++        SetLastError( ERROR_LOGON_FAILURE );
++        return FALSE;
++    }
++    if (local_account_find( name, &rid, hash ))
++    {
++        /* As the SAM does: the NT one-way function of the password given against the one stored. */
++        RtlInitUnicodeString( &pw, lpszPassword ? lpszPassword : L"" );
++        SystemFunction007( &pw, given );
++        if (memcmp( hash, given, sizeof(hash) ))
++        {
++            SetLastError( ERROR_LOGON_FAILURE );
++            return FALSE;
++        }
++    }
++    else
++    {
++        WCHAR user[UNLEN + 1];
++        len = ARRAY_SIZE(user);
++        /* Wine's own user has no Windows password to check. */
++        if (!GetUserNameW( user, &len ) || wcsicmp( user, name ))
++        {
++            SetLastError( ERROR_LOGON_FAILURE );
++            return FALSE;
++        }
++    }
++    /* A primary token, as LogonUser returns. Every account runs as the one Unix user under Wine, so it is the
++     * process's own token (its user, groups and privileges): what is not covered is a different user SID. */
++    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process )) return FALSE;
++    ret = DuplicateTokenEx( process, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, phToken );
++    CloseHandle( process );
++    TRACE("-> %d %p\n", ret, *phToken);
++    return ret;
+ }
+ 
+ typedef UINT (WINAPI *fnMsiProvideComponentFromDescriptor)(LPCWSTR,LPWSTR,DWORD*,DWORD*);
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -1157,6 +1157,75 @@
+     return ret;
+ }
+ 
++/* Accounts NetUserAdd keeps in the SAM key (dlls/netapi32/netapi32.c, neutron 2026-11-15): name -> RID and NT hash.
++ * NEUTRON_LOCAL_ACCOUNTS=0: none. */
++BOOL local_accounts_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        WCHAR env[4];
++        enabled = !(GetEnvironmentVariableW( L"NEUTRON_LOCAL_ACCOUNTS", env, ARRAY_SIZE(env) ) && env[0] == '0');
++    }
++    return enabled;
++}
++
++BOOL local_account_find( const WCHAR *name, DWORD *rid, BYTE hash[16] )
++{
++    WCHAR path[MAX_PATH];
++    DWORD size = sizeof(*rid);
++
++    if (!local_accounts_enabled() || !name || !name[0] || wcslen( name ) > UNLEN) return FALSE;
++    swprintf( path, ARRAY_SIZE(path), L"SAM\\SAM\\Domains\\Account\\Users\\Names\\%s", name );
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, path, L"Rid", RRF_RT_REG_DWORD, NULL, rid, &size )) return FALSE;
++    if (hash)
++    {
++        size = 16;
++        swprintf( path, ARRAY_SIZE(path), L"SAM\\SAM\\Domains\\Account\\Users\\%08X", *rid );
++        if (RegGetValueW( HKEY_LOCAL_MACHINE, path, L"NTHash", RRF_RT_REG_BINARY, NULL, hash, &size ) || size != 16)
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL lookup_stored_account_name( DWORD rid, PSID Sid, PDWORD cbSid, LPWSTR ReferencedDomainName,
++                                        LPDWORD cchReferencedDomainName, PSID_NAME_USE peUse )
++{
++    MAX_SID local;
++    SID *sid = (SID *)&local;
++    WCHAR domainName[MAX_COMPUTERNAME_LENGTH + 1];
++    DWORD nameLen;
++    BOOL ret = TRUE;
++
++    if (!ADVAPI_GetComputerSid( &local ) || sid->SubAuthorityCount >= SID_MAX_SUB_AUTHORITIES) return FALSE;
++    sid->SubAuthority[sid->SubAuthorityCount++] = rid;
++    if (Sid != NULL && *cbSid >= GetLengthSid( sid )) CopySid( *cbSid, Sid, sid );
++    if (*cbSid < GetLengthSid( sid ))
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        ret = FALSE;
++    }
++    *cbSid = GetLengthSid( sid );
++
++    nameLen = MAX_COMPUTERNAME_LENGTH + 1;
++    if (!GetComputerNameW( domainName, &nameLen ))
++    {
++        domainName[0] = 0;
++        nameLen = 0;
++    }
++    if (*cchReferencedDomainName <= nameLen || !ret)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        nameLen += 1;
++        ret = FALSE;
++    }
++    else if (ReferencedDomainName)
++        lstrcpyW( ReferencedDomainName, domainName );
++    *cchReferencedDomainName = nameLen;
++    if (ret) *peUse = SidTypeUser;
++    return ret;
++}
++
+ /******************************************************************************
+  * lookup_computer_account_name
+  */
+@@ -1366,6 +1435,17 @@
+             ret = lookup_computer_account_name( Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
+             *handled = TRUE;
+         }
++        else if (account.Length / sizeof(WCHAR) <= UNLEN)
++        {
++            DWORD rid;
++            memcpy( userName, account.Buffer, account.Length );
++            userName[account.Length / sizeof(WCHAR)] = 0;
++            if (local_account_find( userName, &rid, NULL ))
++            {
++                ret = lookup_stored_account_name( rid, Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse );
++                *handled = TRUE;
++            }
++        }
+     }
+ 
+     free(userName);
+--- a/dlls/advapi32/advapi32_misc.h
++++ b/dlls/advapi32/advapi32_misc.h
+@@ -27,6 +27,8 @@
+ const char * debugstr_sid(PSID sid);
+ BOOL ADVAPI_IsLocalComputer(LPCWSTR ServerName);
+ BOOL ADVAPI_GetComputerSid(PSID sid);
++BOOL local_account_find(const WCHAR *name, DWORD *rid, BYTE hash[16]);
++BOOL local_accounts_enabled(void);
+ 
+ BOOL lookup_local_wellknown_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);
+ BOOL lookup_local_user_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);

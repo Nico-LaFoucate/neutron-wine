@@ -1,0 +1,109 @@
+ntdll: grant VirtualLock on committed memory when the host's RLIMIT_MEMLOCK refuses it (Media Composer
+"EssentialResourceNotAvailableError")
+
+What he saw (11-15): "new error on Media Composer" -- Avid Media Composer 24.12 (trial) stops at start with
+"EssentialResourceNotAvailableError" while "Reloading plugin: OpenIO_MultiplexIO.acf" / "ACFString.avx".
+Mechanism (SOLID): Open I/O's SRT output plug-in (AVX2_Plug-Ins\OpenIO_SRT.acf) builds its frame buffers in PluginBuffers.cpp
+(+0x5a27c): VirtualAlloc 128 MiB, GetProcessWorkingSetSize, SetProcessWorkingSetSize(min+128 MiB, max+128 MiB) (succeeds),
+VirtualLock(buffer, 128 MiB) -> FALSE -> throw 0xa0000068 (PluginBuffers.cpp:87) -> OpenIO_SRT_Stream.cpp:72 ->
+OpenIO_SRT_DeviceControl.cpp:75 "Could not get plug-in HW control" -> kHWCerr_EssentialResourceNotAvailableError.
+Wine's NtLockVirtualMemory is mlock(); the host RLIMIT_MEMLOCK here is 8 MiB soft AND hard (ulimit -l 8192, the systemd
+default), so every lock above 8 MiB fails with ENOMEM whatever the app did to its working set. Relay (r9): 3/3 SRT locks of
+128 MiB and 4/4 AvCoreM2W10.dll locks (2 GiB, 836 MiB, 2 GiB, 24 MiB) returned FALSE. +seh/+unwind (r8) puts the first
+PluginException at OpenIO_SRT+0x5a58b. (The Codec Toolkit "AVC/SRT" forge suspected earlier is never reached: an instrumented
+dfmbase.lua logged 0 forge calls, r6.)
+Windows: VirtualLock grants locks within the process working-set minimum; "Applications that need to lock larger numbers of
+pages must first call the SetProcessWorkingSetSize function to increase their minimum and maximum working set sizes"
+(VirtualLock, Microsoft Learn). All pages must be committed and not PAGE_NOACCESS. The app follows that contract.
+Fix: when mlock fails with ENOMEM/EAGAIN/EPERM and every page of the range is committed and accessible (not guard/no-access),
+report success; the pages stay ordinary resident memory. Uncommitted / no-access ranges fail as before. One ERR line per
+process ("neutron-softlock: host refused mlock ... granted as on Windows").
+Not covered: Wine still does not model the Windows working-set quota, so a lock Windows would refuse with
+ERROR_WORKING_SET_QUOTA (lock larger than the raised minimum) now succeeds when the host also refuses; nothing is pinned in RAM.
+Lab (his signed-in MC copy in place, unpinned, Trial Mode + Continue, CLI avid/cli, lab runtime 11.10-208mcs = 208avu + this +
+mc-mpr-connected-empty): 208avu: error 2/2 here (r2, r4) + avid's rounds 4-5; 208mcs: no error, Open I/O selects NDI, start-up
+goes on 5/5 (r10, r11, r12, r14, r15); kill switch on 208mcs: error back 2/2 (ks1a, ks1b). License files: only anchoring-0
+changes, once per licensed start.
+NOT SHOWN: Media Composer's project window -- next blocker in his notes (mcsrt/NOTES.md, blocker 3).
+Kill switch: NEUTRON_SOFT_VIRTUAL_LOCK=0 (read once per process).
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6418,6 +6418,58 @@
+ }
+ 
+ 
++/* NEUTRON: Windows grants VirtualLock within the process working-set quota, which an application raises first with
++ * SetProcessWorkingSetSize (documented VirtualLock contract: "Applications that need to lock larger numbers of pages must
++ * first call the SetProcessWorkingSetSize function"). Wine maps the lock to mlock(), whose ceiling is the host's
++ * RLIMIT_MEMLOCK (8 MiB by default on current distributions, hard limit too, so a user cannot raise it) -- unrelated
++ * to the quota the application just raised. Media Composer's SRT output locks three 128 MiB frame buffers after
++ * SetProcessWorkingSetSize(160 MiB): every lock failed, OpenIO_SRT threw from PluginBuffers.cpp and the app stopped
++ * at start with EssentialResourceNotAvailableError (neutron 2026-11-15). When the host refuses for its limit
++ * (ENOMEM/EAGAIN/EPERM) and every page of the range is committed and accessible -- what Windows requires of a locked
++ * range -- report the lock as granted; the pages stay ordinary resident memory. Uncommitted or no-access ranges still
++ * fail as before. NEUTRON_SOFT_VIRTUAL_LOCK=0: mlock's answer alone, as before. */
++static BOOL neutron_soft_virtual_lock(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_SOFT_VIRTUAL_LOCK" );
++        on = !(e && e[0] == '0');
++    }
++    return on;
++}
++
++/* every page of [base, base + size) committed and readable, writable or executable */
++static BOOL lock_range_committed( char *base, SIZE_T size )
++{
++    struct file_view *view;
++    sigset_t sigset;
++    BOOL ret = FALSE;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (size && (view = find_view( base, size )))
++    {
++        const BYTE mask = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_WRITECOPY | VPROT_GUARD;
++        ret = TRUE;
++        while (size)
++        {
++            BYTE vprot;
++            SIZE_T chunk = get_vprot_range_size( base, size, mask, &vprot );
++
++            if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD) ||
++                !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_WRITECOPY)))
++            {
++                ret = FALSE;
++                break;
++            }
++            base += chunk;
++            size -= chunk;
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
+ /***********************************************************************
+  *             NtLockVirtualMemory   (NTDLL.@)
+  *             ZwLockVirtualMemory   (NTDLL.@)
+@@ -6451,7 +6503,19 @@
+     *addr = ROUND_ADDR( *addr, page_mask );
+ 
+     if (mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
++    {
++        int err = errno;
++
+         status = STATUS_ACCESS_DENIED;
++        if ((err == ENOMEM || err == EAGAIN || err == EPERM) && neutron_soft_virtual_lock() &&
++            lock_range_committed( *addr, *size ))
++        {
++            static int once;
++            if (!once++) ERR( "neutron-softlock: host refused mlock(%p, %#lx) (%s); granted as on Windows\n",
++                               *addr, (unsigned long)*size, strerror(err) );
++            status = STATUS_SUCCESS;
++        }
++    }
+     return status;
+ }
+ 

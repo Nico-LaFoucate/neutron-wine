@@ -1,0 +1,639 @@
+powrprof, kernelbase, ntdll: power-scheme functions and GetProcessorSystemCycleTime (Pro Tools 26.11 "AAE.dll could not be loaded")
+
+What he saw (11-15 ~6:46 PM): "pro tools crashed after activating" -- dialog "c:\Program Files\Avid\Pro Tools\AAE.dll could not
+be loaded ... Could not find imported function in specified DLL."
+
+Mechanism (SOLID, +module traces): AAE.dll is PACE-wrapped; its runtime (wwf*.tmp) resolves the real image's imports itself
+with LdrGetProcedureAddress and shows that dialog at the first miss. Misses on 11.10-208, in order:
+  powrprof!PowerWriteFriendlyName (trace pts-1), then kernel32!GetProcessorSystemCycleTime (trace pts-2, with powrprof fixed).
+Static check of the inner import table (strings at 0x340000-0x35b000 of AAE.dll, grouped by DLL, against the 208 exports): the
+complete miss list is powrprof PowerDuplicateScheme, PowerDeleteScheme, PowerWriteFriendlyName, PowerWriteDCValueIndex and
+kernel32 GetProcessorSystemCycleTime; nothing else.
+
+Windows behavior (Microsoft Learn, powrprof.h / realtimeapiset.h):
+- Power schemes live under HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\<guid>, active one in
+  ActivePowerScheme; Windows ships Balanced (active), High performance, Power saver. PowerGetActiveScheme returns a GUID the
+  caller frees with LocalFree; PowerDuplicateScheme allocates the destination GUID when *DestinationSchemeGuid is NULL;
+  PowerDeleteScheme refuses the active scheme; PowerRead/WriteFriendlyName, PowerWriteAC/DCValueIndex act on
+  scheme[\subgroup[\setting]]; PowerEnumerate (ACCESS_SCHEME/SUBGROUP/INDIVIDUAL_SETTING) returns one GUID per index,
+  ERROR_NO_MORE_ITEMS at the end.
+- GetProcessorSystemCycleTime(Group, Buffer, ReturnedLength): one SYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION per processor (cycles
+  spent on DPCs and interrupts); too small a buffer -> FALSE, ERROR_INSUFFICIENT_BUFFER, ReturnedLength = size needed. It is
+  NtQuerySystemInformationEx(SystemProcessorCycleTimeInformation), now implemented in ntdll from /proc/stat irq+softirq.
+Fix: those functions (registry-backed store seeded with Windows' three schemes) + GetProcessorSystemCycleTime + ntdll class 108.
+
+Not covered: power settings have no effect on Linux (nothing reads the store but these functions); PowerReadDCValue,
+PowerRead*Value and the other unimplemented Power* exports stay stubs; group != 0 is refused as in Wine's idle-cycle code.
+
+Lab evidence (signed-in copy /var/tmp/neutron-lab/signin/avid/ProTools, in place, desk avid, 175%):
+- 11.10-208: AAE.dll dialog 2/2 (his run 18:46 + pts-1 traced); a third untraced run (pt-208b) hung in the same PACE DllMain
+  (loader lock held by the wwf*.tmp dialog call, neutron-hang report) -- INFERRED same path.
+- 11.10-208av (208 + this patch + mc-local-accounts): 0/2 dialog (pt-av2, pt-av3): AAE.dll loads, Pro Tools continues
+  (SoundFlow, QuickTime server, its windows). Probe probe/cyc.c on 208av: GetProcessorSystemCycleTime 192 bytes for 24 CPUs,
+  values; PowerGetActiveScheme = Balanced; Duplicate/WriteFriendlyName/ReadFriendlyName round trip; Delete active -> 5,
+  delete copy -> 0.
+Kill switches: NEUTRON_POWRPROF_SCHEMES=0 (the scheme functions are stubs again; the new exports stay as stubs),
+NEUTRON_PROCESSOR_CYCLE_TIME=0 (GetProcessorSystemCycleTime fails ERROR_CALL_NOT_IMPLEMENTED). A kill switch cannot bring
+the load failure back (the exports exist); the load A/B is 208 vs 208av on the same copy.
+--- a/dlls/powrprof/powrprof.c
++++ b/dlls/powrprof/powrprof.c
+@@ -26,6 +26,7 @@
+ #include "winnt.h"
+ #include "winreg.h"
+ #include "winternl.h"
++#include "rpc.h"
+ #include "powersetting.h"
+ #include "powrprof.h"
+ #include "wine/debug.h"
+@@ -284,18 +285,228 @@
+    return FALSE;
+ }
+ 
++/* Power schemes (neutron, 2026-11-15). Windows keeps every power scheme under
++ * HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\<scheme guid>[\<subgroup>[\<setting>]],
++ * the active one in that key's ActivePowerScheme value, and ships three schemes (Balanced active, High performance,
++ * Power saver). The Power* scheme functions read and write that store; Wine had only stubs, and no
++ * PowerDuplicateScheme/PowerDeleteScheme/PowerWriteFriendlyName/PowerWriteDCValueIndex at all, so a program that
++ * imports them could not be loaded (Pro Tools 26.11's AAE.dll: "Could not find imported function").
++ * NEUTRON_POWRPROF_SCHEMES=0: the earlier stub results (the four new exports stay, as stubs). */
++static const WCHAR power_schemes_key[] = L"SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes";
++static const struct { const WCHAR *guid, *name; } default_schemes[] =
++{
++    { L"381b4222-f694-41f0-9685-ff5bb260df2e", L"Balanced" },
++    { L"8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", L"High performance" },
++    { L"a1841308-3541-4fab-bc81-f71556f20b4a", L"Power saver" },
++};
++
++static BOOL schemes_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_POWRPROF_SCHEMES" );
++        enabled = !(env && env[0] == '0');
++        if (!enabled) ERR( "neutron-powrprof: NEUTRON_POWRPROF_SCHEMES=0, power scheme functions are stubs\n" );
++    }
++    return enabled;
++}
++
++static void guid_to_keyname( const GUID *guid, WCHAR *buf )
++{
++    swprintf( buf, 37, L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", guid->Data1, guid->Data2, guid->Data3,
++              guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4], guid->Data4[5],
++              guid->Data4[6], guid->Data4[7] );
++}
++
++static BOOL keyname_to_guid( const WCHAR *name, GUID *guid )
++{
++    WCHAR buf[40];
++    if (wcslen( name ) != 36) return FALSE;
++    swprintf( buf, ARRAY_SIZE(buf), L"%s", name );
++    return UuidFromStringW( (RPC_WSTR)buf, guid ) == RPC_S_OK;
++}
++
++/* The PowerSchemes key, with Windows' default schemes in it the first time it is used. */
++static DWORD open_schemes( HKEY *key )
++{
++    DWORD ret, count = 0, i;
++    WCHAR active[40];
++    DWORD size = sizeof(active);
++
++    if ((ret = RegCreateKeyExW( HKEY_LOCAL_MACHINE, power_schemes_key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, key, NULL )))
++        return ret;
++    RegQueryInfoKeyW( *key, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL, NULL, NULL );
++    if (!count)
++    {
++        for (i = 0; i < ARRAY_SIZE(default_schemes); i++)
++        {
++            HKEY sub;
++            if (RegCreateKeyExW( *key, default_schemes[i].guid, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL )) continue;
++            RegSetValueExW( sub, L"FriendlyName", 0, REG_SZ, (const BYTE *)default_schemes[i].name,
++                            (wcslen( default_schemes[i].name ) + 1) * sizeof(WCHAR) );
++            RegCloseKey( sub );
++        }
++    }
++    if (RegQueryValueExW( *key, L"ActivePowerScheme", NULL, NULL, (BYTE *)active, &size ))
++        RegSetValueExW( *key, L"ActivePowerScheme", 0, REG_SZ, (const BYTE *)default_schemes[0].guid,
++                        (wcslen( default_schemes[0].guid ) + 1) * sizeof(WCHAR) );
++    return ERROR_SUCCESS;
++}
++
++/* scheme[\subgroup[\setting]] under PowerSchemes; the scheme must exist, the rest is created when `create`. */
++static DWORD open_scheme_path( const GUID *scheme, const GUID *subgroup, const GUID *setting, BOOL create, HKEY *out )
++{
++    HKEY schemes, key, next;
++    WCHAR name[40];
++    DWORD ret;
++
++    if (!scheme) return ERROR_INVALID_PARAMETER;
++    if ((ret = open_schemes( &schemes ))) return ret;
++    guid_to_keyname( scheme, name );
++    ret = RegOpenKeyExW( schemes, name, 0, KEY_ALL_ACCESS, &key );
++    RegCloseKey( schemes );
++    if (ret) return ret;
++    if (subgroup)
++    {
++        guid_to_keyname( subgroup, name );
++        ret = create ? RegCreateKeyExW( key, name, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &next, NULL )
++                     : RegOpenKeyExW( key, name, 0, KEY_ALL_ACCESS, &next );
++        RegCloseKey( key );
++        if (ret) return ret;
++        key = next;
++    }
++    if (setting)
++    {
++        guid_to_keyname( setting, name );
++        ret = create ? RegCreateKeyExW( key, name, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &next, NULL )
++                     : RegOpenKeyExW( key, name, 0, KEY_ALL_ACCESS, &next );
++        RegCloseKey( key );
++        if (ret) return ret;
++        key = next;
++    }
++    *out = key;
++    return ERROR_SUCCESS;
++}
++
++static DWORD get_active_scheme( GUID *guid )
++{
++    WCHAR active[40];
++    DWORD size = sizeof(active), ret;
++    HKEY key;
++
++    if ((ret = open_schemes( &key ))) return ret;
++    ret = RegQueryValueExW( key, L"ActivePowerScheme", NULL, NULL, (BYTE *)active, &size );
++    RegCloseKey( key );
++    if (ret) return ret;
++    return keyname_to_guid( active, guid ) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
++}
++
+ DWORD WINAPI PowerGetActiveScheme(HKEY UserRootPowerKey, GUID **polguid)
+ {
+-   FIXME("(%p,%p) stub!\n", UserRootPowerKey, polguid);
+-   return ERROR_CALL_NOT_IMPLEMENTED;
++   GUID guid;
++   DWORD ret;
++
++   TRACE("(%p,%p)\n", UserRootPowerKey, polguid);
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%p) stub!\n", UserRootPowerKey, polguid);
++      return ERROR_CALL_NOT_IMPLEMENTED;
++   }
++   if (!polguid) return ERROR_INVALID_PARAMETER;
++   if ((ret = get_active_scheme( &guid ))) return ret;
++   /* The caller frees it with LocalFree. */
++   if (!(*polguid = LocalAlloc( LMEM_FIXED, sizeof(GUID) ))) return ERROR_NOT_ENOUGH_MEMORY;
++   **polguid = guid;
++   return ERROR_SUCCESS;
+ }
+ 
+-DWORD WINAPI PowerSetActiveScheme(HKEY UserRootPowerKey, GUID *polguid)
++DWORD WINAPI PowerSetActiveScheme(HKEY UserRootPowerKey, const GUID *polguid)
+ {
+-   FIXME("(%p,%s) stub!\n", UserRootPowerKey, wine_dbgstr_guid(polguid));
++   WCHAR name[40];
++   HKEY key;
++   DWORD ret;
++
++   TRACE("(%p,%s)\n", UserRootPowerKey, wine_dbgstr_guid(polguid));
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s) stub!\n", UserRootPowerKey, wine_dbgstr_guid(polguid));
++      return ERROR_SUCCESS;
++   }
++   if (!polguid) return ERROR_INVALID_PARAMETER;
++   if ((ret = open_scheme_path( polguid, NULL, NULL, FALSE, &key ))) return ret;
++   RegCloseKey( key );
++   if ((ret = open_schemes( &key ))) return ret;
++   guid_to_keyname( polguid, name );
++   ret = RegSetValueExW( key, L"ActivePowerScheme", 0, REG_SZ, (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++   RegCloseKey( key );
++   return ret;
++}
++
++DWORD WINAPI PowerDuplicateScheme(HKEY RootPowerKey, const GUID *SourceSchemeGuid, GUID **DestinationSchemeGuid)
++{
++   WCHAR name[40];
++   HKEY src, schemes, dst;
++   GUID guid;
++   DWORD ret;
++   BOOL allocated = FALSE;
++
++   TRACE("(%p,%s,%p)\n", RootPowerKey, debugstr_guid(SourceSchemeGuid), DestinationSchemeGuid);
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s,%p) stub!\n", RootPowerKey, debugstr_guid(SourceSchemeGuid), DestinationSchemeGuid);
++      return ERROR_CALL_NOT_IMPLEMENTED;
++   }
++   if (!SourceSchemeGuid || !DestinationSchemeGuid) return ERROR_INVALID_PARAMETER;
++   if ((ret = open_scheme_path( SourceSchemeGuid, NULL, NULL, FALSE, &src ))) return ret;
++   /* A NULL *DestinationSchemeGuid gets a new GUID, allocated for the caller (who frees it with LocalFree). */
++   if (*DestinationSchemeGuid) guid = **DestinationSchemeGuid;
++   else UuidCreate( &guid );
++   if ((ret = open_schemes( &schemes ))) { RegCloseKey( src ); return ret; }
++   guid_to_keyname( &guid, name );
++   ret = RegCreateKeyExW( schemes, name, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &dst, NULL );
++   RegCloseKey( schemes );
++   if (!ret)
++   {
++      ret = RegCopyTreeW( src, NULL, dst );
++      RegCloseKey( dst );
++   }
++   RegCloseKey( src );
++   if (ret) return ret;
++   if (!*DestinationSchemeGuid)
++   {
++      if (!(*DestinationSchemeGuid = LocalAlloc( LMEM_FIXED, sizeof(GUID) ))) return ERROR_NOT_ENOUGH_MEMORY;
++      allocated = TRUE;
++      **DestinationSchemeGuid = guid;
++   }
++   TRACE("-> %s%s\n", debugstr_guid(&guid), allocated ? " (allocated)" : "");
+    return ERROR_SUCCESS;
+ }
+ 
++DWORD WINAPI PowerDeleteScheme(HKEY RootPowerKey, const GUID *SchemeGuid)
++{
++   WCHAR name[40];
++   GUID active;
++   HKEY schemes;
++   DWORD ret;
++
++   TRACE("(%p,%s)\n", RootPowerKey, debugstr_guid(SchemeGuid));
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s) stub!\n", RootPowerKey, debugstr_guid(SchemeGuid));
++      return ERROR_CALL_NOT_IMPLEMENTED;
++   }
++   if (!SchemeGuid) return ERROR_INVALID_PARAMETER;
++   /* The active scheme cannot be deleted. */
++   if (!get_active_scheme( &active ) && IsEqualGUID( &active, SchemeGuid )) return ERROR_ACCESS_DENIED;
++   if ((ret = open_schemes( &schemes ))) return ret;
++   guid_to_keyname( SchemeGuid, name );
++   /* RegDeleteTreeW with a subkey name removes that key too. */
++   ret = RegDeleteTreeW( schemes, name );
++   RegCloseKey( schemes );
++   return ret;
++}
++
+ DWORD WINAPI PowerReadDCValue(HKEY RootPowerKey, const GUID *Scheme, const GUID *SubGroup, const GUID *PowerSettings, PULONG Type, PUCHAR Buffer, DWORD *BufferSize)
+ {
+    FIXME("(%p,%s,%s,%s,%p,%p,%p) stub!\n", RootPowerKey, debugstr_guid(Scheme), debugstr_guid(SubGroup), debugstr_guid(PowerSettings), Type, Buffer, BufferSize);
+@@ -306,8 +517,44 @@
+ 	const GUID *SubGroup, const GUID *PowerSettings, UCHAR *Buffer,
+ 	DWORD *BufferSize)
+ {
+-   FIXME("(%p,%s,%s,%s,%p,%p) stub!\n", RootPowerKey, debugstr_guid(Scheme), debugstr_guid(SubGroup), debugstr_guid(PowerSettings), Buffer, BufferSize);
+-   return ERROR_CALL_NOT_IMPLEMENTED;
++   HKEY key;
++   DWORD ret, size;
++
++   TRACE("(%p,%s,%s,%s,%p,%p)\n", RootPowerKey, debugstr_guid(Scheme), debugstr_guid(SubGroup), debugstr_guid(PowerSettings), Buffer, BufferSize);
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s,%s,%s,%p,%p) stub!\n", RootPowerKey, debugstr_guid(Scheme), debugstr_guid(SubGroup), debugstr_guid(PowerSettings), Buffer, BufferSize);
++      return ERROR_CALL_NOT_IMPLEMENTED;
++   }
++   if (!BufferSize) return ERROR_INVALID_PARAMETER;
++   if ((ret = open_scheme_path( Scheme, SubGroup, PowerSettings, FALSE, &key ))) return ret;
++   /* A NULL Buffer asks for the size. */
++   size = Buffer ? *BufferSize : 0;
++   ret = RegQueryValueExW( key, L"FriendlyName", NULL, NULL, Buffer, &size );
++   RegCloseKey( key );
++   if (ret == ERROR_MORE_DATA && !Buffer) ret = ERROR_SUCCESS;
++   *BufferSize = size;
++   return ret;
++}
++
++DWORD WINAPI PowerWriteFriendlyName(HKEY RootPowerKey, const GUID *SchemeGuid, const GUID *SubGroupOfPowerSettingsGuid,
++        const GUID *PowerSettingGuid, UCHAR *Buffer, DWORD BufferSize)
++{
++   HKEY key;
++   DWORD ret;
++
++   TRACE("(%p,%s,%s,%s,%s,%lu)\n", RootPowerKey, debugstr_guid(SchemeGuid), debugstr_guid(SubGroupOfPowerSettingsGuid),
++         debugstr_guid(PowerSettingGuid), debugstr_wn((const WCHAR *)Buffer, BufferSize / sizeof(WCHAR)), BufferSize);
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s) stub!\n", RootPowerKey, debugstr_guid(SchemeGuid));
++      return ERROR_CALL_NOT_IMPLEMENTED;
++   }
++   if (!Buffer) return ERROR_INVALID_PARAMETER;
++   if ((ret = open_scheme_path( SchemeGuid, SubGroupOfPowerSettingsGuid, PowerSettingGuid, TRUE, &key ))) return ret;
++   ret = RegSetValueExW( key, L"FriendlyName", 0, REG_SZ, Buffer, BufferSize );
++   RegCloseKey( key );
++   return ret;
+ }
+ 
+ POWER_PLATFORM_ROLE WINAPI PowerDeterminePlatformRole(void)
+@@ -325,9 +572,45 @@
+ DWORD WINAPI PowerEnumerate(HKEY key, const GUID *scheme, const GUID *subgroup, POWER_DATA_ACCESSOR flags,
+                         ULONG index, UCHAR *buffer, DWORD *buffer_size)
+ {
+-   FIXME("(%p,%s,%s,%d,%ld,%p,%p) stub!\n", key, debugstr_guid(scheme), debugstr_guid(subgroup),
++   WCHAR name[64];
++   DWORD len, ret, i, n = 0;
++   HKEY parent;
++   GUID guid;
++
++   TRACE("(%p,%s,%s,%d,%ld,%p,%p)\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), flags, index, buffer, buffer_size);
++   if (!schemes_enabled() || (flags != ACCESS_SCHEME && flags != ACCESS_SUBGROUP && flags != ACCESS_INDIVIDUAL_SETTING))
++   {
++      FIXME("(%p,%s,%s,%d,%ld,%p,%p) stub!\n", key, debugstr_guid(scheme), debugstr_guid(subgroup),
+                 flags, index, buffer, buffer_size);
+-   return ERROR_CALL_NOT_IMPLEMENTED;
++      return ERROR_CALL_NOT_IMPLEMENTED;
++   }
++   if (!buffer_size) return ERROR_INVALID_PARAMETER;
++   if (flags == ACCESS_SCHEME) ret = open_schemes( &parent );
++   else ret = open_scheme_path( scheme, flags == ACCESS_INDIVIDUAL_SETTING ? subgroup : NULL, NULL, FALSE, &parent );
++   if (ret) return ret;
++   /* The index counts the GUID-named subkeys only. */
++   for (i = 0; ; i++)
++   {
++      len = ARRAY_SIZE(name);
++      if ((ret = RegEnumKeyExW( parent, i, name, &len, NULL, NULL, NULL, NULL ))) break;
++      if (!keyname_to_guid( name, &guid )) continue;
++      if (n++ == index) break;
++   }
++   RegCloseKey( parent );
++   if (ret) return ret == ERROR_NO_MORE_ITEMS ? ERROR_NO_MORE_ITEMS : ret;
++   if (!buffer)
++   {
++      *buffer_size = sizeof(GUID);
++      return ERROR_SUCCESS;
++   }
++   if (*buffer_size < sizeof(GUID))
++   {
++      *buffer_size = sizeof(GUID);
++      return ERROR_MORE_DATA;
++   }
++   memcpy( buffer, &guid, sizeof(GUID) );
++   *buffer_size = sizeof(GUID);
++   return ERROR_SUCCESS;
+ }
+ 
+ DWORD WINAPI PowerRegisterSuspendResumeNotification(DWORD flags, HANDLE recipient, PHPOWERNOTIFY handle)
+@@ -356,10 +639,38 @@
+     return ERROR_SUCCESS;
+ }
+ 
++static DWORD write_value_index( const GUID *scheme, const GUID *subgroup, const GUID *setting, const WCHAR *value, DWORD index )
++{
++   HKEY key;
++   DWORD ret;
++
++   if (!subgroup || !setting) return ERROR_INVALID_PARAMETER;
++   if ((ret = open_scheme_path( scheme, subgroup, setting, TRUE, &key ))) return ret;
++   ret = RegSetValueExW( key, value, 0, REG_DWORD, (const BYTE *)&index, sizeof(index) );
++   RegCloseKey( key );
++   return ret;
++}
++
+ DWORD WINAPI PowerWriteACValueIndex(HKEY key, const GUID *scheme, const GUID *subgroup, const GUID *setting, DWORD index)
+ {
+-   FIXME("(%p,%s,%s,%s,0x%08lx) stub!\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), debugstr_guid(setting), index);
+-   return ERROR_SUCCESS;
++   TRACE("(%p,%s,%s,%s,0x%08lx)\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), debugstr_guid(setting), index);
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s,%s,%s,0x%08lx) stub!\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), debugstr_guid(setting), index);
++      return ERROR_SUCCESS;
++   }
++   return write_value_index( scheme, subgroup, setting, L"ACSettingIndex", index );
++}
++
++DWORD WINAPI PowerWriteDCValueIndex(HKEY key, const GUID *scheme, const GUID *subgroup, const GUID *setting, DWORD index)
++{
++   TRACE("(%p,%s,%s,%s,0x%08lx)\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), debugstr_guid(setting), index);
++   if (!schemes_enabled())
++   {
++      FIXME("(%p,%s,%s,%s,0x%08lx) stub!\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), debugstr_guid(setting), index);
++      return ERROR_SUCCESS;
++   }
++   return write_value_index( scheme, subgroup, setting, L"DCSettingIndex", index );
+ }
+ 
+ HRESULT WINAPI PowerRegisterForEffectivePowerModeNotifications(ULONG version, EFFECTIVE_POWER_MODE_CALLBACK *callback, void *context, void **handle)
+--- a/dlls/powrprof/powrprof.spec
++++ b/dlls/powrprof/powrprof.spec
+@@ -10,6 +10,8 @@
+ @ stdcall IsPwrHibernateAllowed ()
+ @ stdcall IsPwrShutdownAllowed ()
+ @ stdcall IsPwrSuspendAllowed ()
++@ stdcall PowerDeleteScheme(ptr ptr)
++@ stdcall PowerDuplicateScheme(ptr ptr ptr)
+ @ stdcall PowerDeterminePlatformRole ()
+ @ stdcall PowerDeterminePlatformRoleEx(long)
+ @ stdcall PowerEnumerate(long ptr ptr long long ptr ptr)
+@@ -23,6 +25,8 @@
+ @ stdcall PowerSettingRegisterNotification(ptr long ptr ptr)
+ @ stdcall PowerSettingUnregisterNotification(ptr)
+ @ stdcall PowerWriteACValueIndex(ptr ptr ptr ptr long)
++@ stdcall PowerWriteDCValueIndex(ptr ptr ptr ptr long)
++@ stdcall PowerWriteFriendlyName(ptr ptr ptr ptr ptr long)
+ @ stdcall ReadGlobalPwrPolicy (ptr)
+ @ stdcall ReadProcessorPwrScheme (long ptr)
+ @ stdcall ReadPwrScheme (long ptr)
+--- a/dlls/powrprof/Makefile.in
++++ b/dlls/powrprof/Makefile.in
+@@ -1,6 +1,6 @@
+ MODULE    = powrprof.dll
+ IMPORTLIB = powrprof
+-IMPORTS   = advapi32
++IMPORTS   = advapi32 rpcrt4
+ 
+ SOURCES = \
+ 	powrprof.c
+--- a/include/powrprof.h
++++ b/include/powrprof.h
+@@ -159,12 +159,19 @@
+ BOOLEAN WINAPI IsPwrHibernateAllowed(VOID);
+ BOOLEAN WINAPI IsPwrShutdownAllowed(VOID);
+ BOOLEAN WINAPI IsPwrSuspendAllowed(VOID);
++DWORD   WINAPI PowerDeleteScheme(HKEY, const GUID *);
++DWORD   WINAPI PowerDuplicateScheme(HKEY, const GUID *, GUID **);
+ DWORD   WINAPI PowerEnumerate(HKEY, const GUID *, const GUID *, POWER_DATA_ACCESSOR, ULONG, UCHAR *, DWORD *);
++DWORD   WINAPI PowerGetActiveScheme(HKEY, GUID **);
++DWORD   WINAPI PowerReadFriendlyName(HKEY, const GUID *, const GUID *, const GUID *, UCHAR *, DWORD *);
+ DWORD   WINAPI PowerRegisterSuspendResumeNotification(DWORD, HANDLE, PHPOWERNOTIFY);
+ DWORD   WINAPI PowerUnregisterSuspendResumeNotification(HPOWERNOTIFY);
+ DWORD   WINAPI PowerSettingRegisterNotification(const GUID *, DWORD, HANDLE, PHPOWERNOTIFY);
+ DWORD   WINAPI PowerSettingUnregisterNotification(HPOWERNOTIFY);
++DWORD   WINAPI PowerSetActiveScheme(HKEY, const GUID *);
+ DWORD   WINAPI PowerWriteACValueIndex(HKEY, const GUID *, const GUID *, const GUID *, DWORD);
++DWORD   WINAPI PowerWriteDCValueIndex(HKEY, const GUID *, const GUID *, const GUID *, DWORD);
++DWORD   WINAPI PowerWriteFriendlyName(HKEY, const GUID *, const GUID *, const GUID *, UCHAR *, DWORD);
+ BOOLEAN WINAPI ReadGlobalPwrPolicy(PGLOBAL_POWER_POLICY);
+ BOOLEAN WINAPI ReadProcessorPwrScheme(UINT, PMACHINE_PROCESSOR_POWER_POLICY);
+ BOOLEAN WINAPI ReadPwrScheme(UINT, PPOWER_POLICY);
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -271,6 +271,52 @@
+ 
+ 
+ /***********************************************************************
++ *           GetProcessorSystemCycleTime  (kernelbase.@)
++ *
++ * The cycle time each processor of a group spent on DPCs and interrupts, one
++ * SYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION per processor; a buffer too small fails with
++ * ERROR_INSUFFICIENT_BUFFER and *size holds the size needed. Windows reads it with
++ * NtQuerySystemInformationEx( SystemProcessorCycleTimeInformation ) as this does (neutron, 2026-11-15:
++ * Pro Tools 26.11's AAE.dll imports it and could not be loaded without it).
++ * NEUTRON_PROCESSOR_CYCLE_TIME=0: fails with ERROR_CALL_NOT_IMPLEMENTED, as a stub would.
++ */
++BOOL WINAPI GetProcessorSystemCycleTime( USHORT group_id, SYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION *info, DWORD *size )
++{
++    static int enabled = -1;
++    ULONG ret_size = 0;
++    NTSTATUS status;
++
++    TRACE( "%u, %p, %p\n", group_id, info, size );
++    if (enabled == -1)
++    {
++        WCHAR env[4];
++        enabled = !(GetEnvironmentVariableW( L"NEUTRON_PROCESSOR_CYCLE_TIME", env, ARRAY_SIZE(env) ) && env[0] == '0');
++    }
++    if (!enabled)
++    {
++        SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
++        return FALSE;
++    }
++    if (!size)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    status = NtQuerySystemInformationEx( SystemProcessorCycleTimeInformation, &group_id, sizeof(group_id),
++                                         info, info ? *size : 0, &ret_size );
++    if (status == STATUS_BUFFER_TOO_SMALL || status == STATUS_INFO_LENGTH_MISMATCH)
++    {
++        *size = ret_size;
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    if (!set_ntstatus( status )) return FALSE;
++    *size = ret_size;
++    return TRUE;
++}
++
++
++/***********************************************************************
+  *           ConvertAuxiliaryCounterToPerformanceCounter  (kernelbase.@)
+  */
+ HRESULT WINAPI ConvertAuxiliaryCounterToPerformanceCounter( ULONGLONG from, ULONGLONG *to, ULONGLONG *error )
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -677,7 +677,7 @@
+ @ stdcall GetProcessTimes(long ptr ptr ptr ptr)
+ @ stdcall GetProcessVersion(long)
+ @ stdcall GetProcessWorkingSetSizeEx(long ptr ptr ptr)
+-# @ stub GetProcessorSystemCycleTime
++@ stdcall GetProcessorSystemCycleTime(long ptr ptr)
+ @ stdcall GetProductInfo(long long long long ptr)
+ @ stub GetPtrCalData
+ @ stub GetPtrCalDataArray
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -813,7 +813,7 @@
+ @ stdcall -import GetProcessPreferredUILanguages(long ptr ptr ptr)
+ @ stdcall -import GetProcessPriorityBoost(long ptr)
+ @ stdcall -import GetProcessShutdownParameters(ptr ptr)
+-# @ stub GetProcessorSystemCycleTime
++@ stdcall -import GetProcessorSystemCycleTime(long ptr ptr)
+ @ stdcall -import GetProcessTimes(long ptr ptr ptr ptr)
+ # @ stub GetProcessUserModeExceptionPolicy
+ @ stdcall -import GetProcessVersion(long)
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -2651,6 +2651,36 @@
+ 
+     fclose( f );
+ }
++
++/* SystemProcessorCycleTimeInformation: per processor, the cycles spent on DPCs and interrupts; the Linux
++ * equivalent is the irq + softirq time in /proc/stat (neutron, 2026-11-15). */
++static void get_cpu_system_cycle_times( ULONG64 *times )
++{
++    unsigned int index, host_index, count;
++    char line[256], name[32];
++    unsigned long long irq, softirq;
++    FILE *f;
++
++    memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
++    if (!(f = fopen( "/proc/stat", "r" ))) return;
++
++    /* skip combined cpu statistics line. */
++    fgets( line, sizeof(line), f );
++
++    index = 0;
++    while (fgets( line, sizeof(line), f ) && index < peb->NumberOfProcessors)
++    {
++        count = sscanf(line, "%s %*u %*u %*u %*u %*u %llu %llu", name, &irq, &softirq);
++
++        if (count < 3 || strncmp( name, "cpu", 3 )) break;
++        host_index = atoi( name + 3 );
++        if (system_cpu_mask && !(system_cpu_mask & ((ULONG_PTR)1 << host_index))) continue;
++        times[index] = (irq + softirq) * tsc_from_jiffies[host_index];
++        ++index;
++    }
++
++    fclose( f );
++}
+ #else
+ 
+ static void get_cpu_idle_cycle_times( ULONG64 *times )
+@@ -2661,6 +2691,11 @@
+     memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
+ }
+ 
++static void get_cpu_system_cycle_times( ULONG64 *times )
++{
++    memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
++}
++
+ #endif
+ 
+ 
+@@ -4030,6 +4065,18 @@
+         ret = STATUS_SUCCESS;
+         break;
+ 
++    case SystemProcessorCycleTimeInformation:
++        len = peb->NumberOfProcessors * sizeof(ULONG64);
++        if (!query || query_len < sizeof(USHORT) || *(USHORT *)query) return STATUS_INVALID_PARAMETER;
++        if (size < len)
++        {
++            ret = STATUS_BUFFER_TOO_SMALL;
++            break;
++        }
++        get_cpu_system_cycle_times( info );
++        ret = STATUS_SUCCESS;
++        break;
++
+     case SystemLogicalProcessorInformationEx:
+     {
+         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -6849,6 +6849,11 @@
+     BYTE Reserved;
+ } PROCESSOR_NUMBER, *PPROCESSOR_NUMBER;
+ 
++typedef struct _SYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION
++{
++    DWORD64 CycleTime;
++} SYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION, *PSYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION;
++
+ typedef struct _PROCESSOR_RELATIONSHIP
+ {
+     BYTE Flags;
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -1861,6 +1861,7 @@
+ WINBASEAPI BOOL        WINAPI GetProcessGroupAffinity(HANDLE, PUSHORT, PUSHORT);
+ WINBASEAPI DWORD       WINAPI GetProcessHeaps(DWORD,PHANDLE);
+ WINBASEAPI BOOL        WINAPI GetProcessIoCounters(HANDLE,PIO_COUNTERS);
++WINBASEAPI BOOL        WINAPI GetProcessorSystemCycleTime(USHORT,PSYSTEM_PROCESSOR_CYCLE_TIME_INFORMATION,PDWORD);
+ WINBASEAPI BOOL        WINAPI GetProcessWorkingSetSize(HANDLE,PSIZE_T,PSIZE_T);
+ WINBASEAPI BOOL        WINAPI GetProcessWorkingSetSizeEx(HANDLE,SIZE_T*,SIZE_T*,DWORD*);
+ WINBASEAPI UINT        WINAPI GetProfileIntA(LPCSTR,LPCSTR,INT);
