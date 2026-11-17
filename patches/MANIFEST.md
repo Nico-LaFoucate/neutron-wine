@@ -1668,6 +1668,67 @@ Kill switch: NEUTRON_TRANSACT_PENDING=0. Lab: smoke183 2/2. Lab candidate 11.10-
 ### patch 147 — `…z×147-uah-menu-measure` (Ableton Live opens with no title bar and no menu bar) — his C201 (11-06, beta-2 candidate) — SHIPPED in 11.10-187 (via 185, never published)
 Kill switch: NEUTRON_UAH_MENU=0. Lab: smoke183 2/2, 185rc 2/2. Lab candidate 11.10-185rc (team integ185): program smoke 15/15, Adobe 9 apps vs 182 no regression.
 
+> **Naming from patch 227 on (11-16/17):** a name of 227 z's leaves 11 characters before the 255-byte limit, so later patches share the
+> 227-z level and sort by a two-digit step: `…z×227-aNN-short`. MANIFEST calls them 227aNN. A future level 228 is not possible; keep adding aNN
+> (then bNN) at level 227. check-patch-order.py verifies the order under every collation.
+
+### patch 227a19 — `…z×227-a19-tabitem` (Lightroom Classic Print tips ignore Esc/Return) — lab lrtip2/lrtip3 + his 2 Windows probes (11-16) — IN TEST 11.10-212
+GetNextDlgTabItem(dlg, NULL, FALSE) with no WS_TABSTOP control returned NULL; Windows returns the first control (also hidden/disabled; WS_EX_CONTROLPARENT entered; prev(NULL) NULL; next(c1) c1) — his tabfirst.exe run, 7/7 reproduced, cases added to user32 tests/dialog.c. LrC focuses that control when its tip goes modal, then Esc/Return close it. NEUTRON_TABITEM_FIRST=0. LrC 4/4 vs 0/4; PS/Pr dialogs Tab/Esc unchanged 4/4. (Develop/Library tips: Windows parity already, C438.)
+
+### patch 227a18 — `…z×227-a18-svcrdy` (Pro Tools iLok "Error 2000: background component ... not running") — lab ldsvc (11-16) — IN TEST 11.10-212
+Boot ended once each auto-start service reported its first status; PACE's LDSvc reports RUNNING before creating its pipes and Pro Tools opens the pipe once. services.exe now holds end-of-boot until each auto-start service leaves START_PENDING and every named pipe it lists as a trigger endpoint exists (WaitNamedPipeW, bounded by the service's wait hint, at least 10 s). NEUTRON_SERVICES_WAIT_READY=0. Injected 3 s hold 9/10 vs 0/10; 20 s 6/7 vs 0/3; +0-5 ms normally. Not covered: service triggers.
+
+### patch 227a17 — `…z×227-a17-selfctx` (a thread reading its own context while another suspends it hangs forever) — lab pth2 (11-16) — IN TEST 11.10-212
+A self get_thread_context with a pending suspend context returned PENDING and the thread waited for a context only it could deliver. Now the request reads it directly. NEUTRON_SELF_CONTEXT_NOWAIT=0. Probe dr.exe 6/6 vs 3/3 hang (PACE's debug-register code can reach the same race).
+
+### patch 227a16 — `…z×227-a16-rdrnolk` (Pro Tools hangs at start on an invisible iLok message box) — lab pth2 (11-16) — IN TEST 11.10-212
+PACE shows MessageBoxW from its DllMain (loader lock held); that first window loads winewayland, whose reader thread waited on the loader lock, so no compositor event was read and the box never mapped. The reader thread is created with THREAD_CREATE_FLAGS_SKIP_LOADER_INIT. NEUTRON_WAYLAND_READER_NOLOCK=0. Probe 3/3 vs 0/2; Pro Tools forced 2/2 vs 1/1 hang. x86_64 tested only.
+
+### patch 227a15 — `…z×227-a15-ptrace` (Pro Tools freezes at "Initializing Databases") — lab phang (11-16) — IN TEST 11.10-212
+PACE asks Get/SetThreadContext(DEBUG_REGISTERS) ~1000x per start; wineserver PTRACE_ATTACHed (real SIGSTOP); when the target sat in a long btrfs fsync the 3 s watchdog fired, DETACH failed ESRCH, and the queued SIGSTOP later group-stopped the process. Now PTRACE_SEIZE+INTERRUPT (no queued signal), ESRCH checked with tgkill before declaring a thread dead, leftover tracees detached, a process_vm EPERM fails one request instead of flipping the whole server to ptrace. NEUTRON_PTRACE_SAFE=0. Repro 3/3 vs 3/3 stopped; fault injection 6/6; natural 0/10 vs 1/10; PS quit unchanged (pth2, 7/arm).
+
+### patch 227a14 — `…z×227-a14-keepord` (Pro Tools Learn tab flickers) — lab pt5 (11-16) — IN TEST 11.10-212
+wayland_surface_reconfigure_client placed each client subsurface at the bottom of its siblings on every update (Learn panel and the Edit window's gray surface swapped ~2x/s). Placed only when new or when its above/below state changes; the stacker restores sibling order. NEUTRON_CLIENT_KEEP_ORDER=0. 24/24 vs 0/24; LrC quit unaffected (lrq 3/3/3). Regenerated for 227a01-a13 (offsets 5/133).
+
+### patch 227a13 — `…z×227-a13-dndbtn` (Pro Tools accepts a file dropped from Dolphin but imports nothing) — his report + lab pt4 (11-16) — IN TEST 11.10-212
+During a Wayland drag from another app the left button was up in Wine's async key state (on Windows it is held until after Drop); DFW's drag tracking polls GetAsyncKeyState. VK_LBUTTON is down in the async state from desktop-drag enter to Drop/leave (no click messages). NEUTRON_DND_BUTTON=0. 6/6 vs 0/4; his hand check: imports. First-track timeline shift = PT's own strip, scales with dpi (C410).
+
+### patch 227a12 — `…z×227-a12-dndpar` (Pro Tools froze on a file drop; later drags lost) — his report + lab ptd (11-16) — IN TEST 11.10-212
+user32 sent DragLeave only when the data object was released (Qt keeps it), ignored DragEnter's effect, and winewayland never finished refused/timed-out offers (Dolphin stuck). DragLeave/Drop once per target as DoDragDrop documents, enter effect honored, offers finished. NEUTRON_DND_PARITY=0. Probe 2/2 vs kill; Premiere Project panel 3/3 imports (was first drop lost); Premiere start 8/8 (prchk).
+
+### patch 227a11 — `…z×227-a11-exclclk` (Pro Tools AAE -9093 within 20 s of Play) — lab pt3 (11-16) — IN TEST 11.10-212
+Exclusive event-mode render ticks were paced on PipeWire's stepped stream time (4/4/8 ms for a 5.33 ms period) with a blocking timing round trip under the lock. Even QPC tick per period, slow drift steer (<= 0.5%), async timing request, interpolated GetPosition. NEUTRON_WASAPI_EXCL_CLOCK=0. Play >=129 s 3/3 + 2/2, Record 20 s 2/2 vs -9093 2/2. Applies on 227a10.
+
+### patch 227a10 — `…z×227-a10-exsync` (Pro Tools AAE -6137 "Error reading/writing audio device buffer" on Play) — his report + lab pt2 (11-16) — IN TEST 11.10-212
+Exclusive capture and render are two PulseAudio streams; the first capture read of a pass was often empty -> engine restarts. Render event only when a period is free, prime refill replaces the oldest period, capture pulls what Pulse holds, one input period in reserve, two periods of silence at Start. NEUTRON_WASAPI_EXCL_SYNC=0. 2/2 vs 1/1. Applies on patch 221.
+
+### patch 227a09 — `…z×227-a09-kwinmv` (227a08's KWin move made safe) — lab sess6 (11-16) — IN TEST 11.10-212
+The move script runs only by its own new id (Script<id>.run; never the global start(), which starts other stopped scripts; a reused id after an unload -> fallback), from a private 0700 temp file deleted after, then unloadScript is verified. Proof: other scripts never ran, list unchanged, no files left (5 runs + collision test). Fallback ends inside the work area with one unmap/map (NEUTRON_APP_MOVE_REMAP=0) 4/4 vs 4/4 off. LrC secondary + PS floated panel on monitor 2 unchanged.
+
+### patch 227a08 — `…z×227-a08-appmove` (Media Composer Select Project too tall; app-moved windows spill) — his report + lab sess5 (11-16) — IN TEST 11.10-212
+(1) Driver follow moves are applied first and announced after (Windows order; WM_DPICHANGED used to arrive while MonitorFromWindow still named the old monitor, Qt kept the old scale). NEUTRON_PM_MOVE_AFTER=0. 14/14 vs 3/3. (2) An app moving its own mapped top-level to another monitor: on KWin a one-shot script moves it (NEUTRON_KWIN_MOVE=0), elsewhere Win32 follows the real output (NEUTRON_APP_MOVE=0). 10/10 vs spill 2/2.
+
+### patch 227a07 — `…z×227-a07-ownfrm` (Media Composer Composer drags the main window; relaunch spills) — lab sess4 (11-16) — IN TEST 11.10-212
+Owned WS_CAPTION|THICKFRAME|MAXIMIZEBOX window = own xdg_toplevel, no parent (NEUTRON_OWNED_FRAME_TOPLEVEL=0); a session-restored window larger than KWin's stored size takes it (NEUTRON_SESSION_FIT=0). MC 9/9 vs 0/2; spill 3/3 vs 2/2. KNOWN REGRESSION (ofr C426): Affinity's Welcome drops behind its main window on click and gets a taskbar entry; owned-window design under review (C434/C437).
+
+### patch 227a06 — `…z×227-a06-follow1` (window moved between monitors laid out for the wrong one) — his report + lab sess3 (11-16) — IN TEST 11.10-212
+A SetWindowPos inside the app's own DPI move starts from that move's pending rect (NEUTRON_PM_MOVE_NESTED=0); one follow per output change, never re-entered, outputs spanning windows follow the preferred scale, kept inside the work area, owned dialogs move along (NEUTRON_FOLLOW_ONCE=0). His stored KWin state reproduced first; main window 14/14, Composer Left 3/3.
+
+### patch 227a05 — `…z×227-a05-follow` (normal windows moved/restored onto another output keep the old dpi) — lab sess2 (11-16) — IN TEST 11.10-212
+wayland_window_follow_output handled maximized/fullscreen only; normal top-levels now move to the output's monitor in Win32 (patch 200's WM_GETDPISCALEDSIZE/WM_DPICHANGED). Guards: output scale == preferred scale; a brand-new window's first placement only when session-restored. NEUTRON_FOLLOW_OUTPUT_NORMAL=0. Probe 6/6 vs 6/6.
+
+### patch 227a04 — `…z×227-a04-session` (windows reopen where the user left them; owner in front) — his call C396 + lab sess (11-16) — IN TEST 11.10-212
+xdg_session_manager_v1 (KWin 6.8): one session per (prefix, exe), id in HKCU\Software\Wine\Wayland\Sessions\<exe>, names class/style/size/ordinal (never the title), restored maximize dropped when the app opens normal; no-op without the global. NEUTRON_WAYLAND_SESSION=0. Owned window mapped on its owner's screen -> owner activated (NEUTRON_XMON_OWNER_FRONT=0). Probe 5/5 vs 4/4; his check: "The session restore was fine".
+
+### patch 227a03 — `…z×227-a03-ownmon` (Media Composer main window pulled ~2195 px off screen) — lab avid3 (11-16) — IN TEST 11.10-212
+An owned window on a different monitor than a non-maximized owner stays its own toplevel, not xdg-parented. NEUTRON_OWNED_SUBSURFACE_SAME_MONITOR=0. 3/3 vs 2/2; LrC filmstrip/secondary, PS floating panel, Premiere panels unchanged.
+
+### patch 227a02 — `…z×227-a02-anchcyc` (Media Composer: every window vanishes after New Project) — his report + lab avid2 (11-16) — IN TEST 11.10-212
+The popup-anchor rule anchored the Composer to a progress window owned (through the main window) by the Composer: a cycle, the compositor showed nothing. Never anchor a popup to a window it owns up its owner chain. NEUTRON_POPUP_ANCHOR_NO_CYCLE=0. 2/2 vs 2/2 black.
+
+### patch 227a01 — `…z×227-a01-lazyime` (Media Composer "Your active Keyboard Setting will now be changed") — his report + lab avid2 (11-16) — IN TEST 11.10-212
+winewayland reported the IME HKL e0010409 at every text-input focus (Windows: 04090409 for a US keyboard); MC compares the HKL's language with its Keyboard Setting. The plain layout is kept until the input method actually sends IME text (as winex11). NEUTRON_WAYLAND_LAZY_IME_HKL=0. 4/4 vs 3/3. Not tested: a real IME user.
+
 ### patch 226 — `…z×226-serial-check` (Media Composer: '"COM1" is in use by another application' at "Autoconfiguring Transport Machines") — lab mc3 (11-15) — IN TEST 11.10-211 (test build, not a beta-2 candidate)
 mountmgr's set_dosdev_symlink() checked that a serial device opens (open + tcgetattr) but returned FALSE (= STATUS_SUCCESS) when it did not, so every /dev/ttyS0-31 Linux creates without a UART became COM1-COM32. Now a failed check fails: only ports that open are published, as Windows lists only present hardware. Not covered: real ports the user cannot open (not in uucp/dialout) are not listed. NEUTRON_SERIAL_CHECK_FAILS=0. Lab mc3 on 208mc3 (his MC copy, C380 permissions). Made on 208's tree; applies to main unchanged.
 

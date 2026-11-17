@@ -1,0 +1,70 @@
+From: Neutron lab (pth2) 2026-11-16
+Subject: [PATCH] server: Don't make a thread wait for its own pending suspend context.
+
+What was seen: the lab's debug-register probe (phang/probe/dr.c: SetThreadContext with a hardware write
+breakpoint on a worker thread, Suspend/GetThreadContext/SetThreadContext/ResumeThread in a loop) never
+finished: both threads asleep for good. Pro Tools' PACE protection (ProTools.exe, LDSvc.exe) makes ~1000
+debug-register context calls per start from several threads, so the same race is reachable there.
+
+Mechanism (SOLID, +server trace): thread A calls SuspendThread(B) -> server stop_thread() creates B's
+context object (status PENDING) and sends SIGUSR1. At the same moment B hits the hardware breakpoint:
+the x86_64 trap_handler runs with SIGUSR1 blocked and fetches the debug registers with
+NtGetContextThread(GetCurrentThread(), CONTEXT_DEBUG_REGISTERS). The server's get_thread_context sees
+thread->context set and returns PENDING with a handle to it, so B waits for a context that only B can
+deliver (from wait_suspend, after the handler returns). A's next GetThreadContext(B) waits on the same
+object. Both hang.
+
+Windows: the trap frame carries the debug registers; a thread reading its own context never waits for
+another thread's pending suspend.
+
+Fix: a request for the CALLER's own context while its suspend context is still pending reads the system
+registers directly (the thread is running this request), as when no suspend is pending. The pending
+suspend is honored as before once SIGUSR1 is delivered. Kill switch: NEUTRON_SELF_CONTEXT_NOWAIT=0.
+
+Not covered: i386/WoW64 paths not lab-tested (same handler, so the same logic applies). Whether this race
+is behind any Pro Tools / LDSvc start hang is NOT shown (INFERRED reachable only).
+
+Lab evidence (scratch prefix, probe pth2/probe/dr3.exe = dr.c + phase markers + 10 s self-watchdog):
+  base rate before: HANG 12/12 (dr2) + 4/4 (dr3) on 11.10-211h3, 3/3 stock 211p5, 3/3 211h3 with
+  NEUTRON_PTRACE_SAFE=0 (not ptrace-safe related); all stuck in GetThreadContext(worker).
+  11.10-211q (this patch): 6/6 complete (300/300 self, 300/300 cross, ~430 ms);
+  same build NEUTRON_SELF_CONTEXT_NOWAIT=0: HANG 3/3.
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -2272,6 +2272,27 @@
+ }
+ 
+ /* retrieve the current context of a thread */
++/* NEUTRON (pth2 11-16): a thread asking for its OWN context while another thread's SuspendThread /
++ * GetThreadContext is still pending on it. That happens in the x86_64 trap handler: a hardware breakpoint
++ * fires, the handler fetches the debug registers (NtGetContextThread(self, CONTEXT_DEBUG_REGISTERS)), and
++ * SIGUSR1 is blocked while it runs. Returning the pending suspend context makes the thread wait for a
++ * context that only it can deliver (from wait_suspend, after the handler) -> both threads hang for good.
++ * On Windows the trap frame holds the debug registers; no wait. The thread is running this request, so
++ * its system registers are read directly; the pending suspend is honored when SIGUSR1 is delivered.
++ * NEUTRON_SELF_CONTEXT_NOWAIT=0 restores the old wait. */
++static int self_context_nowait( struct thread *thread )
++{
++    static int enabled = -1;
++
++    if (thread != current || !thread->context || thread->context->status != STATUS_PENDING) return 0;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "NEUTRON_SELF_CONTEXT_NOWAIT" );
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
+ DECL_HANDLER(get_thread_context)
+ {
+     struct context *thread_context = NULL;
+@@ -2304,7 +2325,7 @@
+         {
+             reply->self = (thread == current);
+             if (thread != current) stop_thread( thread );
+-            if (thread->context)
++            if (thread->context && !self_context_nowait( thread ))
+             {
+                 /* make sure that system regs are valid in thread context */
+                 if (thread->unix_tid != -1 && (system_flags & ~thread->context->regs[CTX_NATIVE].flags))

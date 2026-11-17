@@ -1,0 +1,231 @@
+From: Neutron lab (phang) <neutron@localhost>
+Subject: [PATCH] server: never leave a thread stopped by a ptrace suspend (Pro Tools start hang on "Initializing Databases")
+
+What he saw (11-16, Pro Tools 2026.11): Pro Tools sometimes hangs at start on the splash ("Initializing Databases"), on any
+launch; never on Windows.
+
+Mechanism (lab, his signed-in Pro Tools copy in place, runtime 11.10-211h = 211p5 + an instrumented wineserver):
+- PACE-protected code (ProTools.exe, LDSvc.exe, SoundFlow) calls Get/SetThreadContext with CONTEXT_DEBUG_REGISTERS ~1000
+  times per start. Wine serves debug registers from the server with ptrace: PTRACE_ATTACH (queues a real SIGSTOP), waitpid
+  with a 3 s watchdog, PTRACE_PEEK/POKEUSER, PTRACE_DETACH.
+- In the hang starts a PT thread called GetThreadContext(DR) on the MAIN thread while the main thread sat in a btrfs fsync
+  (state D, wchan btrfs_sync_log / wait_log_commit, 37 s in one run). D state does not take signals: no stop within 3 s ->
+  watchdog -> PTRACE_DETACH fails with ESRCH (the tracee is not stopped) -> the server marked the live main thread DEAD and
+  left the attach in place. When the fsync returned, the thread took the queued SIGSTOP; sigchld_callback passed it on
+  (PTRACE_CONT with SIGSTOP) = a group stop: 90/98 (and 149/228) threads stopped, the main thread resumed by the next
+  PTRACE_CONT and waiting forever for them, TracerPid = wineserver. Splash frozen on "Initializing Databases" (k1) /
+  "Loading System Plugins" (h11).
+- process_vm_readv/writev never failed in 35 lab starts: the global not_supported flip (EPERM -> every later access via
+  ptrace) is a second road into the same stop, not the one taken here.
+- Windows: Get/SetThreadContext and Read/WriteProcessMemory never stop the target process and never fail because a thread
+  is busy in the kernel.
+
+Fix (NEUTRON_PTRACE_SAFE, default on):
+- suspend_for_ptrace stops the thread with PTRACE_SEIZE + PTRACE_INTERRUPT: no signal is queued, so a late stop can never
+  become a group stop. Any ptrace-stop counts as stopped; a signal caught in that stop is re-delivered on detach.
+- resume_after_ptrace: PTRACE_DETACH failing with ESRCH marks the thread dead only if tgkill(tid, 0) says it is gone; a live
+  thread gets PTRACE_INTERRUPT again so it traps as soon as it can.
+- sigchld_callback detaches every stopped tracee it sees (the server never keeps a thread traced outside one request),
+  re-delivering a real signal, dropping an event stop or the legacy attach's own SIGSTOP.
+- process_vm_readv/writev EPERM fails that one request with STATUS_ACCESS_DENIED (ptrace is refused the same way) instead
+  of switching the whole server to the ptrace path; ENOSYS still does.
+- Kernels without PTRACE_SEIZE (< 3.4) keep the legacy attach, with the detach/sigchld rules above.
+
+Not covered: the server still blocks up to 3 s waiting for a thread in D state, and that one Get/SetThreadContext(DR) call
+fails (STATUS_ACCESS_DENIED) where Windows would succeed. Separate, pre-existing: a lab probe that suspends a thread 300x
+while it hits a hardware write breakpoint hangs at exit ~1 in 4 on stock 211p5 and on both arms (not chased).
+
+Lab evidence (same build 11.10-211h2 = 211p5 + this patch + lab diag; kill switch A/B):
+- 44 Pro Tools starts with the instrumented server: 0 process_vm_readv/writev failures; ~43,000 ptrace stops, all from the
+  debug-register path (ProTools.exe/CrBrowserMain 34k, LDSvc 5.8k, SoundFlow + sfbackend 1.9k); targets almost always the
+  calling thread itself (blocked in its server call, stops in 0 ms).
+- Natural starts: legacy code (211h, and 211h2 with NEUTRON_PTRACE_SAFE=0) 2 splash hangs in 22 starts (h11, k1), both the
+  chain above; default 0 in 10 (a1-a10, interleaved with k1-k10). The trigger (a cross-thread DR read of a main thread
+  that sits in fsync) did not occur in a1-a10, so the natural A/B alone is not decisive; the next two are.
+- Pro Tools with fault injection (lab-only PHANG_FAKE_MAINONCE: the first DR read of a main thread gives up at once, as
+  the 3 s watchdog does): default fa1-fa6 6/6 started, each showing DETACH-ESRCH -> thread kept alive -> re-interrupt ->
+  stop -> detached; NEUTRON_PTRACE_SAFE=0 fk3 hung (DETACH ESRCH -> marked dead -> SIGSTOP re-injected -> group stop) and
+  fk1/fk2/fk4/fk6 started (there the immediate detach found the thread already stopped). fk5 hung differently (see below).
+- Deterministic repro (scratch prefix, probe/victim.exe + attacker.exe; the victim cgroup-frozen for 6 s while another
+  process calls GetThreadContext(DR) on its worker): NEUTRON_PTRACE_SAFE=0 3/3 victims left group-stopped for good
+  (main thread T, worker traced); default 2/2 (clean build 211h3) + 1/1 (211h2) ran to the end and GetThreadContext
+  returned the right DR7; with the forced detach-before-stop 3/3 ran to the end, tracer 0.
+- Separate, not this patch: fk5 (legacy arm) hung with the pt3/pt5 signature -- PACE wwf*.tmp DllMain inside MessageBoxW
+  (DialogBoxIndirectParamW -> NtUserGetMessage) holding the loader lock, no window mapped, tracer 0, 0 threads stopped,
+  after "Thrift: TPipe::open CreateFile errno = 2" (seen only in that run; LDSvc went quiet 0.6 s after PT started).
+
+Kill switch: NEUTRON_PTRACE_SAFE=0.
+---
+--- a/server/ptrace.c	2026-11-16 16:02:47.549758759 -0500
++++ b/server/ptrace.c	2026-11-16 16:23:33.449607586 -0500
+@@ -26,6 +26,7 @@
+ #include <stdio.h>
+ #include <signal.h>
+ #include <stdarg.h>
++#include <stdlib.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ #ifdef HAVE_SYS_PTRACE_H
+@@ -127,6 +128,40 @@
+     }
+ }
+ 
++/* NEUTRON: cross-process access must never leave a target stopped (Windows parity: Read/WriteProcessMemory and
++ * Get/SetThreadContext with debug registers never stop the target process).  The legacy PTRACE_ATTACH queues a real
++ * SIGSTOP; when the thread did not report it within the 3 s watchdog, PTRACE_DETACH failed with ESRCH, the thread was
++ * marked dead with the attach left in place, and the late SIGSTOP stop was then re-injected by sigchld_callback
++ * (PTRACE_CONT with SIGSTOP), which group-stops every other thread of the process.  With NEUTRON_PTRACE_SAFE (default
++ * on) the server stops a thread with PTRACE_SEIZE + PTRACE_INTERRUPT (no signal is ever queued, so no group stop is
++ * possible), accepts any ptrace-stop as stopped and re-delivers a signal it caught there, never marks a live thread
++ * dead, detaches every stop that sigchld_callback sees, and treats EPERM from process_vm_readv/writev as access denied
++ * for that one target instead of switching the whole server to the ptrace path.  NEUTRON_PTRACE_SAFE=0 = old code. */
++#ifndef PTRACE_SEIZE
++#define PTRACE_SEIZE 0x4206
++#endif
++#ifndef PTRACE_INTERRUPT
++#define PTRACE_INTERRUPT 0x4207
++#endif
++#ifndef PTRACE_EVENT_STOP
++#define PTRACE_EVENT_STOP 128
++#endif
++static int ptrace_seize_unsupported;  /* kernel without PTRACE_SEIZE: legacy attach */
++static int ptrace_seized;             /* the thread suspended now was seized, not attached */
++static int ptrace_seized_sig;         /* signal caught in the seized thread's stop, re-delivered on detach */
++
++static int ptrace_safe_enabled( void )
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_PTRACE_SAFE" );
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
+ /* handle a status returned by waitpid */
+ static int handle_child_status( struct thread *thread, int pid, int status, int want_sig )
+ {
+@@ -171,6 +206,15 @@
+         {
+             struct thread *thread = get_thread_from_tid( pid );
+             if (!thread) thread = get_thread_from_pid( pid );
++            if (ptrace_safe_enabled() && WIFSTOPPED(status))
++            {
++                /* the server never keeps a thread traced outside suspend_for_ptrace: let it go, re-delivering a signal
++                 * it was stopped for (an event stop or the legacy attach's own SIGSTOP is not passed on) */
++                int sig = WSTOPSIG(status);
++                if ((status >> 16) == PTRACE_EVENT_STOP || (sig == SIGSTOP && ptrace_seize_unsupported)) sig = 0;
++                ptrace( PTRACE_DETACH, pid, (caddr_t)1, sig );
++                continue;
++            }
+             handle_child_status( thread, pid, status, -1 );
+         }
+         else break;
+@@ -274,6 +318,22 @@
+ static void resume_after_ptrace( struct thread *thread )
+ {
+     if (thread->unix_pid == -1) return;
++    if (ptrace_safe_enabled())
++    {
++        int seized = ptrace_seized, sig = ptrace_seized ? ptrace_seized_sig : 0;
++
++        ptrace_seized = ptrace_seized_sig = 0;
++        if (ptrace( PTRACE_DETACH, get_ptrace_pid(thread), (caddr_t)1, sig ) == -1 && errno == ESRCH)
++        {
++            /* ESRCH also means "attached but not stopped yet": only a thread that is really gone is dead.  A live
++             * one stops on the pending interrupt later and sigchld_callback detaches it then. */
++            if (tkill( thread->unix_pid, thread->unix_tid, 0 ) == -1 && errno == ESRCH)
++                thread->unix_pid = thread->unix_tid = -1;
++            else if (seized)
++                ptrace( PTRACE_INTERRUPT, get_ptrace_pid(thread), 0, 0 );  /* make sure it traps (and gets detached) */
++        }
++        return;
++    }
+     if (ptrace( PTRACE_DETACH, get_ptrace_pid(thread), (caddr_t)1, 0 ) == -1)
+     {
+         if (errno == ESRCH) thread->unix_pid = thread->unix_tid = -1;  /* thread got killed */
+@@ -287,6 +347,54 @@
+     /* can't stop a thread while initialisation is in progress */
+     if (thread->unix_pid == -1 || !is_process_init_done(thread->process)) goto error;
+ 
++    ptrace_seized = ptrace_seized_sig = 0;
++    if (ptrace_safe_enabled() && !ptrace_seize_unsupported)
++    {
++        int status, res;
++
++        if (ptrace( PTRACE_SEIZE, get_ptrace_pid(thread), 0, 0 ) == -1)
++        {
++            if (errno == EIO || errno == EINVAL) ptrace_seize_unsupported = 1;  /* old kernel: legacy attach below */
++            else
++            {
++                if (errno == ESRCH && tkill( thread->unix_pid, thread->unix_tid, 0 ) == -1 && errno == ESRCH)
++                    thread->unix_pid = thread->unix_tid = -1;  /* thread got killed */
++                goto error;
++            }
++        }
++        else
++        {
++            ptrace_seized = 1;
++            ptrace_seized_sig = 0;
++            if (ptrace( PTRACE_INTERRUPT, get_ptrace_pid(thread), 0, 0 ) == -1) goto seize_failed;
++            start_watchdog();
++            for (;;)
++            {
++                if ((res = waitpid( get_ptrace_pid(thread), &status, __WALL )) == -1)
++                {
++                    if (errno == EINTR && !watchdog_triggered()) continue;
++                    break;
++                }
++                if (WIFSTOPPED(status))
++                {
++                    /* interrupt stop, group stop or a signal-delivery stop: all are ptrace-stops we can work in */
++                    if ((status >> 16) != PTRACE_EVENT_STOP) ptrace_seized_sig = WSTOPSIG(status);
++                    stop_watchdog();
++                    return 1;
++                }
++                if (WIFEXITED(status) || WIFSIGNALED(status))
++                {
++                    thread->unix_pid = thread->unix_tid = -1;
++                    break;
++                }
++            }
++            stop_watchdog();
++        seize_failed:
++            resume_after_ptrace( thread );
++            goto error;
++        }
++    }
++
+     /* this may fail if the client is already being debugged */
+     if (ptrace( PTRACE_ATTACH, get_ptrace_pid(thread), 0, 0 ) == -1)
+     {
+@@ -360,6 +468,13 @@
+     local.iov_base = dest;
+     remote.iov_base = (void *)(unsigned long)ptr;
+     len = process_vm_readv( thread->unix_pid, &local, 1, &remote, 1, 0 );
++    if (len < 0 && errno == EPERM && ptrace_safe_enabled())
++    {
++        /* no access to this one process: ptrace would be refused the same way, so do not switch every later
++         * access of the server to the stopping ptrace path */
++        set_error( STATUS_ACCESS_DENIED );
++        return 0;
++    }
+     if (len < 0 && (errno == ENOSYS || errno == EPERM))
+     {
+         not_supported = 1;
+@@ -395,6 +510,13 @@
+     local.iov_base = (void *)src;
+     remote.iov_base = (void *)(unsigned long)ptr;
+     len = process_vm_writev( thread->unix_pid, &local, 1, &remote, 1, 0 );
++    if (len < 0 && errno == EPERM && ptrace_safe_enabled())
++    {
++        /* no access to this one process: ptrace would be refused the same way, so do not switch every later
++         * access of the server to the stopping ptrace path */
++        set_error( STATUS_ACCESS_DENIED );
++        return 0;
++    }
+     if (len < 0 && (errno == ENOSYS || errno == EPERM))
+     {
+         not_supported = 1;

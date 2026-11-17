@@ -1,0 +1,112 @@
+From: Neutron lab (pt5) <neutron@localhost>
+Subject: [PATCH] winewayland: keep a client surface's place among its siblings across reconfigures (Pro Tools Learn panel)
+
+What he saw (11-16, Pro Tools 2026.11): "the learn tab flickers in and out".
+
+Mechanism (lab, Pro Tools in his signed-in copy, runtime 11.10-211p4b, nested KWin desk at 175 % + 100 %):
+- The Learn panel is a Qt window (Qt6103avidQWindowIcon, child of a DFW container inside the Edit window) with a DXVK
+  FLIP_DISCARD swap chain. A DXVK diagnostic showed every presented frame carries the web page (1965/1982 sampled frames,
+  0 acquire timeouts) while the screen showed it in 1 of 12 shots: the frames are presented; they are not on top.
+- WAYLAND_DEBUG: the Learn client surface and the Edit window's own client surface (2064x1061 logical, grey where the
+  panel sits) are sibling wl_subsurfaces of the toplevel. neutron_restack_apply orders them by win32 z-order (Learn above
+  Edit) and then skips while that order is unchanged. But wayland_surface_reconfigure_client placed the subsurface
+  "above the toplevel surface" (= the bottom of its siblings) on EVERY reconfigure; Pro Tools updates both windows about
+  twice a second, the Edit window first and Learn ~4 ms later, so Learn ended below the grey Edit surface each time:
+  215 order flips in 63 s, the page visible only between the two.
+- Windows: a child window's swap chain is composited above its parent's content, always; z-order between them never
+  depends on which one moved last.
+
+Fix: reconfigure places the subsurface only when it is new or its above/below state (place_below, clipped_out) changes,
+and then invalidates the stacker's order cache so neutron_restack_apply restores the sibling order. Native-stack mode was
+already doing no placement here; this is the same rule for the default mode.
+
+Not covered: the stacker still only runs from client-surface updates (an order change with no update waits for the next
+one); owned-window subsurfaces are untouched.
+
+Lab evidence (runtime 11.10-211p5 = 211p4b + this winewayland.so; same build, kill switch A/B; 12 Learn-panel shots per run,
+panel mean luma ~19 = page, ~47 = grey):
+- default f1 f2: page 24/24.  NEUTRON_CLIENT_KEEP_ORDER=0 k1 k2: page 0/24 (211p4b g1 g2: 1/20).
+- Side effect seen: at 96 dpi the Pro Tools Dashboard was black on 211p4b 2/2 and drew on 211p5 2/2.
+- Adobe regression (lab copies, fold211 harness): see pt5 NOTES (PS 2026, Premiere 2026 playback, LrC; fix vs kill).
+- License files: only the PACE .sdb and ProgramData\EEF49EE5D3688B03 changed per launch.
+
+Kill switch: NEUTRON_CLIENT_KEEP_ORDER=0.
+---
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -383,6 +383,9 @@
+     /* NEUTRON: the window is entirely outside its ancestors' client areas (scrolled out of view), so it is
+      * shrunk to 1x1 inside the toplevel and placed below it -- kept MAPPED for the reason above. */
+     BOOL clipped_out;
++    /* NEUTRON keep-order: where this subsurface was last placed relative to its toplevel's surface (0 not yet,
++     * 1 above, 2 below), so a routine reconfigure does not re-place it (see neutron_client_keep_order). */
++    int neutron_placed;
+     /* NEUTRON crop-origin resync: the client rect and ancestor clip (toplevel client coordinates, which do not depend
+      * on the toplevel's frame-spill crop) this surface was last placed from, so it can be placed again when only the
+      * crop origin changes. */
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2313,6 +2313,28 @@
+  *
+  * Reconfigures the subsurface covering the client area.
+  */
++static void neutron_zcache_invalidate(HWND toplevel);
++
++/* NEUTRON keep-order (Pro Tools Learn panel, 11-16): "the learn tab flickers in and out".
++ * A child window's client surface must stay above the client surfaces of the windows it sits on. On Windows a child
++ * window's swap chain is composited above its parent's content, always: Pro Tools' Learn panel (a Qt window, child of
++ * a DFW container inside the Edit window) shows its web page over the Edit window's own DXVK swap chain, which is
++ * painted grey underneath it. Here every client surface is a wl_subsurface of the toplevel; neutron_restack_apply
++ * orders them by the win32 z-order once (it skips when the order it applied is unchanged), but every routine
++ * reconfigure (each SetWindowPos/update, about twice a second for both windows in Pro Tools) placed the subsurface
++ * again "just above the toplevel surface", i.e. at the BOTTOM of its siblings. Whichever of the two windows updated
++ * last ended up lower, so the Learn surface went below the Edit window's grey surface after every Edit update and
++ * came back above it only when the Edit window updated last (lab WAYLAND_DEBUG: 215 flips in 63 s; the panel showed
++ * its page in 1 of 12 shots while DXVK presented the page in every frame).
++ * Place the subsurface only when it is new or its above/below state changes; leave the sibling order to the
++ * stacker, and make the stacker re-apply when we did re-place. Kill switch NEUTRON_CLIENT_KEEP_ORDER=0. */
++static BOOL neutron_client_keep_order(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_CLIENT_KEEP_ORDER", TRUE);
++    return on;
++}
++
+ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+                                                struct wayland_client_surface *client,
+                                                const RECT *client_rect, const RECT *clip, BOOL resync)
+@@ -2555,10 +2577,21 @@
+             /* NEUTRON: dcomp-bridge-managed (suppressed) surfaces go BELOW the toplevel
+              * GDI content surface so their black swapchain can't occlude/flicker, while
+              * staying MAPPED so present-wait stays healthy. Everything else stays above. */
+-            else if (client->place_below || client->clipped_out)
+-                wl_subsurface_place_below(client->wl_subsurface, surface->wl_surface);
+             else
+-                wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
++            {
++                int want = (client->place_below || client->clipped_out) ? 2 : 1;
++
++                if (!neutron_client_keep_order() || client->neutron_placed != want)
++                {
++                    if (want == 2)
++                        wl_subsurface_place_below(client->wl_subsurface, surface->wl_surface);
++                    else
++                        wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
++                    /* NEUTRON keep-order: a re-place moved it among its siblings; let the stacker restore them */
++                    if (client->neutron_placed && neutron_client_keep_order()) neutron_zcache_invalidate(surface->hwnd);
++                    client->neutron_placed = want;
++                }
++            }
+         }
+         else
+             ERR("neutron-wl: SKIP place_above(client) hwnd=%p parent-mismatch cur=%p attached=%p\n",
+@@ -4821,6 +4854,7 @@
+         }
+         /* Present contents independently of the parent surface. */
+         wl_subsurface_set_desync(client->wl_subsurface);
++        client->neutron_placed = 0;  /* NEUTRON keep-order: a fresh subsurface is placed by its first reconfigure */
+ 
+         client->toplevel = toplevel;
+         client->toplevel_wl_surface = surface->wl_surface;

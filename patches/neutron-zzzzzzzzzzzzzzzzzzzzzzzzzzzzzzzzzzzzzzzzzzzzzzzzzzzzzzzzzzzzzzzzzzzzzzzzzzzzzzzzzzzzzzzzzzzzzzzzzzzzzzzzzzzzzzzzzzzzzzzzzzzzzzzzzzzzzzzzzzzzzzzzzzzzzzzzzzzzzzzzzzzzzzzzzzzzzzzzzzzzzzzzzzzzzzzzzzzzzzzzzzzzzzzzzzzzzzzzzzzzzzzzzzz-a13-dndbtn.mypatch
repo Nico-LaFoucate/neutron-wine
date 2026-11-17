@@ -1,0 +1,137 @@
+From: Neutron lab (pt4) <neutron@localhost>
+Subject: [PATCH] winewayland: hold the mouse button in the async key state during a desktop drag, as on Windows
+
+What he saw (11-16, lab runtime 11.10-211pd = 211 + pt2/pt3 audio + ptd's dnd-parity): "pro tools checks out. Still can't
+drag an audio file onto the timeline, but it doesn't freeze now". His log: ENTER accepting=yes, DROP delivered, effect COPY,
+offer finished -- and no clip. On Windows, dropping a WAV from the file manager onto the Pro Tools timeline imports it.
+
+Mechanism (lab, Pro Tools 2026.11 in his signed-in copy; user32 lab diagnostic + Pro Tools' own DigiTrace log):
+- The drop target is DFW.dll's IDropTarget on the DigiAppWndClass toplevel (not Qt). It never writes *pdwEffect, so
+  "accepted" only means the COPY we offered came back. Its Drop reads CF_HDROP and Pro Tools reads the file
+  (FF_AudioFile::ReadProperty, Z: and C: paths alike) -- then no "Drag from Browser" command runs and nothing is placed.
+- DFW finishes a file drag with its own timer-driven tracking (MA_DropTarget) and asks GetAsyncKeyState for the mouse
+  buttons (DFW's button helper: VK_LBUTTON | VK_MBUTTON | VK_RBUTTON, & 0x8000).
+- Windows: the drag is Explorer's DoDragDrop loop; the button that started it stays physically down until the drop, so
+  GetAsyncKeyState reports it down in every process during DragEnter/DragOver, and up by the time IDropTarget::Drop runs.
+- Wayland: the press went to the source client (Dolphin) and the compositor sends us no button events during a drag, so
+  wineserver's async state said "up" for the whole drag.
+
+Fix: at the enter of a desktop drag we take, set VK_LBUTTON down in wineserver's ASYNC key state only (set_key_state with
+async, the way winex11's KeymapNotify sync does); set it up before the Drop step and at leave. No WM_LBUTTONDOWN reaches any
+window -- on Windows the press belongs to the source's capture window too.
+
+Not covered: the drag button is assumed to be the left one (the data device does not say); drags from another Wine process
+over our window are untouched (that path already moves the real pointer); two Wine processes passed over in one drag share
+the desktop async state, so a late leave in one can clear the other's "down" (no app seen to care). GetCursorPos is still not
+updated during a desktop drag (Pro Tools places the clip from the OLE point; a parked cursor alone did NOT make it import).
+A drop with no motion after the enter (his log) is not separately tested.
+
+Lab evidence (runtime 11.10-211p4b = 211pd + this patch + a lab-only user32 drop diagnostic; same build, kill switch A/B;
+Dolphin on a nested KWin desk at 175 %, drag onto the empty Edit window, Z:\ file then C:\ file):
+- default b1 b2: 4/4 drops imported (DigiTrace "Completed TCommand: Drag from Browser", new tracks pt4-tone / pt4-tonec,
+  clip at the drop x).
+- NEUTRON_DND_BUTTON=0 k1 k2: 0/4 (file read, nothing placed) -- same as 211p4a without the patch: a1 a2 0/6.
+- License files: only the PACE .sdb and ProgramData\EEF49EE5D3688B03 changed per launch (as on every PT launch).
+
+Kill switch: NEUTRON_DND_BUTTON=0.
+---
+--- a/dlls/winewayland.drv/wayland_data_device.c	2026-11-16 13:43:00.263609967 -0500
++++ b/dlls/winewayland.drv/wayland_data_device.c	2026-11-16 13:43:00.267610101 -0500
+@@ -40,6 +40,7 @@
+ #include "objidl.h"
+ #include "ntuser.h"
+ #include "wine/unixlib.h"
++#include "wine/server.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
+@@ -2071,6 +2072,8 @@
+ /* Pull every offered mime type we understand into a format_entry array for WINE_DRAG_DROP_ENTER.
+  * The data must be fetched UP FRONT: the app inspects it during the drag (IDropTarget::DragEnter),
+  * not only at the drop. winex11.drv does the same thing synchronously. */
++static void dnd_set_async_button(BOOL down);
++
+ static struct format_entry *dnd_build_entries(struct wayland_data_offer *offer, size_t *ret_size)
+ {
+     struct format_entry *entries = NULL;
+@@ -2170,6 +2173,7 @@
+      * WM_DROPFILES), whereas "refuse" loses the file outright with no second chance. */
+     dnd_drag_feedback_wedged = FALSE;
+     dnd_last_drag_effect = DROPEFFECT_COPY;
++    dnd_set_async_button(TRUE);  /* NEUTRON: the button that started the drag is held, as on Windows */
+ 
+     /* Fetch the data UP FRONT: the app inspects it during the drag (IDropTarget::DragEnter),
+      * not at the drop. winex11.drv fetches synchronously here too. The read happens on this
+@@ -2209,6 +2213,48 @@
+     return on;
+ }
+ 
++/* NEUTRON (drag & drop from the desktop): the mouse button is held during a drag, as on Windows.
++ *
++ * On Windows, a file dragged from Explorer onto an app is a DoDragDrop loop in Explorer: the button that started the drag
++ * stays physically down until the drop, so GetAsyncKeyState(VK_LBUTTON) reports it down in every process, the target
++ * included, and the button is up by the time IDropTarget::Drop runs. Applications rely on it: Pro Tools (DFW.dll) runs
++ * its own drag tracking for a dropped file on a timer and asks GetAsyncKeyState for the mouse buttons (DFW's
++ * "mouse button down" helper: VK_LBUTTON | VK_MBUTTON | VK_RBUTTON & 0x8000). Under Wayland the press went to the source
++ * client (Dolphin, Nautilus) and the compositor sends us no pointer button events during the drag, so wineserver's async
++ * state said "up" the whole time: Pro Tools accepted the drop, read the file and placed nothing.
++ * We set only the ASYNC state (wineserver's desktop key state), as winex11's KeymapNotify sync does: no WM_LBUTTONDOWN
++ * reaches the app's windows, exactly as on Windows, where the press belongs to the source's capture window.
++ * Down at enter of a desktop drag we take; up before the Drop step and at leave. Kill switch NEUTRON_DND_BUTTON=0. */
++static BOOL dnd_button_held;
++
++static void dnd_set_async_button(BOOL down)
++{
++    static int on = -1;
++    BYTE state[256];
++
++    if (on < 0)
++    {
++        on = neutron_gate("NEUTRON_DND_BUTTON", TRUE);
++        ERR("neutron-dnd: gate NEUTRON_DND_BUTTON resolved to %d\n", on);
++    }
++    if (!on || dnd_button_held == down) return;
++    if (!NtUserGetAsyncKeyboardState(state)) return;
++    if (down)
++    {
++        if (!(state[VK_LBUTTON] & 0x80)) state[VK_LBUTTON] ^= 0x01;
++        state[VK_LBUTTON] |= 0xc0;
++    }
++    else state[VK_LBUTTON] &= ~0x80;
++    SERVER_START_REQ(set_key_state)
++    {
++        req->async = 1;
++        wine_server_add_data(req, state, sizeof(state));
++        wine_server_call(req);
++    }
++    SERVER_END_REQ;
++    dnd_button_held = down;
++}
++
+ static void data_device_leave(void *data, struct wl_data_device *wl_data_device)
+ {
+     HWND hwnd = dnd.hwnd;
+@@ -2229,6 +2275,7 @@
+         if (hwnd && NtUserGetProp(dnd.tracker, drag_target_propW) == hwnd) dnd_wine_drag_mark(dnd.tracker, 0);
+         return;
+     }
++    dnd_set_async_button(FALSE);  /* NEUTRON: see dnd_set_async_button */
+     /* NEUTRON: the pointer left with the drag still going: this offer is over for us (see neutron_dnd_parity) */
+     if (offer && neutron_dnd_parity())
+     {
+@@ -2306,6 +2353,7 @@
+      * means the answer is somewhere on this path, and nothing here could say where. Three
+      * outcomes are now distinguishable: the compositor never sent a drop (no line at all), it sent
+      * one we discarded (NO-TARGET), or the app was handed it and returned an effect. */
++    dnd_set_async_button(FALSE);
+     if (!hwnd || !offer)
+     {
+         ERR("neutron-dnd: DROP arrived with NO TARGET (hwnd=%p offer=%p) -- discarded. The drag "
+@@ -2321,6 +2369,7 @@
+     /* The IDataObject built at ENTER already holds the bytes, so the drop itself needs no further
+      * read. user32's drag_drop_drop() runs the OLE IDropTarget::Drop and, only if that is refused,
+      * falls back to posting WM_DROPFILES from the same CF_HDROP -- so we must not post one too. */
++    dnd_set_async_button(FALSE);  /* NEUTRON: on Windows the button is up before IDropTarget::Drop runs */
+     effect = dnd_call_on_window_thread(hwnd, WM_WAYLAND_DND_DROP);
+ 
+     /* The app's own verdict. effect==0 here means IDropTarget::Drop REFUSED it -- the file was

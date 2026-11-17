@@ -1,0 +1,106 @@
+winewayland: keep the plain layout HKL until the input method actually sends IME text (NEUTRON_WAYLAND_LAZY_IME_HKL)
+
+What he saw (11-16, test build 11.10-211, Media Composer 2024.12): "I got this notification after trying to create a
+project in Media Composer. After dismissing the dialog, it crashed." The notification: "Your active Keyboard Setting will
+now be changed. Be advised, however, that some of the keys may not perform their desired functions unless the Keyboard
+Setting corresponds to the current Keyboard Input Locale." [OK] [Don't warn me again]. His session: en_US, xkb "us", no
+input method running.
+
+Mechanism: every zwp_text_input_v3.enter (KWin sends one with every keyboard focus) called activate_keyboard_hkl(hwnd,
+TRUE), which asks for the IME variant of the layout's HKL. After the first focus GetKeyboardLayout(0) returns e0010409 and
+GetKeyboardLayoutName "E0010409" -- a layout not even in GetKeyboardLayoutList (04090409 only). Media Composer
+(AvidMediaComposer.exe fn 0x1403a0368, on project open) compares HIWORD(GetKeyboardLayout(0)) (fn 0x1403f9854) with its
+Keyboard Setting's language: E001 != 0409 -> the warning, then it switches the Keyboard Setting. At start it also calls
+LoadKeyboardLayout("E0010409") from GetKeyboardLayoutName.
+
+Windows: a US keyboard without an IME is 04090409 for the life of the thread; focus changes never change the input
+language. winex11 already activates the IME HKL only in post_ime_update (when the input method composes text). This patch
+does the same for winewayland: text_input.enter, keyboard enter (patch 224's keep-IME rule) and an xkb group switch ask
+for the plain layout HKL until text_input.done carries a non-empty preedit or commit string; from then on the IME variant,
+as before.
+
+Not covered: users whose input method sends IME text still get e001xxxx (Windows would report the IME language's own HKL,
+e.g. 04110411) -- Wine's IME model, unchanged. win32u still sends one WM_INPUTLANGCHANGE for the first activation of a
+thread (kbd_layout 0 -> 04090409, same effective layout; Windows sends none). The IME-text path was not exercised in the
+lab (no input method on the lab desk); it is the winex11 structure.
+
+Lab evidence (his signed-in MC copy in place, unpinned, nested KWin at 168 dpi + a 2nd output, LANG en_US.UTF-8, xkb us):
+- 211: dialog after New Project -> Create 3/3 (r1-r3). Probe hkl.exe (lab prefix): after the first focus e0010409 /
+  "E0010409" / high word E001 (2/2); Windows US reference = 04090409 (his report is the known-good).
+- Runtime 11.10-211a2 (fix-1-only build): no dialog 2/2 (f1, f2); NEUTRON_WAYLAND_LAZY_IME_HKL=0 on the same build:
+  dialog 2/2 (k1, k2); final 211a2 (fix 1 + anchor fix): KS dialog 1/1 (k3), fix no dialog 2/2 (b1, b2).
+  Probe on 211a2: 04090409 / "00000409" kept over 3 focus changes 2/2; KS 2/2 e0010409.
+Kill switch: NEUTRON_WAYLAND_LAZY_IME_HKL=0.
+
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -139,10 +139,46 @@
+     return on;
+ }
+ 
++/* NEUTRON: the IME variant of the input language only once the compositor has delivered IME text.
++ *
++ * Every text_input.enter (the compositor gives it with every keyboard focus) asked for the IME variant of the layout's
++ * HKL (e0010409 for US English), so after the first focus GetKeyboardLayout(0) said e0010409 and
++ * GetKeyboardLayoutName "E0010409" -- a layout that is not even in GetKeyboardLayoutList -- for every user, IME or not.
++ * Windows reports 04090409 for a US keyboard; an IME HKL only exists while an IME is the active input language.
++ * Media Composer compares HIWORD(GetKeyboardLayout(0)) with its Keyboard Setting's language (0409): E001 != 0409, so
++ * opening a project said "Your active Keyboard Setting will now be changed..." and switching the setting crashed it
++ * (neutron 2026-11-16). winex11 already does it this way: it activates the IME HKL in post_ime_update, i.e. when the
++ * input method actually composes text. Do the same: text_input.enter, keyboard enter and a layout switch keep the plain
++ * layout HKL until text_input.done brings a preedit or commit string; from then on the IME variant, as before.
++ * Not covered: a user whose input method sends IME text still gets e001xxxx (Windows would report the IME's own
++ * language HKL, e.g. 04110411); that is Wine's IME model, unchanged here.
++ * NEUTRON_WAYLAND_LAZY_IME_HKL=0: the IME variant on every text-input focus, as before. */
++static BOOL ime_text_seen; /* wayland event thread only */
++
++static BOOL neutron_lazy_ime_hkl(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv("NEUTRON_WAYLAND_LAZY_IME_HKL");
++        on = !(e && e[0] == '0' && !e[1]);
++        ERR("neutron-lazyime: gate NEUTRON_WAYLAND_LAZY_IME_HKL resolved to %d\n", on);
++    }
++    return on;
++}
++
++void neutron_ime_text_arrived(HWND hwnd)
++{
++    if (ime_text_seen || !neutron_lazy_ime_hkl()) return;
++    ime_text_seen = TRUE;
++    activate_keyboard_hkl(hwnd, TRUE);
++}
++
+ void activate_keyboard_hkl(HWND hwnd, BOOL ime)
+ {
+     HKL hkl;
+ 
++    if (ime && !ime_text_seen && neutron_lazy_ime_hkl()) ime = FALSE;
+     if (ime) text_input_seen = TRUE;
+     hkl = ime && !is_ime_hkl(keyboard_hkl) ? get_ime_hkl(LOWORD(keyboard_hkl)) : keyboard_hkl;
+     TRACE("Changing keyboard layout to %p\n", hkl);
+--- a/dlls/winewayland.drv/wayland_text_input.c
++++ b/dlls/winewayland.drv/wayland_text_input.c
+@@ -177,6 +177,10 @@
+          (text_input->preedit.string && text_input->current_preedit.string &&
+           wcscmp(text_input->preedit.string, text_input->current_preedit.string))))
+     {
++        /* NEUTRON: the IME HKL from the first IME text on, see neutron_ime_text_arrived */
++        if ((text_input->preedit.string && text_input->preedit.string[0]) ||
++            (text_input->commit_string && text_input->commit_string[0]))
++            neutron_ime_text_arrived(text_input->focused_hwnd);
+         post_ime_update(text_input->focused_hwnd, text_input->preedit.cursor_pos,
+                 text_input->preedit.string, text_input->commit_string);
+     }
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -738,6 +738,7 @@
+ const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
+ void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
+ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
++void neutron_ime_text_arrived(HWND hwnd);
+ 
+ /**********************************************************************
+  *          Wayland pointer

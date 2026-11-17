@@ -1,0 +1,219 @@
+winepulse: WASAPI exclusive event mode, one device clock for input and output (Pro Tools "AAE -6137" on Play)
+
+Follow-up to the exclusive-mode emulation (wasapi-exclusive, NEUTRON_WASAPI_EXCLUSIVE); apply on top of it.
+What he saw (11-16 ~9:50 AM, test build 11.10-211): "I got this error when I hit the play button" -- "Error reading/writing
+audio device buffer ... Select input and output devices from the same hardware unit or increase the buffer size ...
+(AAE -6137)". Playback Engine = Windows Audio Device, Exclusive (the default), 48 kHz, 256-sample buffer.
+Mechanism (SOLID, +mmdevapi,+pulse traces and a lab-only result logger in mmdevapi, his signed-in copy):
+ - Pro Tools' I/O thread wakes on the RENDER event (881 of 885 wakes follow the render timer tick), drains the input with
+   GetNextPacketSize/GetBuffer, then writes one 256-frame output buffer. Render and capture are two PulseAudio streams with
+   their own timers here, and the input period for that pass regularly reached us a little after the render tick:
+   capture GetBuffer = AUDCLNT_S_BUFFER_EMPTY on the first packet of a pass -> Pro Tools restarts its engine
+   (Stop, Stop, GetBuffer, Start, Start on the main thread). Every restart in the traces follows such an empty pass. Idle,
+   it restarts silently over and over; with the transport running it stops with -6137.
+ - Between Stop and Start Pro Tools primes the output with a full one-period GetBuffer. With three periods queued inside
+   (our emulation) GetBuffer failed AUDCLNT_E_BUFFER_TOO_LARGE (main-thread GetBuffer with no ReleaseBuffer after it).
+ - The first render tick after Start often has no PulseAudio timing yet, plays nothing, and still signaled the event:
+   the I/O thread found its buffer full.
+Windows: one device clock drives both directions; in event-driven exclusive mode the render event means a period was played
+and the buffer is free, and the input period recorded alongside it is ready (Microsoft Learn, "Exclusive-Mode Streams";
+IAudioClient::Initialize, AUDCLNT_STREAMFLAGS_EVENTCALLBACK).
+Fix (exclusive event mode only, winepulse): the render event is signaled only when a period is free; a one-period
+GetBuffer on a full buffer drops the oldest queued period instead of failing; capture takes what PulseAudio already
+holds when the app asks; one input period is kept in reserve and handed out only as the first packet of a pass (a pass =
+one render event of the process; no exclusive render stream: more than half a period since the last take); Start queues
+two periods of silence so the first passes have input.
+Lab (his signed-in copy in place, unpinned, desk pt2; runtime 11.10-211p2 = 211 + this winepulse.so only, every other file
+cmp-identical): Play -> playhead runs (0:07.94 / 0:08.02 at +8 s), no -6137, 2/2 (e1, e2); kill switch NEUTRON_WASAPI_EXCL_SYNC=0
+on the same build -> -6137 at Play 1/1 (k1; k2 never opened the session: the separate vkQueueSubmit2 assert, below); stock 211
+-> -6137 1/1 (a1) + his run. Then -9093 by +20 s on 2/2 (and on 5/5 earlier lab builds of this fix: b7 b8 b9 b14 b15).
+Not covered / still OPEN: after Play starts (playhead runs ~8 s) Pro Tools stops with "AAE -9093" (could not complete ...
+CPU tasks or a potential clocking issue) -- not fixed here; input latency is up to two periods higher than the device's
+and is not reported in GetStreamLatency; PulseAudio still resamples/mixes (no device ownership); shared mode unchanged.
+Kill switch: NEUTRON_WASAPI_EXCL_SYNC=0 (the 11-15 emulation alone, as in 211).
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -75,6 +75,8 @@
+     BOOL started;
+     SIZE_T bufsize_frames, real_bufsize_bytes, period_bytes;
+     SIZE_T excl_frames; /* exclusive event mode: the buffer size the app sees (one period); 0 otherwise */
++    LONGLONG excl_last_take; /* exclusive capture: QPC time (100 ns) the app last took a packet */
++    LONG excl_last_pass;     /* exclusive capture: excl_render_passes when the app last took a packet */
+     SIZE_T peek_ofs, read_offs_bytes, lcl_offs_bytes, pa_offs_bytes;
+     SIZE_T tmp_buffer_bytes, held_bytes, peek_len, peek_buffer_len, pa_held_bytes;
+     BYTE *local_buffer, *tmp_buffer, *peek_buffer;
+@@ -1241,6 +1243,59 @@
+     return enabled;
+ }
+ 
++/* Exclusive event mode, one device clock (neutron 2026-11-16, follow-up to the exclusive-mode emulation above). On
++ * Windows one device period drives both directions: the render event means "a period was played, your buffer is
++ * free", and at that moment the input period recorded alongside it is ready. Here render and capture are two
++ * PulseAudio streams with their own timers, so Pro Tools' I/O pass (woken by the render event, it drains the input
++ * then fills the output) met an input period that had not reached us yet, or a full output buffer, and restarted its
++ * engine over and over; with the transport running that ends in "AAE -6137" (Play) and then "AAE -9093". Four parts:
++ * the render event only when a period is free; a full one-period refill between Stop and Start (Pro Tools primes the
++ * buffer there) gives way instead of failing; an input period kept in reserve and handed out as the first packet of
++ * a pass whose own period is late; data PulseAudio already holds is taken on demand. NEUTRON_WASAPI_EXCL_SYNC=0: off. */
++static BOOL exclusive_sync_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        const char *env = getenv("NEUTRON_WASAPI_EXCL_SYNC");
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
++/* exclusive capture: take what PulseAudio already holds before answering the app */
++static BOOL exclusive_capture_pull(struct pulse_stream *stream)
++{
++    return stream->excl_frames && stream->dataflow == eCapture && stream->started && exclusive_sync_enabled();
++}
++
++/* Periods the exclusive event-mode render streams of this process have asked for (render events signaled). */
++static LONG excl_render_passes;
++
++static LONGLONG qpc_100ns(void)
++{
++    LARGE_INTEGER stamp, freq;
++    NtQueryPerformanceCounter(&stamp, &freq);
++    return (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
++}
++
++/* The app drains every packet it is shown on each pass, so a period that reaches us a little late would leave the
++ * next pass with nothing. One period stays in reserve: it is handed out only as the first packet of a pass, when the
++ * period it stands in for has not arrived yet. A pass is one render event of the process (on Windows one device
++ * period drives both directions); with no exclusive render stream, more than half a period since the last take. */
++static BOOL exclusive_capture_reserved(struct pulse_stream *stream)
++{
++    LONG passes;
++
++    if (!stream->excl_frames || stream->dataflow != eCapture || !exclusive_sync_enabled())
++        return FALSE;
++    if (stream->held_bytes >= 2 * stream->period_bytes)
++        return FALSE;
++    if ((passes = ReadAcquire(&excl_render_passes)))
++        return passes == stream->excl_last_pass;
++    return qpc_100ns() - stream->excl_last_take < stream->def_period / 2;
++}
++
+ static HRESULT exclusive_format_supported(const WAVEFORMATEX *fmt)
+ {
+     static const UINT32 rates[] = { 8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
+@@ -1277,6 +1332,9 @@
+         if (params->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) {
+             excl_frames = ceil((params->duration / 10000000.) * params->fmt->nSamplesPerSec);
+             duration = 3 * params->period;
++            /* exclusive capture: room for the jitter cushion below plus late wakes */
++            if (params->flow == eCapture && exclusive_sync_enabled())
++                duration = 8 * params->period;
+         }
+     }
+ 
+@@ -1797,8 +1855,18 @@
+             }
+         }
+ 
+-        if (stream->event)
++        /* exclusive event-mode render: signal only when a period is free (a tick with no timing info yet after
++         * Start played nothing); count the pass for the capture reserve */
++        if (stream->event && !(stream->excl_frames && stream->dataflow == eRender && exclusive_sync_enabled() &&
++                               stream->held_bytes + stream->excl_frames * pa_frame_size(&stream->ss) >
++                               stream->bufsize_frames * pa_frame_size(&stream->ss)))
++        {
++            if (stream->excl_frames && stream->dataflow == eRender && exclusive_sync_enabled())
++                InterlockedIncrement(&excl_render_passes);
+             NtSetEvent(stream->event, NULL);
++        }
++        else if (stream->event)
++            TRACE("exclusive render: no period played, event held back\n");
+ 
+         TRACE("%p after update, adv usec: %d, held: %u, delay usec: %u\n",
+                 stream, (int)adv_usec,
+@@ -1853,6 +1921,24 @@
+     {
+         stream->started = TRUE;
+         stream->just_started = TRUE;
++        if (stream->excl_frames && stream->dataflow == eCapture && exclusive_sync_enabled())
++        {
++            /* two periods ready at Start: one for the first wake, one to cover a period that arrives late */
++            while (stream->held_bytes < 2 * stream->period_bytes && !list_empty(&stream->packet_free_head))
++            {
++                ACPacket *p = (ACPacket*)list_head(&stream->packet_free_head);
++                LARGE_INTEGER stamp, freq;
++
++                NtQueryPerformanceCounter(&stamp, &freq);
++                p->qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
++                p->discont = 0;
++                silence_buffer(stream->ss.format, p->data, stream->period_bytes);
++                list_remove(&p->entry);
++                list_add_tail(&stream->packet_filled_head, &p->entry);
++                stream->held_bytes += stream->period_bytes;
++                TRACE("exclusive capture: queued one period of silence at start\n");
++            }
++        }
+     }
+     pulse_unlock();
+     if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, pulse_timer_loop, stream );
+@@ -2025,9 +2111,23 @@
+ 
+     if (stream->held_bytes / pa_frame_size(&stream->ss) + params->frames > stream->bufsize_frames)
+     {
+-        pulse_unlock();
+-        params->result = AUDCLNT_E_BUFFER_TOO_LARGE;
+-        return STATUS_SUCCESS;
++        /* exclusive event mode: the app's buffer is one period and it may always fill it; the oldest queued
++         * period gives way (see exclusive_sync_enabled) */
++        if (stream->excl_frames && params->frames <= stream->excl_frames && exclusive_sync_enabled())
++        {
++            SIZE_T drop = (stream->held_bytes / pa_frame_size(&stream->ss) + params->frames - stream->bufsize_frames)
++                          * pa_frame_size(&stream->ss);
++            TRACE("exclusive refill: %u frames queued, dropping the oldest %u\n",
++                  (UINT32)(stream->held_bytes / pa_frame_size(&stream->ss)), (UINT32)(drop / pa_frame_size(&stream->ss)));
++            stream->lcl_offs_bytes = (stream->lcl_offs_bytes + drop) % stream->real_bufsize_bytes;
++            stream->held_bytes -= drop;
++        }
++        else
++        {
++            pulse_unlock();
++            params->result = AUDCLNT_E_BUFFER_TOO_LARGE;
++            return STATUS_SUCCESS;
++        }
+     }
+ 
+     bytes = params->frames * pa_frame_size(&stream->ss);
+@@ -2149,9 +2249,19 @@
+         return STATUS_SUCCESS;
+     }
+ 
++    if (exclusive_capture_pull(stream))
++    {
++        pulse_read(stream);
++        TRACE("exclusive capture: pulled on demand, %u frames ready\n", (UINT32)(stream->held_bytes / pa_frame_size(&stream->ss)));
++    }
+     pulse_capture_padding(stream);
+-    if ((packet = stream->locked_ptr))
++    if ((packet = stream->locked_ptr) && !exclusive_capture_reserved(stream))
+     {
++        if (stream->excl_frames)
++        {
++            stream->excl_last_take = qpc_100ns();
++            stream->excl_last_pass = ReadAcquire(&excl_render_passes);
++        }
+         *params->frames = stream->period_bytes / pa_frame_size(&stream->ss);
+         *params->flags = 0;
+         if (packet->discont)
+@@ -2413,8 +2523,10 @@
+     struct pulse_stream *stream = handle_get_stream(params->stream);
+ 
+     pulse_lock();
++    if (exclusive_capture_pull(stream))
++        pulse_read(stream);
+     pulse_capture_padding(stream);
+-    if (stream->locked_ptr)
++    if (stream->locked_ptr && !exclusive_capture_reserved(stream))
+         *params->frames = stream->period_bytes / pa_frame_size(&stream->ss);
+     else
+         *params->frames = 0;

@@ -1,0 +1,174 @@
+winepulse: WASAPI exclusive event mode, an even device clock for the render event and GetPosition (Pro Tools "AAE -9093" on Play)
+
+Follow-up to wasapi-exclusive (NEUTRON_WASAPI_EXCLUSIVE) and pt-wasapi-excl-sync (NEUTRON_WASAPI_EXCL_SYNC); apply on top of both.
+What he saw (11-16 ~9:50 AM, test build 11.10-211): "I got this error when I hit the play button" (AAE -6137, fixed by
+pt-wasapi-excl-sync). With that fix the playhead runs, then Pro Tools stops with "Audio processing could not complete due to
+conflicts with other CPU tasks or a potential clocking issue ... (AAE -9093)" within ~10-45 s of Play (lab, 2/2 + 5/5 earlier).
+Mechanism (SOLID, lab-only position/timing logger in winepulse, his signed-in copy): Pro Tools' I/O thread runs one pass per
+render event (one input packet, one 256-frame output buffer) and a second thread reads the render IAudioClock::GetPosition with
+its QPC time every 50 ms (it asks for no capture positions: GetBuffer devpos/qpcpos are NULL). Our exclusive render "device" was
+the shared-mode timer, which re-paces every tick on PulseAudio's stream time; PipeWire reports that time in quantum-sized steps
+(the per-tick advance alternated 6.7 / 1.35 ms), so the render events came 4, 4, 8 ms apart for a 5.33 ms period, and the timer
+also waited for a PulseAudio round trip under the global lock each tick (stalls of 160-290 ms seen). Each such hiccup made Pro
+Tools restart its engine (Stop/Start) and, during playback, report -9093. GetPosition advanced in whole-period steps.
+Windows: in event-driven exclusive mode the device signals the event once per period, evenly, from its own clock, and
+GetPosition moves with that clock between events (Microsoft Learn, "Exclusive-Mode Streams"; IAudioClock::GetPosition).
+Fix (exclusive event-mode render streams only): the stream ticks on an even QPC schedule, one period per tick; PulseAudio's
+time only steers a slow drift correction (filtered difference, at most 0.5% of a period per tick) so the queue cannot drift;
+the timing request is sent without waiting for its reply; after a stall of more than four periods the schedule restarts from
+now (a device would glitch the same way); GetPosition interpolates between ticks (never past what was queued).
+Not covered: a stall of the whole process (seen only under my own per-tick logging, RIG) still produces -9093, as a missed
+deadline does on Windows; input latency is still up to a few periods higher than the device's (pt-wasapi-excl-sync's reserve);
+shared mode and non-event exclusive streams unchanged; ALSA/OSS backends untouched.
+Lab (his signed-in ProTools copy in place, unpinned, desk pt3; Playback Engine Windows Audio Device, Exclusive, 48 kHz, 256):
+ runtime 11.10-211p3b (= 211p2 + this + a lab logger): Play >= 129 s with no AAE 4/4 (c8, e2, k2; e1 verified to 58 s);
+ NEUTRON_WASAPI_EXCL_CLOCK=0 on the same build -> -9093 at <= 34 s and <= 10 s, 2/2 (x1, x2). Record (mono track, 20 s) 3/3.
+ Clean runtime 11.10-211p3 (= 211p2 + this winepulse.so, x86_64 + i386): Play 132 s / 131 s (counter 2:12 / 2:10) no AAE 2/2,
+ Record 20 s 2/2 (clip "Audio 1_01"). A lab build whose GetPosition was off by 8x stopped with -9093 at record start 3/3: Pro
+ Tools checks the render clock rate.
+Kill switch: NEUTRON_WASAPI_EXCL_CLOCK=0 (the PulseAudio-paced timer of pt-wasapi-excl-sync).
+--- a/dlls/winepulse.drv/pulse.c	2026-11-16 12:08:24.739915847 -0500
++++ b/dlls/winepulse.drv/pulse.c	2026-11-16 12:26:27.208066234 -0500
+@@ -77,6 +77,10 @@
+     SIZE_T excl_frames; /* exclusive event mode: the buffer size the app sees (one period); 0 otherwise */
+     LONGLONG excl_last_take; /* exclusive capture: QPC time (100 ns) the app last took a packet */
+     LONG excl_last_pass;     /* exclusive capture: excl_render_passes when the app last took a packet */
++    LONGLONG excl_next, excl_tick_qpc; /* exclusive render clock: next tick deadline, last tick (QPC, 100 ns) */
++    LONGLONG excl_ticks;     /* exclusive render clock: ticks since excl_pa_base */
++    pa_usec_t excl_pa_base;  /* exclusive render clock: PulseAudio stream time at the first tick with timing */
++    double excl_err;         /* exclusive render clock: filtered PulseAudio time minus tick time (usec) */
+     SIZE_T peek_ofs, read_offs_bytes, lcl_offs_bytes, pa_offs_bytes;
+     SIZE_T tmp_buffer_bytes, held_bytes, peek_len, peek_buffer_len, pa_held_bytes;
+     BYTE *local_buffer, *tmp_buffer, *peek_buffer;
+@@ -1296,6 +1300,31 @@
+     return qpc_100ns() - stream->excl_last_take < stream->def_period / 2;
+ }
+ 
++/* Exclusive event-mode render clock (neutron 2026-11-16, follow-up to the above). On Windows the render event of an
++ * exclusive event-driven stream comes from the device: one event per period, evenly spaced, and IAudioClock::GetPosition
++ * moves with the device clock between events. The shared-mode timer below follows PulseAudio's stream time tick by tick;
++ * PipeWire reports that time in quantum-sized steps and answers the per-tick timing request late at times, so the
++ * events came 4, 4, 8 ms apart for a 5.3 ms period (and stalled for 160-290 ms at times), and Pro Tools stopped with
++ * "AAE -9093" (... a potential clocking issue). Here an exclusive event-mode render stream ticks on an even QPC
++ * schedule, one period per tick, and follows PulseAudio's time only through a slow drift correction (at most 0.5% of a
++ * period per tick, from a filtered difference), without waiting for the timing reply. GetPosition advances with the
++ * clock between ticks. NEUTRON_WASAPI_EXCL_CLOCK=0: off (the PulseAudio-paced timer as before). */
++static BOOL exclusive_clock_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        const char *env = getenv("NEUTRON_WASAPI_EXCL_CLOCK");
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
++static BOOL exclusive_steady(struct pulse_stream *stream)
++{
++    return stream->excl_frames && stream->dataflow == eRender && exclusive_sync_enabled() && exclusive_clock_enabled();
++}
++
+ static HRESULT exclusive_format_supported(const WAVEFORMATEX *fmt)
+ {
+     static const UINT32 rates[] = { 8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
+@@ -1769,6 +1798,63 @@
+     }
+ }
+ 
++/* one tick of the exclusive render clock; returns the delay to the next tick */
++static void exclusive_render_tick(struct pulse_stream *stream, LARGE_INTEGER *delay)
++{
++    LONGLONG period = stream->def_period, now = qpc_100ns(), corr;
++    pa_operation *o;
++    pa_usec_t pa_now;
++    UINT32 adv_bytes;
++
++    /* fresh timing for the drift estimate of the next tick; never wait for it */
++    if ((o = pa_stream_update_timing_info(stream->stream, NULL, NULL)))
++        pa_operation_unref(o);
++
++    if (!stream->started)
++    {
++        stream->excl_next = 0;
++        delay->QuadPart = -period;
++        return;
++    }
++    if (!stream->excl_next)
++    {
++        stream->excl_next = now;
++        stream->excl_ticks = -1;
++    }
++
++    pulse_write(stream);
++    adv_bytes = min(stream->period_bytes, stream->held_bytes);
++    stream->lcl_offs_bytes += adv_bytes;
++    stream->lcl_offs_bytes %= stream->real_bufsize_bytes;
++    stream->held_bytes -= adv_bytes;
++    stream->excl_tick_qpc = now;
++
++    if (pa_stream_get_time(stream->stream, &pa_now) == 0 && pa_now)
++    {
++        if (stream->excl_ticks < 0)
++        {
++            stream->excl_pa_base = pa_now;
++            stream->excl_ticks = 0;
++            stream->excl_err = 0;
++        }
++        else
++        {
++            double err = (double)(pa_now - stream->excl_pa_base) - (double)stream->excl_ticks * period / 10;
++            stream->excl_err += (err - stream->excl_err) / 64;
++        }
++    }
++    if (stream->excl_ticks >= 0)
++        stream->excl_ticks++;
++
++    /* PulseAudio ahead (err > 0): tick sooner */
++    corr = stream->excl_err * 10 / 32;
++    corr = max(min(corr, period / 200), -period / 200);
++    stream->excl_next += period - corr;
++    if (stream->excl_next < now - 4 * period)
++        stream->excl_next = now; /* far behind (the process stalled): go on from now, as a device would after a glitch */
++    delay->QuadPart = -max(stream->excl_next - qpc_100ns(), 0);
++}
++
+ static void pulse_timer_loop(void *args)
+ {
+     struct pulse_stream *stream = args;
+@@ -1791,6 +1877,12 @@
+ 
+         pulse_lock();
+ 
++        if (exclusive_steady(stream))
++        {
++            exclusive_render_tick(stream, &delay);
++            goto signal;
++        }
++
+         delay.QuadPart = -stream->mmdev_period_usec * 10;
+ 
+         wait_pa_operation_complete(pa_stream_update_timing_info(stream->stream, pulse_op_cb, &success));
+@@ -1855,6 +1947,7 @@
+             }
+         }
+ 
++signal:
+         /* exclusive event-mode render: signal only when a period is free (a tick with no timing info yet after
+          * Start played nothing); count the pass for the capture reserve */
+         if (stream->event && !(stream->excl_frames && stream->dataflow == eRender && exclusive_sync_enabled() &&
+@@ -2571,6 +2664,14 @@
+     }
+ 
+     *params->pos = stream->clock_written - stream->held_bytes;
++    if (exclusive_steady(stream) && stream->started && stream->excl_next)
++    {
++        /* the device plays on between two ticks of the exclusive render clock */
++        LONGLONG elapsed = qpc_100ns() - stream->excl_tick_qpc;
++        UINT64 frames = elapsed > 0 ? (UINT64)elapsed * stream->ss.rate / 10000000 : 0;
++        frames = min(frames, min(stream->held_bytes, stream->period_bytes) / pa_frame_size(&stream->ss));
++        *params->pos += frames * pa_frame_size(&stream->ss);
++    }
+ 
+     if (stream->share == AUDCLNT_SHAREMODE_EXCLUSIVE || params->device)
+         *params->pos /= pa_frame_size(&stream->ss);

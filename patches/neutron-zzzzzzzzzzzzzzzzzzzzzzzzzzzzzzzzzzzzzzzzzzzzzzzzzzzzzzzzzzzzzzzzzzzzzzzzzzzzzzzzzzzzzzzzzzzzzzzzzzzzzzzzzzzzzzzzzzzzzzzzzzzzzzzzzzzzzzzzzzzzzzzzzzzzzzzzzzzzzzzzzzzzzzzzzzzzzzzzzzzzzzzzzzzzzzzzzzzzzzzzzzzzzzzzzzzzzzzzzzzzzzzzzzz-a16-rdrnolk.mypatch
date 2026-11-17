@@ -1,0 +1,84 @@
+From: Neutron lab (pth2) 2026-11-16
+Subject: [PATCH] winewayland: Start the event reader without the loader lock.
+
+What he saw: Pro Tools sometimes never gets past start (pt3 c3/c5, pt5 e4, phang fk5; roughly 1 in 20
+lab starts): nothing on screen, process alive forever.
+
+Mechanism (SOLID): when its license service (PACE LDSvc, \\.\pipe\com_paceap_eden_licensed_*) is not
+answering, Pro Tools' PACE wrapper (wwf*.tmp) shows MessageBoxW from its DllMain, i.e. with the loader
+lock held. That first window loads winewayland.drv, whose DllMain starts the Wayland event reader with
+CreateThread. A new thread runs loader_init, which waits for the loader lock -> the reader never runs, no
+compositor event is read, the toplevel's first configure never arrives, the box is never mapped, and
+GetMessage waits forever. Stacks: main in wwf*.tmp DllMain -> user32 MessageBoxW -> DialogBoxIndirectParamW
+-> NtUserGetMessage; the process's 3 other threads (winewayland's reader, clipboard and present-consumer
+threads) wait for loader_section.
+The box, read with this patch: "Error - Pro Tools Studio Subscription ... Error 2000: An iLok background
+component required to validate the license for this product is not running."
+
+Windows: the window manager needs no helper thread in the process; a MessageBox from DllMain shows.
+
+Fix: create the reader with NtCreateThreadEx(THREAD_CREATE_FLAGS_SKIP_LOADER_INIT) (Windows' own flag for
+a thread that does no loader work; Wine's loader_init returns at once for it). The reader only runs the
+unix read loop: no DLL thread attach or static TLS needed. Clipboard and consumer threads unchanged (they
+start when DllMain returns, as before). Kill switch: NEUTRON_WAYLAND_READER_NOLOCK=0.
+
+Not covered: WHY LDSvc's pipe is missing in those starts (LDSvc is started together with the app, ~0.7 s
+before it; on Windows it runs from boot and is also trigger-started on that pipe -- Wine's services.exe
+ignores service triggers). With this patch the user sees PACE's Error 2000 box instead of a silent hang;
+the start still fails in that case. i386 winewayland.drv built from the same file but not lab-tested.
+
+Lab evidence (runtime 11.10-211q = 211h3 + this module):
+  probe pth2/probe/mbexe.exe + mbdll.dll (MessageBoxW from DllMain, auto-closed after 12 s), desk pth2:
+    default: box mapped 3/3 runs (6 of 7 window-list polls each); NEUTRON_WAYLAND_READER_NOLOCK=0: 0/2;
+    stock 211h3: 0/1; control (box from main): mapped 1/1.
+  Pro Tools (his signed-in copy, LDSvc SIGSTOPped on sight to force the missing pipe, pt/ldstop.py):
+    NEUTRON_WAYLAND_READER_NOLOCK=0: START-HANG 1/1, same signature (Thrift TPipe::open errno 2, 4 threads,
+    loader_section waits); default: Error 2000 box on screen 2/2 (13 s, 16 s). License files unchanged.
+--- a/dlls/winewayland.drv/dllmain.c
++++ b/dlls/winewayland.drv/dllmain.c
+@@ -39,6 +39,36 @@
+     return 0;
+ }
+ 
++/* NEUTRON (pth2 11-16): start the event reader so it does not need the loader lock.
++ * We are loaded lazily by the first window, which can happen inside another DLL's DllMain (Pro Tools'
++ * PACE wrapper shows a MessageBoxW from DllMain when its license pipe is missing). A normal new thread
++ * blocks in loader_init on the loader lock that DllMain holds, so no compositor event (the toplevel's
++ * first configure) is ever read: the box is created but never mapped and the process hangs. On Windows
++ * the window manager needs no helper thread in the process, so that box shows. The reader thread only
++ * runs the unix read loop, so it needs no DLL thread attach or TLS: THREAD_CREATE_FLAGS_SKIP_LOADER_INIT.
++ * NEUTRON_WAYLAND_READER_NOLOCK=0 restores the plain CreateThread. */
++static void create_reader_thread(LPTHREAD_START_ROUTINE proc)
++{
++    WCHAR buf[4];
++    DWORD len = GetEnvironmentVariableW(L"NEUTRON_WAYLAND_READER_NOLOCK", buf, ARRAY_SIZE(buf));
++    HANDLE thread = 0;
++    NTSTATUS status;
++
++    if (!(len && len < ARRAY_SIZE(buf) && buf[0] == '0'))
++    {
++        status = NtCreateThreadEx(&thread, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
++                                  (PRTL_THREAD_START_ROUTINE)proc, NULL,
++                                  THREAD_CREATE_FLAGS_SKIP_LOADER_INIT, 0, 0, 0, NULL);
++        if (!status)
++        {
++            CloseHandle(thread);
++            return;
++        }
++        ERR("neutron-reader: NtCreateThreadEx failed %#lx, using CreateThread\n", (long)status);
++    }
++    CloseHandle(CreateThread(NULL, 0, proc, NULL, 0, NULL));
++}
++
+ /* NEUTRON sni-tray: the tray lives in explorer; its D-Bus connections are serviced by this thread (wayland_sni.c) */
+ static DWORD WINAPI sni_thread(void *arg)
+ {
+@@ -367,7 +397,7 @@
+         return FALSE;
+ 
+     /* Read wayland events from a dedicated thread. */
+-    CloseHandle(CreateThread(NULL, 0, wayland_read_events_thread, NULL, 0, &tid));
++    create_reader_thread(wayland_read_events_thread);
+     /* Handle clipboard events in a dedicated thread, if needed. */
+     if (!WAYLANDDRV_UNIX_CALL(init_clipboard, NULL))
+         CloseHandle(CreateThread(NULL, 0, clipboard_thread, NULL, 0, &tid));

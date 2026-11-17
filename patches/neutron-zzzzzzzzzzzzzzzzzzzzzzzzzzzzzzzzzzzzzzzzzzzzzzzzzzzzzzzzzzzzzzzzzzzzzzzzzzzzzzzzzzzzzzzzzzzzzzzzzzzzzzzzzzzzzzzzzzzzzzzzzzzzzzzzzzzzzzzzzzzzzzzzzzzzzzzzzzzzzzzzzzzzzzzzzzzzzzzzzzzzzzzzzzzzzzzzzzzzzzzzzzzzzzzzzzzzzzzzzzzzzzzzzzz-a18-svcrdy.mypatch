@@ -1,0 +1,258 @@
+From: Neutron lab (ldsvc) 2026-11-16
+Subject: [PATCH] services: Finish starting auto-start services before the boot completes.
+
+What he saw: Pro Tools sometimes did not start (pt3/pt5/phang: a start hang, about 1 in 20 lab starts); with
+winewayland-reader-nolock the same starts show PACE's box "Error 2000: An iLok background component required
+to validate the license for this product is not running."
+
+Mechanism (SOLID, lab wineserver + services.exe timeline, runtime 11.10-211ld):
+- A prefix's first program triggers wineboot --init; wineboot waits for services.exe's svcctl started event
+  and every program waits for wineboot. services.exe set that event right after scmdatabase_autostart_services(),
+  which moves on to the next service at the service's FIRST SetServiceStatus (START_PENDING or RUNNING).
+- PACE's LDSvc (PaceLicenseDServices, auto-start) reports SERVICE_RUNNING (checkpoint 1, wait hint 30000) 65 ms
+  after it starts and creates its pipes \\.\pipe\com_paceap_eden_licensed_authorization / _activationfrontend
+  ~140 ms later (then reports RUNNING checkpoint 2). The boot ended ~40 ms after the pipes in d1 only because
+  later services happened to take that long; Pro Tools starts ~0.65 s after LDSvc and opens the pipe ~0.75 s
+  after it. Any LDSvc stall of more than ~0.5 s between those two points (this machine shows multi-second
+  btrfs fsync stalls) leaves the pipe missing.
+- The natural stalls (SOLID, 2 captures c1/y1 with tools/stallcap.sh): LDSvc's service thread sits in D state,
+  wchan=wait_log_commit (btrfs fsync, FlushFileBuffers -> fsync(fd); files open: PACE\Eden clientdb .sdb, LdLog,
+  AppData\Roaming\AC8145426D0D65D7) for 12 s / 30 s / 48 s / ~50 s before it creates the pipe. 4 such starts in
+  ~55 lab starts, mostly the first start after a pause.
+- Pro Tools' PACE wrapper opens the pipe ONCE: NtCreateFile -> STATUS_OBJECT_NAME_NOT_FOUND (ERROR_FILE_NOT_FOUND,
+  "Thrift: TPipe::open ::CreateFile errored errno = 2") and no retry -> Error 2000. Wine's codes match Windows:
+  NOT_FOUND only while no instance exists; PIPE_NOT_AVAILABLE (-> ERROR_PIPE_BUSY, which Thrift waits on and
+  retries) while instances exist but none listens.
+- services.exe reports RUNNING only when the service itself calls SetServiceStatus(SERVICE_RUNNING) (checked:
+  LDSvc's own call); the SCM's own state is only START_PENDING at launch.
+
+Windows: auto-start services start at boot and have finished starting long before a user starts a program.
+LDSvc also declares its two pipes as named-pipe trigger endpoints (TriggerInfo: NETWORK_ENDPOINT,
+NAMED_PIPE_EVENT_GUID, SERVICE_START) -- the service's own statement of which endpoints it serves.
+
+Fix: services.exe holds the boot event until every auto-start service it started has finished starting: it has
+left SERVICE_START_PENDING (stopped or exited services are not waited for) and every named pipe it declares as
+a trigger endpoint exists (WaitNamedPipeW with a 1 ms timeout: it never connects and fails with
+ERROR_FILE_NOT_FOUND only while no instance exists). Services still start one after the other as before; the
+wait starts after the last one. Bound per service, the way an SCM client waits for a starting service: give
+up when the service has reported no progress (new state or checkpoint) for its last dwWaitHint, or for
+ServicesPipeTimeout (Wine default 10 s) if that is longer. LDSvc's hint is 30000 -> up to 30 s. The wait is where
+Windows has it in practice: before any user program runs, for every launcher (CLI, menu entries, an app
+started by another app), not in the Neutron CLI. Kill switch: NEUTRON_SERVICES_WAIT_READY=0.
+
+Not covered:
+- Service triggers themselves: Wine still ignores TriggerInfo, so a trigger-start service that is stopped is not
+  started when a client opens its pipe (Windows starts it). Not needed here: LDSvc is auto-start and running.
+- Services that serve pipes without declaring them, or that report RUNNING before an RPC/socket endpoint is up:
+  only START_PENDING is waited for them.
+- An LDSvc fsync stall longer than its 30 s hint still ends in Error 2000 (y1: pipe at +70.9 s). During the wait
+  the user sees nothing (the program has not started yet). The fsync stall itself is the filesystem's.
+- Cost: the first program of a prefix starts after those services are ready: lab 0-5 ms extra normally
+  (LDSvc's pipe is up ~0.2 s after it starts, overlapped with the other services); up to the bound if a service
+  stays START_PENDING or never creates a declared pipe.
+- x86_64 services.exe only (the only one services runs as); delayed auto-start services are not waited for.
+
+Lab evidence (own copy of the UNSIGNED lab prefix AvPT, desk at 175%; lab runtimes 11.10-211lf/-211lg =
+211q + this services.exe with a lab svc.log + a lab pipe-logging wineserver; 11.10-211lc = 211q + this clean
+services.exe). Outcome per start: PACE "Software Activation" window = license pipe reached (OK); "Error 2000" box.
+  Injected stall (LDSvc SIGSTOPped at its first SetServiceStatus, before its CreateNamedPipe), same build, interleaved:
+    hold 3 s (211lf, bound 10 s): default 9/10 OK (READY after ~3.0 s; a5 = natural 48 s fsync stall on top),
+      NEUTRON_SERVICES_WAIT_READY=0 10/10 Error 2000 (single open -> NOT_FOUND at +0.56..0.80 s).
+    hold 20 s (211lg, hint bound): default 6/7 OK (READY after 20.0-21.0 s; y1 = natural stall on top, pipe +70.9 s),
+      NEUTRON_SERVICES_WAIT_READY=0 3/3 Error 2000.
+  Natural starts: 211lf default 9/10 OK (n1: 12 s stall > the then 10 s cap; inside the 30 s hint bound now),
+    NEUTRON_SERVICES_WAIT_READY=0 10/10 OK (no stall in that arm); 211lc clean default 2/2, =0 2/2 OK.
+    Normal timeline: pipe +0.19..0.24 s after LDSvc starts, Pro Tools first open +0.69..0.90 s; wait for LDSvc 0-5 ms.
+  License files: every start changes only ProgramData\EEF49EE5D3688B03 (and the PACE clientdb .sdb in 2 starts),
+    as on every launch before this patch.
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -406,12 +406,159 @@
+     return FALSE;
+ }
+ 
++/* Named pipes a service declares as its endpoints: TriggerInfo\N with Type SERVICE_TRIGGER_TYPE_NETWORK_ENDPOINT,
++ * Guid NAMED_PIPE_EVENT_GUID, Action SERVICE_TRIGGER_ACTION_SERVICE_START, string DataN values. Returns a
++ * double-NUL-terminated list of \\.\pipe\ paths, or NULL. */
++static WCHAR *load_pipe_endpoints(struct service_entry *service)
++{
++    static const GUID named_pipe_event_guid = {0x1f81d131,0x3fac,0x4537,{0x9e,0x0c,0x7e,0x7b,0x0c,0x2f,0x4b,0x55}};
++    WCHAR subname[32], value[32], data[256], *list = NULL, *tmp;
++    DWORD i, j, type, size, val;
++    size_t len = 0, add;
++    HKEY key, trig, sub;
++    GUID guid;
++
++    if (RegOpenKeyExW(service->db->root_key, service->name, 0, KEY_READ, &key)) return NULL;
++    if (RegOpenKeyExW(key, L"TriggerInfo", 0, KEY_READ, &trig))
++    {
++        RegCloseKey(key);
++        return NULL;
++    }
++    for (i = 0; !RegEnumKeyW(trig, i, subname, ARRAY_SIZE(subname)); i++)
++    {
++        if (RegOpenKeyExW(trig, subname, 0, KEY_READ, &sub)) continue;
++        size = sizeof(val);
++        if (RegQueryValueExW(sub, L"Type", NULL, &type, (BYTE *)&val, &size) || val != 6 /* NETWORK_ENDPOINT */) goto next;
++        size = sizeof(val);
++        if (RegQueryValueExW(sub, L"Action", NULL, &type, (BYTE *)&val, &size) || val != 1 /* SERVICE_START */) goto next;
++        size = sizeof(guid);
++        if (RegQueryValueExW(sub, L"Guid", NULL, &type, (BYTE *)&guid, &size) || size != sizeof(guid) ||
++            !IsEqualGUID(&guid, &named_pipe_event_guid)) goto next;
++        for (j = 0; ; j++)
++        {
++            swprintf(value, ARRAY_SIZE(value), L"DataType%u", j);
++            size = sizeof(val);
++            if (RegQueryValueExW(sub, value, NULL, &type, (BYTE *)&val, &size)) break;
++            if (val != 2 /* SERVICE_TRIGGER_DATA_TYPE_STRING */) continue;
++            swprintf(value, ARRAY_SIZE(value), L"Data%u", j);
++            size = sizeof(data) - sizeof(WCHAR);
++            if (RegQueryValueExW(sub, value, NULL, &type, (BYTE *)data, &size)) continue;
++            data[size / sizeof(WCHAR)] = 0;
++            if (!data[0]) continue;
++            add = (data[0] == '\\' ? 0 : wcslen(L"\\\\.\\pipe\\")) + wcslen(data) + 1;
++            if (!(tmp = realloc(list, (len + add + 1) * sizeof(WCHAR)))) break;
++            list = tmp;
++            swprintf(list + len, add, L"%s%s", data[0] == '\\' ? L"" : L"\\\\.\\pipe\\", data);
++            len += add;
++            list[len] = 0;
++        }
++next:
++        RegCloseKey(sub);
++    }
++    RegCloseKey(trig);
++    RegCloseKey(key);
++    return list;
++}
++
++static BOOL autostart_wait_ready_enabled(void)
++{
++    WCHAR buf[8];
++    return !(GetEnvironmentVariableW(L"NEUTRON_SERVICES_WAIT_READY", buf, ARRAY_SIZE(buf)) && !wcscmp(buf, L"0"));
++}
++
++/* On Windows the auto-start services start at boot and have finished starting long before the user runs a
++ * program; under Wine the boot and the first program happen within the same second.  Hold the end of the boot
++ * (the svcctl started event wineboot waits for, which gates every program's start) until each auto-start
++ * service has finished starting: it left SERVICE_START_PENDING, and every named pipe it declares as an endpoint
++ * exists.  A service that stops or exits is not waited for.  Bound per service, as an SCM client waits for a
++ * starting service: give up when it has not reported progress (a new state or checkpoint) for its last wait
++ * hint, or for ServicesPipeTimeout if that is longer. */
++static void autostart_wait_ready(struct service_entry **list, unsigned int count)
++{
++    WCHAR **endpoints;
++    BOOL *done, pending;
++    DWORD start = GetTickCount(), now, state, checkpoint, hint;
++    SERVICE_STATUS *seen;
++    DWORD *since;
++    unsigned int i;
++    WCHAR *ep;
++
++    if (!count || !(endpoints = calloc(count, sizeof(*endpoints)))) return;
++    done = calloc(count, sizeof(*done));
++    seen = calloc(count, sizeof(*seen));
++    since = calloc(count, sizeof(*since));
++    if (!done || !seen || !since)
++    {
++        free(endpoints);
++        free(done);
++        free(seen);
++        free(since);
++        return;
++    }
++    for (i = 0; i < count; i++) endpoints[i] = load_pipe_endpoints(list[i]);
++
++    for (;;)
++    {
++        pending = FALSE;
++        for (i = 0; i < count; i++)
++        {
++            if (done[i]) continue;
++            service_lock(list[i]);
++            state = list[i]->process ? list[i]->status.dwCurrentState : SERVICE_STOPPED;
++            checkpoint = list[i]->status.dwCheckPoint;
++            hint = list[i]->status.dwWaitHint;
++            service_unlock(list[i]);
++            now = GetTickCount();
++            if (!since[i] || state != seen[i].dwCurrentState || checkpoint != seen[i].dwCheckPoint)
++            {
++                seen[i].dwCurrentState = state;
++                seen[i].dwCheckPoint = checkpoint;
++                since[i] = now ? now : 1;
++            }
++            if (state == SERVICE_STOPPED) done[i] = TRUE;
++            else if (state != SERVICE_START_PENDING)
++            {
++                done[i] = TRUE;
++                for (ep = endpoints[i]; ep && *ep; ep += wcslen(ep) + 1)
++                {
++                    /* WaitNamedPipe does not connect; it fails with ERROR_FILE_NOT_FOUND only while no
++                     * instance of the pipe exists. */
++                    if (!WaitNamedPipeW(ep, 1) && GetLastError() == ERROR_FILE_NOT_FOUND)
++                    {
++                        done[i] = FALSE;
++                        break;
++                    }
++                }
++                if (done[i])
++                    WINE_TRACE("%s ready after %lu ms\n", wine_dbgstr_w(list[i]->name), GetTickCount() - start);
++            }
++            if (!done[i] && now - since[i] >= max(hint, service_pipe_timeout))
++            {
++                WINE_WARN("auto-start service %s not ready after %lu ms, continuing\n",
++                          wine_dbgstr_w(list[i]->name), now - start);
++                done[i] = TRUE;
++            }
++            if (!done[i]) pending = TRUE;
++        }
++        if (!pending) break;
++        Sleep(5);
++    }
++
++    for (i = 0; i < count; i++) free(endpoints[i]);
++    free(endpoints);
++    free(done);
++    free(seen);
++    free(since);
++}
++
+ static void scmdatabase_autostart_services(struct scmdatabase *db)
+ {
+     struct service_entry **services_list;
+     unsigned int i = 0;
+     unsigned int size = 32;
+     unsigned int delayed_cnt = 0;
++    struct service_entry **ready_list = NULL;
++    unsigned int ready_cnt = 0;
+     struct service_entry *service;
+     HDEVINFO set;
+ 
+@@ -446,6 +593,7 @@
+     size = i;
+ 
+     scmdatabase_unlock(db);
++    if (autostart_wait_ready_enabled()) ready_list = calloc(size ? size : 1, sizeof(*ready_list));
+     qsort(services_list, size, sizeof(services_list[0]), compare_service);
+     scmdatabase_lock_startup(db, INFINITE);
+ 
+@@ -463,11 +611,20 @@
+         if (err != ERROR_SUCCESS)
+             WINE_FIXME("Auto-start service %s failed to start: %ld\n",
+                        wine_dbgstr_w(service->name), err);
++        else if (ready_list)
++            ready_list[ready_cnt++] = grab_service(service);
+         release_service(service);
+     }
+ 
+     scmdatabase_unlock_startup(db);
+ 
++    if (ready_list)
++    {
++        autostart_wait_ready(ready_list, ready_cnt);
++        for (i = 0; i < ready_cnt; i++) release_service(ready_list[i]);
++        free(ready_list);
++    }
++
+     if (!delayed_cnt || !schedule_delayed_autostart(services_list, delayed_cnt))
+         free(services_list);
+     SetupDiDestroyDeviceInfoList(set);

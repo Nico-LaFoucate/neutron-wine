@@ -1,0 +1,249 @@
+From: Neutron lab (ptd) <neutron@localhost>
+Subject: [PATCH] user32, winewayland: end a desktop drag the way DoDragDrop does (DragLeave per target, offers ended)
+
+What he saw (11-16, test build 11.10-211, Pro Tools): "dragging an audio file on the timeline caused the program to freeze".
+On Windows, dropping a file from the file manager onto an app works.
+
+This patch fixes the Windows-divergent steps Wine takes on a Wayland file drop. It is NOT proven to be the whole Pro Tools
+freeze: Pro Tools' main thread died of a stack overflow during the DROP step (log order: no DragOver timed out, the overflow
+sits between the DROP send and its 3 s timeout), and what recursed there is not traced yet (lab stack-scan diagnostic, a
+separate lab-only patch, names it on the next Pro Tools run).
+
+Mechanism (probe probe/dndprobe.exe, a RegisterDragDrop target that logs every IDropTarget call; Dolphin drag on a lab desk):
+1. user32 sent IDropTarget::DragLeave only from data_object_Release, i.e. when the LAST reference to the data object went
+   away. A target that keeps the IDataObject it got in DragEnter (Qt's QWindowsOleDropTarget does; it is ordinary COM) then
+   - never got DragLeave when the pointer moved to another of the app's windows: the next target got DragEnter while the
+     first still believed the drag was over it (two drags in flight inside one app). Pro Tools' drag crossed its Transport
+     floater (DigiFloaterClass) into its main window (DigiAppWndClass) exactly this way;
+   - never got DragLeave when the pointer left the app;
+   - got DragLeave AFTER Drop (the final Release after a successful Drop).
+   Windows' DoDragDrop ends each target's part of a drag exactly once: DragLeave, or Drop -- never both, never neither.
+2. DragEnter's *pdwEffect was ignored (only DragOver's counted), so the first answer to the compositor was always "no"
+   ("first-effect=0 accepting=NO" in every log) and a drop with no motion after the enter was refused. DoDragDrop uses
+   DragEnter's answer the same way as DragOver's.
+3. winewayland never destroyed a drag's wl_data_offer, and after a drop the app did not take (effect NONE, or a DROP step
+   that timed out -- the Pro Tools case) it did not finish it either. The drag source never heard the drop was over: Qt's
+   QDrag::exec in Dolphin waits for dnd_finished/cancelled, and the next drags from that window reached no Wine window while
+   the app lived (Photoshop on 211: the PNG dropped on the Home screen opens it but answers effect 0; the next drag was lost
+   1/1 and 2/2 in two sessions). Per the protocol the receiver destroys the offer after leave, and after a drop finishes it
+   (when it took the data) and then destroys it; destroying an unfinished offer sends the source "cancelled".
+
+Fix: user32 ends the old target with DragLeave when a new drag object replaces it (pointer onto another window) and on
+leave, releases the target without DragLeave after Drop, and counts DragEnter's effect. winewayland destroys the offer at
+leave and after every drop (finishing it first only when we had accepted it -- finish is a protocol error otherwise).
+
+Not covered: the Pro Tools stack overflow itself (see above); the effects offered to apps are still DROPEFFECT_COPY only
+(Explorer offers COPY|MOVE|LINK); an app that does its import inside IDropTarget::Drop for more than 3 s still has the drop
+reported to the source as cancelled (the file is taken; Dolphin does nothing on cancel for a copy).
+
+Lab evidence (runtime 11.10-211d = 211 + this patch + the lab stack-scan diagnostic; kill switch on the same build):
+- refused drop then a second drag: fix r1 r2 2/2 drags delivered each; NEUTRON_DND_PARITY=0 k1 k2 1/2 each; 211 b1 1/2, b2 0/2.
+- drag across the main window into a second toplevel (target holds the object): fix 2/2 Enter, Leave, Enter, Drop;
+  switch off 2/2 Enter, Enter, Drop, Leave.
+- drag through the window and out: fix 2/2 DragLeave sent; switch off 2/2 none.
+- plain OLE drop 2/2 and WM_DROPFILES (DragAcceptFiles) 2/2 unchanged on the fix.
+- Photoshop 2026: 211 Home drop opens the file, next drag lost, third places; fix: Home drop opens, the next drag places the
+  layer at once, the third is declined by Photoshop itself while its Place transform is pending. 1 run each.
+- Premiere 2026: 211 first drag onto the Project panel lost (first answer "no", no DROP), timeline and Project drops import;
+  fix: Project import, timeline clip at the drop point, Project import again (3/3). 1 run each (different lab prefix bases).
+
+Kill switch: NEUTRON_DND_PARITY=0 restores the old behavior in both modules.
+---
+--- a/dlls/user32/clipboard.c
++++ b/dlls/user32/clipboard.c
+@@ -1021,6 +1021,49 @@
+     return S_OK;
+ }
+ 
++/* NEUTRON (drag & drop from the desktop): IDropTarget::DragLeave belongs to the DRAG, not to the data object's lifetime.
++ *
++ * On Windows, DoDragDrop tells a target the drag is over in exactly one way per target: DragLeave when the pointer leaves it
++ * (or the drag is cancelled), or Drop -- never both, never neither. Here DragLeave was only issued from data_object_Release
++ * when the LAST reference went away. Every COM-correct target keeps a reference to the IDataObject it was handed in
++ * DragEnter (Qt's QWindowsOleDropTarget does, so do most frameworks), so with such a target:
++ *  - moving off a window (wl leave) or onto another of the app's windows (a new wl enter) never told the first target
++ *    DragLeave: it still believed the drag was over it while the next target got DragEnter -- two drags in flight inside
++ *    one app, which no Windows app has ever seen;
++ *  - after a successful Drop, the final Release then sent DragLeave AFTER Drop.
++ * Probe probe/dndprobe.exe (ptd, 11-16; modes ole hold / ole hold child) shows both on 11.10-211; Windows sends neither.
++ * Also, DragEnter's answer was ignored (only DragOver's counted), so the first answer to the compositor was always "no"
++ * and a drop without a motion after the enter was refused; DoDragDrop uses DragEnter's *pdwEffect the same as DragOver's.
++ * NEUTRON_DND_PARITY=0 restores the old behavior exactly. */
++static BOOL neutron_dnd_parity(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        WCHAR buf[8];
++        DWORD len = GetEnvironmentVariableW( L"NEUTRON_DND_PARITY", buf, ARRAY_SIZE(buf) );
++        on = !(len && len < ARRAY_SIZE(buf) && buf[0] == '0');
++        ERR( "neutron-dnd: gate NEUTRON_DND_PARITY resolved to %d\n", on );
++    }
++    return on;
++}
++
++/* End this drag for the object's current target: DragLeave (unless it just had Drop), then let it go. */
++static void data_object_end_target( struct data_object *object, BOOL leave )
++{
++    IDropTarget *target = object->drop_target;
++
++    if (!target) return;
++    object->drop_target = NULL;
++    object->target_effect = DROPEFFECT_NONE;
++    if (leave)
++    {
++        HRESULT hr = IDropTarget_DragLeave( target );
++        if (FAILED(hr)) WARN( "IDropTarget_DragLeave returned %#lx\n", hr );
++    }
++    IDropTarget_Release( target );
++}
++
+ static struct data_object *get_data_object( BOOL clear )
+ {
+     IDataObject *iface;
+@@ -1148,7 +1191,13 @@
+     dnd_data_object = object;
+     LeaveCriticalSection( &clipboard_cs );
+ 
+-    if (previous) IDataObject_Release( previous );
++    if (previous)
++    {
++        /* NEUTRON: the pointer moved to another of our windows -- the old target gets DragLeave now, as DoDragDrop does
++         * before the next target's DragEnter, whoever still holds a reference to the old data object. */
++        if (neutron_dnd_parity()) data_object_end_target( data_object_from_IDataObject( previous ), TRUE );
++        IDataObject_Release( previous );
++    }
+     return TRUE;
+ }
+ 
+@@ -1158,7 +1207,11 @@
+ 
+     TRACE("DND Operation canceled\n");
+ 
+-    if ((object = get_data_object( TRUE ))) IDataObject_Release( &object->IDataObject_iface );
++    if ((object = get_data_object( TRUE )))
++    {
++        if (neutron_dnd_parity()) data_object_end_target( object, TRUE );  /* NEUTRON: see neutron_dnd_parity */
++        IDataObject_Release( &object->IDataObject_iface );
++    }
+ }
+ 
+ DWORD drag_drop_drag( HWND hwnd, POINT point, DWORD effect )
+@@ -1186,6 +1239,7 @@
+             IDropTarget_Release( object->drop_target );
+             object->drop_target = NULL;
+         }
++        if (neutron_dnd_parity()) object->target_effect = DROPEFFECT_NONE;  /* the old target's answer is not the new one's */
+ 
+         dropTargetWindow = hwnd;
+         do { object->drop_target = get_droptarget_pointer( dropTargetWindow ); }
+@@ -1197,7 +1251,12 @@
+             DWORD effect_ignore = effect;
+             hr = IDropTarget_DragEnter( object->drop_target, &object->IDataObject_iface,
+                                         MK_LBUTTON, pointl, &effect_ignore );
+-            if (hr == S_OK) TRACE( "the application accepted the drop (effect = %ld)\n", effect_ignore );
++            if (hr == S_OK)
++            {
++                TRACE( "the application accepted the drop (effect = %ld)\n", effect_ignore );
++                /* NEUTRON: DragEnter's answer counts, as DoDragDrop's does (see neutron_dnd_parity) */
++                if (neutron_dnd_parity()) effect = object->target_effect = effect_ignore;
++            }
+             else
+             {
+                 WARN( "IDropTarget_DragEnter returned %#lx\n", hr );
+@@ -1253,6 +1312,8 @@
+ 
+         hr = IDropTarget_Drop( object->drop_target, &object->IDataObject_iface,
+                                MK_LBUTTON, pointl, &effect );
++        /* NEUTRON: Drop ends the drag for this target; it must not get DragLeave afterwards (see neutron_dnd_parity) */
++        if (neutron_dnd_parity()) data_object_end_target( object, FALSE );
+         if (hr == S_OK)
+         {
+             if (effect != DROPEFFECT_NONE)
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -1986,9 +1986,12 @@
+ }
+ 
+ /* Tell the source whether we take the drag. mime==NULL means "not accepting". */
++static BOOL dnd_offer_accepted;  /* NEUTRON: what we last told the compositor; finish is a protocol error unless accepted */
++
+ static void dnd_accept(struct wl_data_offer *wl_data_offer, uint32_t serial, const char *mime)
+ {
+     wl_data_offer_accept(wl_data_offer, serial, mime);
++    dnd_offer_accepted = (mime != NULL);
+ 
+     if (wl_data_offer_get_version(wl_data_offer) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION)
+     {
+@@ -2188,9 +2191,28 @@
+         hwnd, debugstr_a(dnd.mime), (long)effect, effect != DROPEFFECT_NONE ? "yes" : "NO");
+ }
+ 
++/* NEUTRON: a drag-and-drop offer must be ended by its receiver. The wl_data_offer of a desktop drag was never destroyed, and
++ * after a drop the app did not take (effect NONE, or a DROP step that timed out) it was not finished either -- so the drag
++ * SOURCE never heard that the drop was over. Qt's QDrag::exec (Dolphin) waits for dnd_finished or cancelled; measured on
++ * 11.10-211 (ptd, 11-16): after Photoshop answered a drop with effect 0, the next two drags from that Dolphin window never
++ * reached any Wine window. Per the protocol a receiver destroys the offer after leave, and after a drop it finishes it
++ * (when it took the data) and then destroys it; destroying an unfinished offer is what sends the source "cancelled".
++ * NEUTRON_DND_PARITY=0 keeps the old behavior (offers kept, unfinished after a refused drop). */
++static BOOL neutron_dnd_parity(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv("NEUTRON_DND_PARITY");
++        on = !(e && e[0] == '0');
++    }
++    return on;
++}
++
+ static void data_device_leave(void *data, struct wl_data_device *wl_data_device)
+ {
+     HWND hwnd = dnd.hwnd;
++    struct wayland_data_offer *offer = dnd.offer;
+ 
+     TRACE("hwnd=%p\n", hwnd);
+ 
+@@ -2207,6 +2229,12 @@
+         if (hwnd && NtUserGetProp(dnd.tracker, drag_target_propW) == hwnd) dnd_wine_drag_mark(dnd.tracker, 0);
+         return;
+     }
++    /* NEUTRON: the pointer left with the drag still going: this offer is over for us (see neutron_dnd_parity) */
++    if (offer && neutron_dnd_parity())
++    {
++        wayland_data_offer_destroy(offer);
++        wl_display_flush(process_wayland.wl_display);
++    }
+     if (!hwnd) return;
+ 
+     /* POSTED, not sent. Nobody uses LEAVE's return value, so a bounded synchronous send buys
+@@ -2282,6 +2310,11 @@
+     {
+         ERR("neutron-dnd: DROP arrived with NO TARGET (hwnd=%p offer=%p) -- discarded. The drag "
+             "state was already torn down before the drop reached us\n", hwnd, offer);
++        if (offer && neutron_dnd_parity())
++        {
++            wayland_data_offer_destroy(offer);  /* NEUTRON: the source hears "cancelled" */
++            wl_display_flush(process_wayland.wl_display);
++        }
+         return;
+     }
+ 
+@@ -2297,10 +2330,16 @@
+         hwnd, (long)effect, effect ? "" : " (REFUSED BY THE APP)");
+ 
+     if (wl_data_offer_get_version(offer->wl_data_offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION &&
+-        effect != DROPEFFECT_NONE)
++        effect != DROPEFFECT_NONE && (dnd_offer_accepted || !neutron_dnd_parity()))
+     {
+         wl_data_offer_finish(offer->wl_data_offer);
+     }
++    /* NEUTRON: finished (taken) or not, the offer is done: destroying it is what tells the source a refused drop is over */
++    if (neutron_dnd_parity())
++    {
++        ERR("neutron-dnd: DROP offer ended (%s)\n", effect != DROPEFFECT_NONE ? "finished" : "cancelled");
++        wayland_data_offer_destroy(offer);
++    }
+     wl_display_flush(process_wayland.wl_display);
+ }
+ 
