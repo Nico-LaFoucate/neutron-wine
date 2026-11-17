@@ -1,0 +1,114 @@
+From: Neutron lab (clip)
+Subject: win32u: a font installed in the prefix wins over a host font of the same face
+
+What he saw (11-17, test build 11.10-212, 175%/168 dpi): "In Media Composer and Pro Tools, I notice several text
+elements that get cut off vertically."
+
+Mechanism (this patch: the Media Composer side). Media Composer installs Open Sans 1.10 into windows\Fonts
+(win ascent 2189 + descent 600 of 2048 = 1.362 em). The CLI registers every host font in HKLM Fonts so DirectWrite
+has a full collection ("OpenSans-Bold (TrueType) #2"="Z:\usr\share\fonts\TTF\OpenSans-Bold.ttf"), and
+load_registry_fonts() loaded those entries with flags 0, as if they were installed in the prefix. Same full name
+("Open Sans Bold") -> insert_face_in_family_list() kept the NEWER version: the distribution's Open Sans 3.003
+(2302 + 651 = 1.442 em). GDI then gave Media Composer a different, taller bold face than the one it installed
+(probe gdp.exe: w700 rev 3.003 tmAscent 2302 tmDescent 651; w400 stayed 1.10 by load order only).
+fontconfig-loaded host faces (ADDFONT_EXTERNAL_FONT) were subject to the same version rule.
+
+Windows: only the fonts installed in the system exist; the program always gets the Open Sans it installed.
+
+Fix (default on, kill switch NEUTRON_PREFIX_FONTS_FIRST=0):
+ 1. an external face (host / Wine data dir) never enters a family style slot (same weight, bold/italic flags) that a
+    prefix face already holds, whatever the versions;
+ 2. on a full-name tie a prefix face replaces an external one whatever the versions;
+ 3. load_registry_fonts() loads entries on another drive than C: (Z: = the Linux filesystem, which is where the
+    CLI's host and runtime font entries point) as ADDFONT_EXTERNAL_FONT.
+
+Not covered: a prefix font registered from outside windows\Fonts that loads AFTER a host face with a DIFFERENT full
+name and the same style slot (both are kept, as before). DirectWrite still lists the host files the CLI registered
+next to the prefix's (its family picks the first; unchanged here). MC texts at 96 dpi (his second monitor) not
+checked: in the lab the Composer toplevel stays unmapped on the 100% output.
+
+Lab evidence (desk neutron-sl-clip, his kscreen shape 175% + 100%, his signed-in Media Composer copy, LogPixels 168,
+runtime 11.10-212c = 212 + this win32u.so):
+ - gdp.exe (lab prefix, Avid Open Sans in windows\Fonts): 212 w700 -> 3.003 (1.442 em); 212c -> 1.10 (1.362 em).
+ - Media Composer, new project, full-screen captures, region x 3500-4400 (Edit/Color/Effects/Audio labels, the
+   "Untitled" sequence menus): 212 (mb1) == 212c kill (mK1) 0 px differ; 212c fix mF1 == mF2 0 px differ;
+   fix vs kill 1646 px (the bold Open Sans glyphs: 1.10 instead of 3.003). n=2 fix, n=2 old behavior (212 + kill).
+ - Adobe census: see report (fenum.exe GDI face census fix vs kill in PS 2026 / Pr 2026 / LrC lab prefixes).
+
+--- a/dlls/win32u/font.c	2026-11-17 09:18:57.045898249 -0500
++++ b/dlls/win32u/font.c	2026-11-17 13:11:46.160913040 -0500
+@@ -1138,10 +1138,42 @@
+     }
+ }
+ 
++/* Neutron: the prefix's own fonts (windows\Fonts and fonts registered from inside the prefix) win over
++ * host and Wine data-dir fonts (ADDFONT_EXTERNAL_FONT) of the same family and style, whatever their versions.
++ * On Windows only the installed fonts exist; a program that installs Open Sans 1.10 (Media Composer) must
++ * get Open Sans 1.10, not the distribution's Open Sans 3.003 with taller vertical metrics (2302/651 vs
++ * 2189/600 of 2048), which cut its labels off vertically. Kill switch: NEUTRON_PREFIX_FONTS_FIRST=0. */
++static BOOL neutron_prefix_fonts_first(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_PREFIX_FONTS_FIRST" ); on = !(e && e[0] == '0'); }
++    return on;
++}
++
++/* the same style slot of one family: both scalable, same bold/italic flags, same weight class */
++static BOOL neutron_same_style_slot( const struct gdi_font_face *f1, const struct gdi_font_face *f2 )
++{
++    return f1->scalable && f2->scalable && f1->weight == f2->weight &&
++           !((f1->ntmFlags ^ f2->ntmFlags) & (NTM_BOLD | NTM_ITALIC));
++}
++
+ static BOOL insert_face_in_family_list( struct gdi_font_face *face, struct gdi_font_family *family )
+ {
+     struct gdi_font_face *cursor;
+ 
++    if (neutron_prefix_fonts_first() && (face->flags & ADDFONT_EXTERNAL_FONT))
++    {
++        LIST_FOR_EACH_ENTRY( cursor, &family->faces, struct gdi_font_face, entry )
++        {
++            if (cursor->flags & ADDFONT_EXTERNAL_FONT) continue;
++            if (!neutron_same_style_slot( face, cursor )) continue;
++            TRACE( "prefix font %s (version %x) keeps family %s style slot, skipping external %s (version %x)\n",
++                   debugstr_w(cursor->file), cursor->version, debugstr_w(family->family_name),
++                   debugstr_w(face->file), face->version );
++            return FALSE;
++        }
++    }
++
+     LIST_FOR_EACH_ENTRY( cursor, &family->faces, struct gdi_font_face, entry )
+     {
+         if (faces_equal( face, cursor ))
+@@ -1157,7 +1189,9 @@
+                       debugstr_w(face->file), cursor->refcount);
+                 return FALSE;
+             }
+-            if (face->version <= cursor->version)
++            if (face->version <= cursor->version &&
++                !(neutron_prefix_fonts_first() && !(face->flags & ADDFONT_EXTERNAL_FONT) &&
++                  (cursor->flags & ADDFONT_EXTERNAL_FONT)))
+             {
+                 TRACE("Original font %s is newer so skipping %s\n",
+                       debugstr_w(cursor->file), debugstr_w(face->file));
+@@ -6773,7 +6807,19 @@
+ 
+         path = get_nt_path( (WCHAR *)info->Data );
+         dlen = wcslen( path );
+-        if (*path == '\\')
++        /* Neutron: an entry on another drive than C: (Z: = the Linux filesystem: the host fonts and the
++         * runtime's own fonts the CLI registers so dwrite has a full collection) is a host font, not one
++         * installed into the prefix; load it as external so it never replaces a prefix font of the same
++         * face (see neutron_prefix_fonts_first). */
++        if (neutron_prefix_fonts_first() && dlen > 6 && !wcsncmp( path, nt_prefixW, 4 ) && path[5] == ':' &&
++            (path[4] | 0x20) != 'c' && !(dlen >= 5 && !wcsicmp( path + dlen - 4, dot_fonW )))
++        {
++            pthread_mutex_lock( &font_lock );
++            font_funcs->add_font( path, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE | ADDFONT_ADD_TO_CACHE |
++                                        ADDFONT_EXTERNAL_FONT );
++            pthread_mutex_unlock( &font_lock );
++        }
++        else if (*path == '\\')
+             add_font_resource( path, ADDFONT_ALLOW_BITMAP );
+         else if (dlen >= 5 && !wcsicmp( path + dlen - 4, dot_fonW ))
+             add_system_font_resource( path, ADDFONT_ALLOW_BITMAP );
