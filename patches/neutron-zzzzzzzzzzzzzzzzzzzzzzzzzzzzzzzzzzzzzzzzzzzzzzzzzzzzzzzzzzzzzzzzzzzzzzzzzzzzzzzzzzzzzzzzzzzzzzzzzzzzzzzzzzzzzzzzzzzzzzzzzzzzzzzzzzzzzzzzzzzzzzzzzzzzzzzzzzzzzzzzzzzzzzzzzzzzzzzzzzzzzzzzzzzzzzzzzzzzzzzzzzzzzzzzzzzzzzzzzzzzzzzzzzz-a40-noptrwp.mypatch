@@ -1,0 +1,95 @@
+winewayland: no wl_pointer requests while the seat has no pointer (warp_pointer abort)
+
+Seen by lab agent ink (11-18): in two Photoshop runs on a nested KWin whose seat had no pointer (the
+seat has one only while a fake-input client runs), winewayland sent wp_pointer_warp_v1.warp_pointer
+with pointer->wl_pointer == NULL right after a dialog appeared; libwayland refused it ("error
+marshalling arguments for warp_pointer (signature ooffu): null value passed for arg 1"), marked the
+display as failed, and at the next event read the process ended ("Failed to read events from the
+compositor, terminating process"). Real users: any seat without a pointer device (tablet-only or
+touch-only setups, a mouse unplugged, a compositor started without one).
+
+Mechanism: WAYLAND_SetCursorPos sets pending_warp and WAYLAND_ClipCursor (foreground thread) sends the
+warp with whatever pointer->wl_pointer is; wayland_pointer_deinit (seat lost its pointer capability)
+and a seat that never had one leave it NULL. wayland_set_cursor has the same hole for a NULL hwnd
+(focused_hwnd is NULL without a pointer, so focused_hwnd == hwnd holds) -> wl_pointer.set_cursor on a
+NULL proxy. The constraint/relative-pointer paths already require wl_pointer (needs_lock/needs_confine).
+
+Windows: a program keeps running without a mouse; SetCursorPos/ClipCursor still succeed and the
+cursor position changes (wineserver keeps it here too); nothing is shown.
+
+Fix: while the seat has no wl_pointer, the warp request (and the forced-lock fallback without
+wp_pointer_warp_v1) is skipped and the pending warp dropped; wayland_set_cursor skips the wl_pointer
+part (the tablet-tool cursor part still runs). First three skips per process log
+"neutron-warpguard: ... skipped: the seat has no wl_pointer" at ERR, later ones at TRACE.
+Kill switch NEUTRON_WARP_NOPTR_GUARD=0 (= 215's behavior).
+
+Lab (fold216, nested KWin desk, lab runtime 11.10-215wg = 215 + 227a38 + 227a39 + this, probe
+warpprobe.exe: foreground window, 3 x SetCursorPos + ClipCursor(rect) + SetCursorPos + ClipCursor(NULL),
+then a pointer appears on the seat (fake-input client) as the compositor event every client reads;
+WAYLAND_DEBUG=1 for seat capabilities):
+  seat without a pointer (capabilities 2): fix 3/3 run to "done", 3 neutron-warpguard lines, 0 marshal
+  errors; kill 2/2 marshal error x2 and "Failed to read events ... terminating process" when the pointer
+  appeared, probe killed before its last lines (+1 kill run without the late event: marshal error, no read).
+  seat with a pointer (capabilities 7): fix 2/2 == kill 2/2, 6 warp_pointer requests each, identical
+  request lines (md5 7a99f8a9...); 0 guard lines.
+Not covered: what made Photoshop's dialog appear in ink's two runs (separate, unknown); a pointer that
+appears later does not get the dropped warp (it enters wherever the compositor puts it).
+
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -979,6 +979,29 @@
+     return v;
+ }
+ 
++/* NEUTRON: a seat can have no wl_pointer: a tablet-only or touch-only seat, the last pointer device
++ * unplugged, a compositor started without one. Requests that take the wl_pointer as an argument
++ * (wp_pointer_warp_v1.warp_pointer from SetCursorPos + ClipCursor, wl_pointer.set_cursor) would then
++ * pass NULL; libwayland refuses to marshal a NULL non-nullable object, marks the display as failed and
++ * the process ends at its next read ("Failed to read events from the compositor"). On Windows a
++ * program keeps running without a mouse: SetCursorPos still moves the cursor position (wineserver
++ * keeps it here), there is just nothing to show. So these requests are skipped while the seat has no
++ * pointer; the pending warp is dropped (a pointer that appears later enters at its own position).
++ * Kill switch NEUTRON_WARP_NOPTR_GUARD=0. Called with pointer->mutex held. */
++static BOOL neutron_noptr_guard(void)
++{
++    static int v = -1;
++    if (v < 0) v = neutron_gate("NEUTRON_WARP_NOPTR_GUARD", TRUE);
++    return v;
++}
++
++static void neutron_noptr_skipped(const char *what)
++{
++    static unsigned int count;
++    if (++count <= 3) ERR("neutron-warpguard: %s skipped: the seat has no wl_pointer (%u)\n", what, count);
++    else TRACE("neutron-warpguard: %s skipped: the seat has no wl_pointer (%u)\n", what, count);
++}
++
+ static void neutron_cursor_remember_buffer(HCURSOR hcursor, struct wayland_shm_buffer *buf, int hx, int hy)
+ {
+     if (neutron_cursor_last.shm_buffer) wayland_shm_buffer_unref(neutron_cursor_last.shm_buffer);
+@@ -1683,7 +1706,11 @@
+     }
+ 
+     pthread_mutex_lock(&pointer->mutex);
+-    if (pointer->focused_hwnd == hwnd)
++    if (pointer->focused_hwnd == hwnd && !pointer->wl_pointer && neutron_noptr_guard())
++    {
++        neutron_noptr_skipped("wl_pointer.set_cursor");
++    }
++    else if (pointer->focused_hwnd == hwnd)
+     {
+         if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
+             (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(hcursor)))
+@@ -1990,7 +2017,11 @@
+     pthread_mutex_lock(&pointer->mutex);
+     if (wl_surface && pointer->pending_warp)
+     {
+-        if (process_wayland.wp_pointer_warp_v1)
++        if (!pointer->wl_pointer && neutron_noptr_guard())
++        {
++            neutron_noptr_skipped("wp_pointer_warp_v1.warp_pointer");
++        }
++        else if (process_wayland.wp_pointer_warp_v1)
+         {
+             wp_pointer_warp_v1_warp_pointer(
+                     process_wayland.wp_pointer_warp_v1,
