@@ -1,0 +1,104 @@
+winewayland: a framed window the size of its monitor is not fullscreen unless its client covers the monitor (NEUTRON_FS_CLIENT)
+
+Seen (lab tb, Toon Boom Harmony 27.1 Premium, 11-17): the main window, un-maximized on the 175% screen by a title double-click
+and dragged by its title to the 100% screen, ended up hanging over the 175% screen (KWin x 2106), far larger than the 100%
+screen; Windows-side (0,0) 3840x2160 at 168 dpi on monitor 1. Reproduces from a fresh session (no Meta+Shift before).
+Needs a 100% screen with no reserved area (no panel): on his own layout (a top panel on both screens) the follow keeps the
+window inside the 1048-tall work area and it is never monitor-sized (1/1 fit); users with a panel-free second screen hit it.
+
+Mechanism (SOLID, lab diag trace): the drag crosses to the 100% output, follow-output-normal moves Win32 there and Harmony
+applies its WM_DPICHANGED suggestion: its restored size is 1920x1080 logical, so the window is now exactly the 100% monitor.
+win32u flags the move WINE_SWP_FULLSCREEN (is_fullscreen: the visible rect covers the monitor) and the driver asks for
+xdg_toplevel.set_fullscreen -- for an ordinary captioned, resizable window whose title bar is on screen and is being dragged.
+KWin answers with a fullscreen configure; the fullscreen follow then acts on the output the surface is still entered on
+mid-drag (the 175% one) and moves Win32 to (0,0)-(3840,2160) at 168 dpi; follow-once then refuses the 100% output ("already
+followed there"). In two of four runs the race goes the other way: the window is made fullscreen on the 100% screen, snapped
+to its corner, and KWin's session store keeps it fullscreen for the next launch.
+Windows: nothing changes state when a framed window is the size of its monitor; it stays where the user dropped it, at that
+monitor's dpi, its caption on screen.
+
+Fix: a window with WS_CAPTION, not maximized or minimized, counts as fullscreen only when its CLIENT area covers the monitor
+(a frame pushed off the monitor still counts). Caption-less windows (games, players, borderless fullscreen) and every window
+whose client covers the monitor keep the upstream rule. Decided before the win_data lock (asks win32u for the monitor).
+Kill switch NEUTRON_FS_CLIENT=0.
+Not covered: an app that keeps WS_CAPTION and draws its own frame inside a client-sized-to-the-monitor window is still
+fullscreen (as before). The fullscreen follow acting on a mid-drag output enter (no preferred-scale check, unlike
+follow-output-normal) is left as is: with this patch the window never becomes fullscreen in this flow.
+
+Lab evidence (runtime 11.10-214g = 214 + tb's GGO fix + hdpi-pm-move-mfw + this + inert diag, and 11.10-214f without the
+diag; desk = tb's layout, no panel on the 100% screen; prefix = reflink of tb's Harmony L1), kill-switch A/B:
+  ON 4/4 (g1on, g3on, g5on fresh session opened on the 175% screen, f1on fresh): Win32 (3841,164) 1920x1080, dpi 96, monitor 2,
+  laid out at 100%, no fullscreen configure; one "neutron-fs-client" line each.
+  OFF 4/4 wrong: g4off, g6off (fresh session) = tb's symptom exactly (Win32 (0,0) 3840x2160 dpi 168 monitor 1, KWin 2194x1234
+  at x 2105/2195); g2off, f2off made fullscreen on the 100% screen (2-3 state=0x8 configures) and stored fullscreen in the KWin
+  session (g3on's launch restored it fullscreen; with the patch it was unset at once). Stock-214 diag build n2 1/1 tb's symptom.
+  His layout (top panel on both screens), stock: b1 1/1 fit.
+  Regression: Affinity 1/1 (see hdpi-pm-move-mfw).
+
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1694,6 +1694,54 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON fs-client: kill switch NEUTRON_FS_CLIENT=0 (see neutron_fullscreen_client). */
++static BOOL neutron_fs_client_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_FS_CLIENT", TRUE);
++    return on;
++}
++
++/* NEUTRON fs-client (11-17, Toon Boom Harmony, lab tb/hdpi: the main window, un-maximized on the 175% screen and dragged
++ * to the 100% one, ended up hanging over the 175% screen, far larger than the 100% one, Windows-side 3840x2160 at 168 dpi
++ * on monitor 1). Wine has no "fullscreen" window state on Windows' side; win32u flags a move WINE_SWP_FULLSCREEN when the
++ * window's visible rect covers its monitor, and the driver turns that into xdg_toplevel.set_fullscreen. Harmony's restored
++ * main window is 1920x1080 logical; dragged onto a 1920x1080 output without a panel, its WM_DPICHANGED suggestion was
++ * exactly that monitor, so the ordinary captioned, resizable window -- title bar on screen, being dragged by it -- was made
++ * fullscreen. KWin fullscreened it, the fullscreen follow moved Win32 to the output its surface was still entered on (the
++ * 175% one, mid-drag: 3840x2160 at 168 dpi), and follow-once then refused the 100% output it had just followed. On Windows
++ * nothing changes state when a framed window happens to be the size of its monitor: it stays where the user dropped it, at
++ * that monitor's dpi, its caption where the user can grab it. The fullscreen rule exists for windows that show nothing
++ * but their content across the monitor (a game or player without a frame, or with its frame pushed off the monitor).
++ * So a window with a caption (WS_CAPTION), not maximized or minimized, counts as fullscreen only when its CLIENT area
++ * covers the monitor; when its own frame is on the monitor it stays a normal toplevel. Caption-less windows and every
++ * window whose client covers the monitor keep the upstream rule. Called before the win_data lock (asks for monitors). */
++static BOOL neutron_fullscreen_client(HWND hwnd, const struct window_rects *rects)
++{
++    static HWND last_logged;
++    DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
++    MONITORINFO mi = {.cbSize = sizeof(mi)};
++    HMONITOR mon;
++    UINT context;
++    BOOL ret = TRUE;
++
++    if (!neutron_fs_client_on()) return TRUE;
++    if ((style & WS_CAPTION) != WS_CAPTION || (style & (WS_MAXIMIZE | WS_MINIMIZE))) return TRUE;
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);   /* rects are raw */
++    if ((mon = NtUserMonitorFromRect(&rects->visible, MONITOR_DEFAULTTONEAREST)) && NtUserGetMonitorInfo(mon, &mi))
++        ret = rects->client.left <= mi.rcMonitor.left && rects->client.top <= mi.rcMonitor.top &&
++              rects->client.right >= mi.rcMonitor.right && rects->client.bottom >= mi.rcMonitor.bottom;
++    NtUserSetThreadDpiAwarenessContext(context);
++    if (!ret && last_logged != hwnd)
++    {
++        last_logged = hwnd;
++        ERR("neutron-fs-client: hwnd=%p window %s covers monitor %s but its client %s does not (caption on screen): "
++            "not fullscreen\n", hwnd, wine_dbgstr_rect(&rects->window), wine_dbgstr_rect(&mi.rcMonitor),
++            wine_dbgstr_rect(&rects->client));
++    }
++    return ret;
++}
++
+ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                               const struct window_rects *new_rects, struct window_surface *surface)
+ {
+@@ -1729,6 +1777,9 @@
+                 (unsigned)NtGetTickCount());
+     }
+ 
++    /* NEUTRON fs-client: a framed window the size of its monitor is not fullscreen, see neutron_fullscreen_client */
++    if (fullscreen && !neutron_fullscreen_client(hwnd, new_rects)) fullscreen = FALSE;
++
+     /* Get the managed state with win_data unlocked, as is_window_managed
+      * may need to query win_data information about other HWNDs and thus
+      * acquire the lock itself internally. */

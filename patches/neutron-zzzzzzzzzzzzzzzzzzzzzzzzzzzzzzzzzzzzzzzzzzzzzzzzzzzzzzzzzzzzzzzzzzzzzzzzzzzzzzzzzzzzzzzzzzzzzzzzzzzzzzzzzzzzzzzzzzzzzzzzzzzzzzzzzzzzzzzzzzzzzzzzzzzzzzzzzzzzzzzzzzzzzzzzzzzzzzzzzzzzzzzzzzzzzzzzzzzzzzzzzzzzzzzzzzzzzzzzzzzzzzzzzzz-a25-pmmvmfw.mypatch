@@ -1,0 +1,107 @@
+win32u: inside a dpi-changing move, MonitorFromWindow names the monitor GetDpiForWindow already reports (NEUTRON_PM_MOVE_MFW)
+
+Seen (lab tb, Toon Boom Harmony 27.1 Premium, Qt 6.4.2, per-monitor aware v2, 11-17; his layout 175% + 100%): after
+Meta+Shift+Left from the 100% screen to the 175% screen, Harmony's menus, toolbars and panels stayed at their 100% size while
+Win32 said dpi 168 and Wine's title bar was drawn at 168. The other way round is broken too (tb read it as fine): after
+Meta+Shift+Right, and when it opened maximized on the 175% screen and KWin showed it on the 100% one, the UI kept its 175% size
+on the 100% screen.
+
+Mechanism (SOLID for the Win32 side, lab diag build: every WM_DPICHANGED / WM_WINDOWPOS* / WM_MOVE / WM_SIZE / WM_DISPLAYCHANGE /
+WM_SETTINGCHANGE to the main window logged with MonitorFromWindow and GetDpiForWindow, plus each MonitorFromWindow the app
+itself calls inside WM_DPICHANGED): a maximized window that changes output is followed by wayland_window_follow_output with a
+SetWindowPos that is validated (no SWP_NOSENDCHANGING), so pm-move-dpi sends WM_DPICHANGED BEFORE the move (kept for Ableton's
+WM_GETMINMAXINFO). At that point GetDpiForWindow already answered the new dpi (get_win_monitor_dpi measures the pending rect) but
+MonitorFromWindow still measured the rect the window was leaving: Harmony asked three times at the top of its WM_DPICHANGED
+handler and got the old monitor; only its own nested SetWindowPos(suggested) then moved the window, and its WM_MOVE / WM_SIZE
+saw the new monitor. No WM_DISPLAYCHANGE or WM_SETTINGCHANGE is sent in either direction. The message order is identical
+both ways. Qt side (INFERRED from Qt's source, Harmony swallows Qt's logging): QWindowsWindow::handleDpiChanged switches the
+QScreen from MonitorFromWindow first thing ("Send screen change first, so that the new screen is set during any following
+resize"); its geometry-change check postpones a screen change across a dpi change to WM_DPICHANGED, which had passed. The
+window kept the QScreen, and so the device pixel ratio, of the monitor it left.
+Windows: a per-monitor window's dpi is its monitor's ("the current DPI for a window always equals the last DPI sent by
+WM_DPICHANGED"); a "dpi 168 on the 96-dpi monitor" pair does not exist there, and Qt relies on MonitorFromWindow naming the
+new monitor inside WM_DPICHANGED. No Windows probe: his Windows box has one monitor.
+
+Fix: while a move that changes a per-monitor window's dpi is in progress (the pm_move_dpi scope: that window, the moving
+thread), MonitorFromWindow answers the monitor of the move's pending rect, the same rect get_win_monitor_dpi already measures.
+Moves announced after the fact (pm-move-after, SWP_NOSENDCHANGING) never enter the scope and are unchanged.
+Kill switch NEUTRON_PM_MOVE_MFW=0.
+
+History / not covered: 227a08 records that answering MonitorFromWindow with the pending rect ALONE was tried for Media Composer's
+Select Project dialog (sess3 f2, sess5 j1f1): Qt re-applied its cached geometry and the dialog still ended 1064 tall; that move
+now goes through pm-move-after and never reaches this code. Media Composer (license-bound copy) was NOT re-run with this patch:
+its maximized main window on Meta+Shift and its New Project self-move (an application SetWindowPos, which does enter the scope)
+need a check before shipping. Harmony's diag run showed no re-applied old geometry after the screen change.
+
+Lab evidence (runtime 11.10-214f = 214 + tb's GGO font fix + this + hdpi-fs-client; desk mirrors his kscreen layout, both top
+panels; prefix = reflink of tb's Harmony L1, Continue Trial only), kill-switch A/B on the same code:
+  Meta+Shift+Left (100% -> 175%): ON 5/5 UI at 175% (e1, e3on, e5on on 214e = same code + inert diag; f3on, f5on on 214f);
+  OFF 3/3 UI at 100% size (e2off, e4off, f4off); stock 214t baseline b1 1/1 the same.
+  175% -> 100% (Meta+Shift+Right after the launch-time follow): ON 4/4 laid out at 100%, OFF 3/3 at 175%.
+  Regression: Affinity (PMv2 WPF) 1/1, normal + maximized Meta+Shift Right/Left, maximize, un-maximize, title drag: monitor and
+  dpi right at every step.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3244,6 +3244,8 @@
+ }
+ 
+ static RECT pm_move_dpi_rect( HWND hwnd, RECT rect ); /* NEUTRON pm-move-dpi, below */
++static HMONITOR pm_move_dpi_monitor( HWND hwnd, UINT flags ); /* NEUTRON pm-move-mfw, below */
++static HMONITOR monitor_from_rect( const RECT *rect, UINT flags, UINT dpi );
+ 
+ /* NEUTRON: monitor dpi for a resolved HMONITOR (mirrors monitor_dpi_from_rect). display_lock taken. */
+ UINT monitor_dpi_from_handle( HMONITOR handle, UINT *raw_dpi )
+@@ -3795,6 +3797,42 @@
+     return rect;
+ }
+ 
++/* NEUTRON pm-move-mfw: kill switch NEUTRON_PM_MOVE_MFW=0 (see pm_move_dpi_monitor). */
++static BOOL neutron_pm_move_mfw(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_PM_MOVE_MFW" );
++        on = !e || e[0] != '0';
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_PM_MOVE_MFW = 0 (environment)\n" );
++    }
++    return on;
++}
++
++/* NEUTRON pm-move-mfw (11-17, Toon Boom Harmony, lab tb/hdpi: after Meta+Shift+Left from the 100% screen to the 175% screen
++ * its menus, toolbars and panels stayed at their 100% size while GetDpiForWindow said 168; the other way, and when it opened
++ * maximized on one screen and was shown on the other, they kept their 175% size on the 100% screen). Inside a move that
++ * changes a per-monitor window's dpi (pm-move-dpi: WM_DPICHANGED is sent before the move is applied), GetDpiForWindow already
++ * answers the dpi of
++ * the monitor the window lands on (get_win_monitor_dpi measures the pending rect), but MonitorFromWindow still measured the
++ * rect the window was leaving: inside its WM_DPICHANGED handler the application was told "dpi 168, on the 96-dpi monitor",
++ * a pair a per-monitor window never has on Windows (its dpi IS its monitor's: "the current DPI for a window always equals the
++ * last DPI sent by WM_DPICHANGED"). Qt (QWindowsWindow::handleDpiChanged) switches the window's QScreen first thing in
++ * WM_DPICHANGED from MonitorFromWindow -- "Send screen change first, so that the new screen is set during any following
++ * resize" -- and found no change; its later geometry-change check postpones a screen change across a dpi change to
++ * WM_DPICHANGED, which had already passed. Harmony's window kept the QScreen (device pixel ratio) of the monitor it left, for
++ * good. For the window being moved, on the moving thread, while its dpi-changing move is in progress,
++ * MonitorFromWindow answers the monitor of the move's pending rect -- the monitor whose dpi GetDpiForWindow reports. */
++static HMONITOR pm_move_dpi_monitor( HWND hwnd, UINT flags )
++{
++    RECT rect;
++
++    if (!hwnd || pm_move_dpi.hwnd != hwnd || !neutron_pm_move_mfw()) return 0;
++    rect = pm_move_dpi.rect;   /* in the window's dpi: raw pixels for a per-monitor window (pm_move_dpi_enter) */
++    return monitor_from_rect( &rect, flags, NTUSER_DPI_CONTEXT_GET_DPI( get_window_dpi_awareness_context( hwnd ) ) );
++}
++
+ /* map value from system dpi to standard 96 dpi for storing in the registry */
+ static int map_from_system_dpi( int val )
+ {
+@@ -5274,6 +5312,9 @@
+      * #1's compositor-preferred-scale path). So the override fixes maximize sizing without touching scale. */
+     if ((override = get_window_monitor_override( hwnd ))) return override;
+ 
++    /* NEUTRON pm-move-mfw: see pm_move_dpi_monitor */
++    if ((override = pm_move_dpi_monitor( hwnd, flags ))) return override;
++
+     wp.length = sizeof(wp);
+     if (is_iconic( hwnd ) && NtUserGetWindowPlacement( hwnd, &wp ))
+         return monitor_from_rect( &wp.rcNormalPosition, flags, dpi );

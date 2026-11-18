@@ -1,0 +1,119 @@
+urlmon: an empty authority ("scheme:///...") is not "no host" for the zone rules; res: module-not-found security URL is E_FAIL (AutoCAD 2027: no ribbon, command line or status bar; ".NET Assertion Failed: Failed to get status bar item with key AcSbGridDisplay").
+
+What he'd see: every AutoCAD 2027 launch after the first opens Drawing1.dwg with only the canvas and ViewCube, then a
+chain of ".NET Assertion Failed: Failed to get status bar item with key AcSbGridDisplay / AcSbSnapMode ..." boxes; the
+ribbon, command line and status bar never appear (and the licensing "Let's Get Started" screen never comes up).
+Mechanism (SOLID): the status bar items come from AutoCAD's ribbon-control resource dictionary
+(HKLM\...\R26.0\ACAD-A101\RibbonControls @ = pack://application:,,,/AcWindows;component/Ribbon/AcControls.xaml), loaded by
+AcWindows RibbonContent.LoadControlResource inside a try/catch that swallows any failure; GetStatusBarItemFromXAML then
+finds nothing and Debug.Fail()s. The dictionary failed because its images are res:///%prodname%btn.xmx/$10/$RCDATA_*
+URLs (+urlmon trace). WPF's BitmapDecoder.SetupDecoderFromUriOrStream asks IInternetSecurityManager::MapUrlToZone for
+every non-pack image URI and throws SecurityException(SR.Invalid_URI "The URI specified is invalid.") when the zone is
+negative (EventPipe exception trace: 5x, each wrapped in a TargetInvocationException from XAML SetValue). Wine's
+get_zone_from_domains() gave URLZONE_INVALID to every known hierarchical scheme with an empty host.
+Windows (probe mapzone.exe, his Windows box): MapUrlToZone = 3 for res:///%25prodname%25btn.xmx/..., res:///x.dll/y,
+res://nonexistent_module_q.dll/x and http:///x (Wine: -1, -1, 3, -1); res://mshtml.dll/blank.htm and file:///C:/... = 0
+(both). CoInternetParseUrl(PARSE_SECURITY_URL) = E_FAIL (80004005) for all three unresolvable res: URLs (Wine: MK_E_SYNTAX).
+The no-host rule stays for URLs with NO authority part: Wine's Windows-verified tests (tests/sec_mgr.c) expect
+URLZONE_INVALID for {L"http:google.com", ...URLZONE_INVALID...} and {L"http:/google.com", ...URLZONE_INVALID...}
+(sec_mgr_ex2_tests) and for url13 "http:google.com" (ok(zone == URLZONE_INVALID || broken(zone == URLZONE_INTERNET))).
+No test covers an empty authority.
+Fix: (1) sec_mgr.c: a URL whose raw text is "scheme:" + "//" with an empty host skips the no-host rule and takes the
+domain + ProtocolDefaults lookup (zone 3 for res:, http:, ...); "scheme:host" and "scheme:/host" keep URLZONE_INVALID.
+(2) internet.c parse_security_url (CoInternetParseUrl): a protocol handler's MK_E_SYNTAX becomes E_FAIL. mshtml's own
+IInternetProtocolInfo::ParseUrl keeps MK_E_SYNTAX (its Windows-verified test, mshtml/tests/protocol.c wrong_url5/6,
+expects that).
+Stays imperfect: GetSecurityId for empty-authority URLs is unchanged (not measured on Windows). (2) maps only
+MK_E_SYNTAX, the one failure measured on Windows.
+Lab evidence (acad2, runtime 11.10-214ad = 214a + this urlmon x64 + the vkd3d 0005 d3d12core):
+- mapzone.exe: fix arm prints the Windows lines exactly (zones 3,3,3,0,3,0; ParseUrl 80004005 x3, 0, 80004005 x2);
+  NEUTRON_URLMON_ZONE_PARITY=0 and stock 214 print the old Wine lines (-1,-1,3,0,-1,0; 800401e4 x3).
+- Wine urlmon tests (standalone sec_mgr + misc): stock 214, fix, kill each 803 + 2012 tests, 0 failures, same todo counts.
+- AutoCAD 2027.1.1 later launch (installed prefix, V0 175%): fix 2/2 Start tab + "Let's Get Started" licensing screen, no assertion; NEUTRON_URLMON_ZONE_PARITY=0 2/2 assertion;
+  (rev 1 res:-only fix 2/2 vs 2/2; stock 214a 2/2 assertion).
+Kill switch: NEUTRON_URLMON_ZONE_PARITY=0 (both changes; replaces rev 1's NEUTRON_URLMON_RES_NOHOST).
+
+--- a/dlls/urlmon/internet.c
++++ b/dlls/urlmon/internet.c
+@@ -145,6 +145,9 @@
+         hres = IInternetProtocolInfo_ParseUrl(protocol_info, url, PARSE_SECURITY_URL,
+                 flags, result, size, rsize, 0);
+         IInternetProtocolInfo_Release(protocol_info);
++        /* NEUTRON: Windows answers E_FAIL here when the res: handler cannot resolve the module (see sec_mgr.c). */
++        if(hres == MK_E_SYNTAX && neutron_urlmon_zone_parity())
++            hres = E_FAIL;
+         return hres;
+     }
+ 
+--- a/dlls/urlmon/sec_mgr.c
++++ b/dlls/urlmon/sec_mgr.c
+@@ -424,6 +424,49 @@
+     return hres;
+ }
+ 
++/* NEUTRON (AutoCAD 2027: no ribbon, command line or status bar; ".NET Assertion Failed: Failed to get status bar item with
++ * key AcSbGridDisplay"): AutoCAD's status bar and ribbon images are res:///%prodname%btn.xmx/$10/$RCDATA_... URLs. WPF's
++ * BitmapDecoder asks MapUrlToZone for every non-pack image URI and throws SecurityException ("The URI specified is
++ * invalid.") for a negative zone, which fails AutoCAD's whole AcControls.xaml resource dictionary.
++ * Windows (probe mapzone.exe on his Windows 11): res:///%25prodname%25..., res:///x.dll/y and http:///x all map to zone 3
++ * (S_OK); Wine gave URLZONE_INVALID. The "known hierarchical scheme without a host -> URLZONE_INVALID" rule holds on
++ * Windows for URLs with NO authority part ("http:google.com", "http:/google.com", Windows-verified in tests/sec_mgr.c),
++ * not for an empty authority ("scheme://" followed by '/'): those fall through to the domain and ProtocolDefaults lookup.
++ * The same probe: CoInternetParseUrl(PARSE_SECURITY_URL) of a res: URL whose module cannot be found is E_FAIL on Windows
++ * (MK_E_SYNTAX in Wine; mshtml's own ParseUrl stays MK_E_SYNTAX, as its Windows-verified test expects).
++ * Kill switch NEUTRON_URLMON_ZONE_PARITY=0 (both changes). Read once. */
++BOOL neutron_urlmon_zone_parity(void)
++{
++    static int enabled = -1;
++
++    if(enabled < 0) {
++        WCHAR e[8];
++        enabled = !(GetEnvironmentVariableW(L"NEUTRON_URLMON_ZONE_PARITY", e, ARRAY_SIZE(e)) && e[0] == '0');
++        if(!enabled)
++            ERR("NEUTRON_URLMON_ZONE_PARITY=0: empty-authority URLs map to URLZONE_INVALID again\n");
++    }
++    return enabled;
++}
++
++/* "scheme://" with an empty host, as opposed to "scheme:host" / "scheme:/host" (no authority part at all). */
++static BOOL neutron_has_empty_authority(IUri *uri)
++{
++    BSTR raw = NULL, scheme = NULL;
++    const WCHAR *p;
++    BOOL ret = FALSE;
++
++    if(SUCCEEDED(IUri_GetRawUri(uri, &raw)) && SUCCEEDED(IUri_GetSchemeName(uri, &scheme)) && raw && scheme) {
++        for(p = raw; *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'; p++);
++        if(!wcsnicmp(p, scheme, SysStringLen(scheme))) {
++            p += SysStringLen(scheme);
++            ret = p[0] == ':' && (p[1] == '/' || p[1] == '\\') && (p[2] == '/' || p[2] == '\\');
++        }
++    }
++    SysFreeString(raw);
++    SysFreeString(scheme);
++    return ret;
++}
++
+ static HRESULT get_zone_from_domains(IUri *uri, DWORD *zone)
+ {
+     HRESULT hres;
+@@ -450,7 +493,8 @@
+      * assigns URLZONE_INVALID to the zone.
+      */
+     if((scheme_type != URL_SCHEME_UNKNOWN && scheme_type != URL_SCHEME_FILE)
+-        && is_hierarchical_scheme(scheme_type) && !*host) {
++        && is_hierarchical_scheme(scheme_type) && !*host
++        && !(neutron_urlmon_zone_parity() && neutron_has_empty_authority(uri))) {
+         *zone = URLZONE_INVALID;
+ 
+         SysFreeString(host);
+--- a/dlls/urlmon/urlmon_main.h
++++ b/dlls/urlmon/urlmon_main.h
+@@ -63,6 +63,7 @@
+ extern HINSTANCE urlmon_instance;
+ 
+ IInternetProtocolInfo *get_protocol_info(LPCWSTR);
++BOOL neutron_urlmon_zone_parity(void);
+ HRESULT get_protocol_handler(IUri*,CLSID*,IClassFactory**);
+ IInternetProtocol *get_mime_filter(LPCWSTR);
+ BOOL is_registered_protocol(LPCWSTR);

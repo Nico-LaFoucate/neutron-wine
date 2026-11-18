@@ -1,0 +1,178 @@
+From: Neutron lab (vblack)
+Subject: winewayland: show a toplevel again when the application restores it from minimized
+
+What was seen (11-17, VEGAS Pro 2027 trial + Microsoft .NET 4.8, test build 11.10-214, 175% + 100%, RTX 5070):
+VEGAS opens its main window "Untitled - Vegas Pro 2027.0" maximized on the 175% output and every pixel is black,
+2/2 (lab agent vegas, then 7/7 more here). VEGAS keeps running; no error box.
+
+Mechanism. The window is not black: it is minimized. VEGAS shows its main frame minimized at startup
+(Vegas.Class.Frame 160x50, WS_MINIMIZE) and maximizes it once the editor is built. winewayland sends
+xdg_toplevel.set_minimized while the window has WS_MINIMIZE, but xdg-shell has no request to undo a minimize, so
+KWin kept the toplevel minimized while Win32 had it maximized and painted (KWin: minimized=true; the window surface
+held the full editor, NEUTRON_PPM dump; nothing covered it, WAYLAND_DEBUG). The "black" is the empty desk behind it.
+A second fault made it worse: wayland_configure_window took ANY configure of a minimized toplevel for a restore
+from the taskbar (restoring_from_minimize -> SC_RESTORE). KWin configures a minimized toplevel for other reasons
+(session restore, maximize), so Win32 un-minimized the window by itself ~1 s after the application minimized it,
+while it stayed minimized on screen.
+
+Windows. Minimize and restore are the application's (and the user's): ShowWindow(SW_SHOWMAXIMIZED/SW_RESTORE) on a
+minimized window shows it; a window shown minimized stays minimized until something restores it.
+
+Fix (default on, kill switch NEUTRON_APP_UNMINIMIZE=0):
+ 1. When the application itself brings a window back from minimized (no WS_MINIMIZE any more after we sent
+    set_minimized), map a new xdg_toplevel (wayland_surface_clear_role + make_toplevel, the same path as a hide and
+    show). A new toplevel starts unminimized and gets the window's current state (maximized) before its first commit.
+ 2. Only an ACTIVATED configure counts as the compositor's restore (a minimized toplevel is never the active one; a
+    taskbar restore activates it). It clears the "we minimized it" mark, so a user restore never remaps.
+ 3. Any other configure of a window minimized in Win32 is acked only (Windows ignores a minimized window's size):
+    applying it gave the minimized window WS_MAXIMIZE (IsIconic and IsZoomed at once).
+
+Not covered: a compositor that un-minimizes WITHOUT activating (no such KWin path found) leaves Win32 minimized until
+the next activation. A set_minimized that crosses an activated configure already in flight clears the mark early
+(no remap; old behavior). The remap gives the toplevel a new xdg_toplevel_session object (same name), as hide/show.
+
+Lab evidence (desk neutron-sl-vblack, V0 3840x2160 @175% + V1 @100%, runtime 11.10-214vb = 214 + this
+winewayland.so; VEGAS on fresh reflinks of the VD1 lab copy, run as USER=nuck):
+ - 214 base: main window minimized, screen black: b1, t1, t2, t3, k1, p1, k2 (7/7).
+ - 214vb fix: drawn, minimized=false, f2 f3 (earlier cut) and final build f4 f5, s1 (smoke), s2 (relaunch), mf1.
+   Same build NEUTRON_APP_UNMINIMIZE=0: k2 k3 k4 k5 minimized + black (4/4).
+ - Harness probe/gdipf.c (GDI window, ShowWindow(SW_SHOWMINIMIZED) then SW_SHOWMAXIMIZED at 3 s):
+   fix mmf/mmf2: iconic until 3 s, then shown; =0 mmk/mmk2: Win32 un-minimized itself at <1 s, screen black.
+   App minimize at 3 s + KWin un-minimize at 6 s (taskbar stand-in): fix smf1 iconic until the user restore, no
+   remap; =0 smk1 Win32 un-minimized itself at 4 s while still minimized on screen.
+ - Ruled out on the way (each drew in the harness): VEGAS's SetPixelFormat(90) on the frame (never a GL context),
+   its vkd3d D3D12 swap chain created and destroyed on the frame (0 presents), RedrawWindow on the frame.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -356,6 +356,7 @@
+     enum zxdg_toplevel_decoration_v1_mode decor;
+     uint32_t serial;
+     BOOL processed;
++    BOOL activated;   /* NEUTRON app-unminimize: the toplevel configure carried the activated state */
+ };
+ 
+ struct wayland_window_config
+@@ -461,6 +462,9 @@
+     /* NEUTRON follow-output-normal (window.c): the compositor restored this toplevel's stored state (session), and
+      * the output it first settled on (0: not yet, ~0: it has left it) -- per xdg_toplevel, reset when it is destroyed */
+     BOOL neutron_session_restored;
++    /* NEUTRON app-unminimize (window.c): we asked the compositor to minimize this toplevel (the window had WS_MINIMIZE)
++     * and it has not shown it again since -- per xdg_toplevel, reset when it is destroyed */
++    BOOL neutron_app_minimized;
+     uint32_t neutron_first_output;
+     uint32_t neutron_followed_output;   /* NEUTRON follow-once: the output follow-output-normal last settled on */
+     DWORD neutron_follow_time;          /* NEUTRON app-move: tick of the last follow-output-normal move (the user's) */
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -245,9 +245,13 @@
+                 (unsigned)config_state, surface->neutron_session_restored);
+         }
+         neutron_sb_configure_event(data, surface, width, height, config_state, activated);   /* NEUTRON owned-sendback */
++        /* NEUTRON app-unminimize (window.c): an activated toplevel is on screen, so the compositor un-minimized it
++         * itself (the user restored it) and there is nothing left to undo */
++        if (activated) surface->neutron_app_minimized = FALSE;
+         surface->pending.width = width;
+         surface->pending.height = height;
+         surface->pending.state = config_state;
++        surface->pending.activated = activated;   /* NEUTRON app-unminimize (window.c) */
+     }
+ 
+     wayland_win_data_release(data);
+@@ -1901,6 +1905,7 @@
+         surface->neutron_toplevel_session = NULL;
+         surface->neutron_xmon_front_checked = FALSE;   /* NEUTRON xmon-front: decided again at the next map */
+         surface->neutron_session_restored = FALSE;     /* NEUTRON follow-output-normal: per xdg_toplevel */
++        surface->neutron_app_minimized = FALSE;        /* NEUTRON app-unminimize: per xdg_toplevel */
+         surface->neutron_session_fit_width = surface->neutron_session_fit_height = 0;   /* NEUTRON session-fit */
+         surface->neutron_first_output = 0;
+         surface->neutron_followed_output = 0;          /* NEUTRON follow-once: per xdg_toplevel */
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1007,6 +1007,14 @@
+ }
+ 
+ 
++/* NEUTRON app-unminimize: kill switch NEUTRON_APP_UNMINIMIZE=0 (see wayland_win_data_create_wayland_surface) */
++static BOOL neutron_app_unminimize_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_APP_UNMINIMIZE", TRUE);
++    return on;
++}
++
+ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data,
+                                                     struct wayland_surface *toplevel_surface,
+                                                     struct wayland_surface *owner_surface,
+@@ -1107,6 +1115,28 @@
+         (long)(data->rects.window.bottom - data->rects.window.top),
+         (unsigned)style, (unsigned)exstyle);
+ 
++    /* NEUTRON app-unminimize: the application itself brought its window back from minimized (ShowWindow
++     * SW_RESTORE / SW_SHOWMAXIMIZED / SW_SHOWNORMAL on a window with WS_MINIMIZE). On Windows that shows it again.
++     * xdg_toplevel can ask the compositor to minimize (set_minimized, sent while the window has WS_MINIMIZE) but has
++     * no request to undo it, so the compositor kept the window minimized: hidden, while Win32 had it shown and
++     * maximized. VEGAS Pro 2027 shows its main frame minimized at startup and maximizes it once the editor is built;
++     * the screen stayed empty (the lab desk's black background) 2/2. Map a new xdg_toplevel instead, as a hide and
++     * show of the window would: a new toplevel starts unminimized and gets the window's current state (maximized
++     * etc.) before its first commit. A restore the compositor started (taskbar click) is not touched: it un-minimizes
++     * the toplevel itself and activates it, and the configure handler clears neutron_app_minimized on that activated
++     * configure (a minimized toplevel is never the active one). Any other configure says nothing about it: KWin
++     * configured VEGAS's minimized frame several times (session restore, maximize) and the restoring_from_minimize
++     * path below then restored it in Win32 while it stayed minimized on screen.
++     * Kill switch NEUTRON_APP_UNMINIMIZE=0. */
++    if (role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
++        surface->xdg_toplevel && surface->neutron_app_minimized && !(style & WS_MINIMIZE) &&
++        neutron_app_unminimize_on())
++    {
++        ERR("neutron-unminimize: hwnd=%p the application restored it from minimized (style %08x): mapping a new "
++            "toplevel, the compositor has no request to un-minimize the old one\n", data->hwnd, (unsigned)style);
++        wayland_surface_clear_role(surface);
++    }
++
+     /* If the window is a visible toplevel make it a wayland
+      * xdg_toplevel. Otherwise keep it role-less to avoid polluting the
+      * compositor with empty xdg_toplevels. */
+@@ -1245,6 +1275,7 @@
+         if (surface->window.minimized)
+         {
+             xdg_toplevel_set_minimized(surface->xdg_toplevel);
++            surface->neutron_app_minimized = TRUE;   /* NEUTRON app-unminimize: see wayland_win_data_create_wayland_surface */
+         }
+     }
+     else
+@@ -2589,9 +2620,15 @@
+      * Win32 runs the full restore sequence (clearing WS_MINIMIZE, restoring
+      * position/size, sending WM_SIZE, etc.), which triggers a new configure
+      * cycle. */
++    /* NEUTRON app-unminimize: only a configure that shows the window ACTIVATED means the compositor un-minimized
++     * it (a minimized toplevel is never the active one; a restore from the taskbar activates it). KWin also
++     * configures a toplevel while it stays minimized (session restore, maximize): taking those for a restore
++     * un-minimized the window in Win32 while it stayed minimized on screen -- a window the application showed
++     * minimized came back in Win32 about 1 s later by itself, which Windows never does. */
+     restoring_from_minimize = surface->window.rect.left <= -32000 &&
+                               surface->window.rect.top  <= -32000 &&
+-                              surface->window.minimized;
++                              surface->window.minimized &&
++                              (surface->processing.activated || !neutron_app_unminimize_on());
+     if (restoring_from_minimize)
+     {
+         TRACE("hwnd=%p restoring from minimize\n", hwnd);
+@@ -2603,6 +2640,17 @@
+         send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+         return;
+     }
++    /* NEUTRON app-unminimize: still minimized, in Win32 and on screen. Ack only, as Windows ignores a minimized
++     * window's size: applying this configure gave the minimized window WS_MAXIMIZE (iconic and zoomed at once). */
++    if (surface->window.rect.left <= -32000 && surface->window.rect.top <= -32000 && surface->window.minimized &&
++        neutron_app_unminimize_on())
++    {
++        surface->current = surface->processing;
++        memset(&surface->processing, 0, sizeof(surface->processing));
++        xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
++        wayland_win_data_release(data);
++        return;
++    }
+ 
+     SetRect(&rect, 0, 0, window_width, window_height);
+     cur_window_rect = data->rects.window; /* capture for the post-release monitor lookup */

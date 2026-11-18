@@ -1,0 +1,121 @@
+server, kernelbase: Mirror Windows for FSCTL_PIPE_DISCONNECT on a pipe's CLIENT end.
+
+Lab-found (agent vegas, Boris FX Hub), not reported by him. Windows values measured on his box (pipeprobe raw R5/R5b,
+rounds 27/28, probe md5 8c48cae7ddae1af26a2e0ec5012b2a94).
+
+What was seen: Boris FX Hub's second instance (Qt 6.5 QLocalSocket) closes its pipe with DisconnectNamedPipe() on the
+CLIENT handle; Wine logged "Unsupported ioctl 110004". The hand-off itself was never broken (the Hub logs "Received URL
+protocol request" only for borisfxhub://launch links; with one, stock 214 delivers 2/2).
+
+Windows (measured):
+  R5  DisconnectNamedPipe(client) ret=0 err=1; raw NtFsControlFile(client, no event) = STATUS_PENDING
+  R5b overlapped client, no event / with event: STATUS_PENDING, completes at once, IOSB Status=0xc00000af Information=0
+  R5b NON-overlapped client: returns 0xc00000af, IOSB Status=0xc00000af Information=0
+  R5b nothing is disconnected: PeekNamedPipe on both ends of that pair still succeeds
+Wine before: every variant returned STATUS_NOT_SUPPORTED (0xc00000bb) at once with the IOSB untouched,
+DisconnectNamedPipe err=50.
+
+Mechanism / change:
+- server/named_pipe.c pipe_client_ioctl(): FSCTL_PIPE_DISCONNECT no longer falls through to default_fd_ioctl().
+  Overlapped client handle: the async is marked pending, STATUS_PENDING is returned, and a zero timeout completes it
+  right after the reply with STATUS_ILLEGAL_FUNCTION / 0, so it is delivered as an asynchronous completion (IOSB written,
+  event or handle signaled, completion-port packet posted -- FILE_SKIP_COMPLETION_PORT_ON_SUCCESS does not apply, it is
+  a failure of a pending request). Synchronous handle: completed in place, returns STATUS_ILLEGAL_FUNCTION with the
+  IOSB written. Nothing is disconnected.
+- dlls/kernelbase/sync.c DisconnectNamedPipe(): if the request pends, wait on the handle and return its final status
+  (as ConnectNamedPipe does without an OVERLAPPED) -> err=1 like Windows instead of 997. Only reachable when the server
+  pends, i.e. only with the server change on.
+
+Not covered (remaining delta, unchanged on purpose): on the SERVER end Windows also pends FSCTL_PIPE_DISCONNECT on an
+overlapped handle (completed after ~15 ms, STATUS_SUCCESS); Wine still succeeds at once. Risk note: every pipe server
+(RPC, CEF/mojo, Qt, CC IPC) goes through that path, so changing it needs its own patch and regression round.
+Zero-size pipe buffers: Windows R1-R4/R6-R8 = Wine exactly (parity, closed).
+
+Lab evidence (runtime 11.10-214p2 = 214 + this wineserver + kernelbase.dll x86_64/i386, kill switch on the same build):
+- probe raw R5/R5b client lines = the Windows lines 2/2 (fix); NEUTRON_PIPE_CLIENT_DISCONNECT=0 prints the old Wine lines
+  2/2 (0xc00000bb, IOSB untouched, err=50). Server-end and PeekNamedPipe lines unchanged in both arms.
+- completion port (probe/iocpcheck.exe, lab only): fix posts a packet (key + OVERLAPPED match, IOSB 0xc00000af/0) with and
+  without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS; kill arm: no packet, call fails at once.
+- Wine pipe tests (standalone builds): kernel32 pipe 0 failures (214, 214p2); ntdll pipe 15 failures, identical list to 214.
+- Qt probe (Hub's own Qt6Network) handed over 2/2; real Hub borisfxhub://launch delivered 2/2, second instance exits in
+  3.3 s as before (the client now takes the new path inside DisconnectNamedPipe).
+- Photoshop 2026 start (main window, active), Premiere 2026 start (main window, CEPHtmlEngine running), Pro Tools start
+  (unsigned lab copy, to PACE activation) all start on 214p2. Earlier kill-arm counts (214p, warn+file): the client-end
+  DISCONNECT path is taken 0 times in each of those starts.
+
+Kill switch: NEUTRON_PIPE_CLIENT_DISCONNECT=0 (read once by wineserver; set it before the server starts).
+
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -1552,10 +1552,18 @@
+ BOOL WINAPI DECLSPEC_HOTPATCH DisconnectNamedPipe( HANDLE pipe )
+ {
+     IO_STATUS_BLOCK io_block;
++    NTSTATUS status;
+ 
+     TRACE( "(%p)\n", pipe );
+-    return set_ntstatus( NtFsControlFile( pipe, 0, NULL, NULL, &io_block,
+-                                          FSCTL_PIPE_DISCONNECT, NULL, 0, NULL, 0 ));
++    status = NtFsControlFile( pipe, 0, NULL, NULL, &io_block, FSCTL_PIPE_DISCONNECT, NULL, 0, NULL, 0 );
++    /* Neutron: on an overlapped handle the request can pend (Windows pends it on both pipe ends); like
++     * ConnectNamedPipe without an OVERLAPPED, wait for it and return its final status. */
++    if (status == STATUS_PENDING)
++    {
++        WaitForSingleObject( pipe, INFINITE );
++        status = io_block.Status;
++    }
++    return set_ntstatus( status );
+ }
+ 
+ 
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -1392,6 +1392,15 @@
+     }
+ }
+ 
++/* Neutron: deferred completion of FSCTL_PIPE_DISCONNECT on an overlapped client handle (see pipe_client_ioctl) */
++static void client_disconnect_complete( void *private )
++{
++    struct async *async = private;
++
++    async_request_complete( async, STATUS_ILLEGAL_FUNCTION, 0, 0, NULL ); /* no-op if it was canceled meanwhile */
++    release_object( async );
++}
++
+ static void pipe_client_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ {
+     struct pipe_end *client = get_fd_user( fd );
+@@ -1402,6 +1411,32 @@
+         set_error( STATUS_ILLEGAL_FUNCTION );
+         return;
+ 
++    case FSCTL_PIPE_DISCONNECT:
++    {
++        /* Neutron: DisconnectNamedPipe() is a server-end operation. Measured on Windows (pipeprobe R5/R5b, 11-17):
++         * on the CLIENT end NtFsControlFile(FSCTL_PIPE_DISCONNECT) on an overlapped handle returns STATUS_PENDING and
++         * completes at once with IOSB Status=STATUS_ILLEGAL_FUNCTION, Information=0 (event/handle signaled, like any
++         * async completion); on a synchronous handle it returns STATUS_ILLEGAL_FUNCTION with the IOSB written.
++         * Nothing is disconnected on either end. Wine fell through to default_fd_ioctl ("Unsupported ioctl 110004",
++         * STATUS_NOT_SUPPORTED). Qt's QLocalSocket calls it on both ends when it closes.
++         * Kill switch: NEUTRON_PIPE_CLIENT_DISCONNECT=0. */
++        static int on = -1;
++        if (on < 0) { const char *e = getenv( "NEUTRON_PIPE_CLIENT_DISCONNECT" ); on = !(e && e[0] == '0'); }
++        if (!on)
++        {
++            pipe_end_ioctl( client, code, async );
++            return;
++        }
++        set_async_pending( async );
++        if (is_fd_overlapped( fd ))
++            /* complete after the STATUS_PENDING reply has gone out */
++            add_timeout_user( 0, client_disconnect_complete, grab_object( async ) );
++        else
++            async_request_complete( async, STATUS_ILLEGAL_FUNCTION, 0, 0, NULL );
++        set_error( STATUS_PENDING );
++        return;
++    }
++
+     default:
+         pipe_end_ioctl( client, code, async );
+     }

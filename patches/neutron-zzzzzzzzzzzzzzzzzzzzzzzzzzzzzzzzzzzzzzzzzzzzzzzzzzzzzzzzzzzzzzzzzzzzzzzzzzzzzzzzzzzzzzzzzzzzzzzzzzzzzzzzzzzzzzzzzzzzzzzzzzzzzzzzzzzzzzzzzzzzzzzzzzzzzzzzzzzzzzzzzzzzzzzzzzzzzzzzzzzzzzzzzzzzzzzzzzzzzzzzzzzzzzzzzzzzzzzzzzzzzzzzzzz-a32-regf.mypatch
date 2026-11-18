@@ -1,0 +1,250 @@
+server: load binary registry hives ("regf") in NtLoadKey (AutoCAD 2027 "Error 4000", part 1 of 2).
+
+What he'd see (after the wintrust fix): the installer fails with "Error 4000" on "AutoCAD Shared 2027".
+Mechanism (SOLID): the .adix package carries Registry.dat, a Windows binary hive. Wine's load_registry reads only its
+own text format: RegLoadKey -> 1017 (ERROR_NOT_REGISTRY_FILE), empty key (probe/hiveprobe.exe).
+Windows: NtLoadKey mounts any hive file. Fix: load_regf() reads nk/vk/lf/lh/li/ri/db cells into the target key.
+Not covered: changes are not written back to the file; security descriptors, class names and stored last-write times
+are ignored.
+Lab evidence (logs/ab-hive-1.txt arms 1,3,4 + ab-hive-2.txt; arm 2 of ab-hive-1 VOID, switch not passed): on 3/3 load
+REGISTRY\MACHINE\Software; NEUTRON_REGF=0 -> 1017 2/2. With acad-kernelbase-appkey: NEUTRON_REGF=0 -> RegLoadAppKey 1017.
+Kill switch: NEUTRON_REGF=0 (environment of the process that starts wineserver).
+
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -1788,6 +1788,223 @@
+     free( info.tmp );
+ }
+ 
++/* Neutron (2026-11-17, AutoCAD 2027 web install "Error 4000"): binary registry hives ("regf"), the format of every
++ * hive file Windows writes and of an APPX/MSIX package's Registry.dat. NtLoadKey on Windows mounts such a file; Wine
++ * read only its own text format and failed with STATUS_NOT_REGISTRY_FILE (RegLoadKey 1017), leaving an empty key.
++ * The MSIX installer core (Autodesk's AdixHandler: "AutoCAD Shared 2027") loads the package's Registry.dat under
++ * HKEY_USERS\{guid} with RegLoadKey, reads it and writes it to the real registry; it failed with E_HANDLE
++ * (WriteAdIXRegistry hrOpenVirtualKey) and the install stopped with "Error 4000".
++ * The hive's keys and values are read into the key, as the text format is. Not covered: changes to a loaded hive are
++ * not written back to its file on unload (Windows does; the MSIX core only reads it), security descriptors and class
++ * names in the hive are ignored, and keys get the load time, not their stored last-write time.
++ * Kill switch NEUTRON_REGF=0 in the environment of the wine process that starts the server: the old behavior. */
++#define REGF_BASE 0x1000
++#define REGF_MAX_SIZE (512 * 1024 * 1024)
++
++struct regf
++{
++    const unsigned char *data;
++    size_t size;
++    timeout_t modif;
++    int depth;
++    WCHAR name[16384];
++};
++
++static unsigned int regf_u16( const unsigned char *p ) { return p[0] | (p[1] << 8); }
++static unsigned int regf_u32( const unsigned char *p )
++{
++    return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
++}
++
++/* the data of the cell at offset off (relative to the first hive bin), and its length */
++static const unsigned char *regf_cell( const struct regf *h, unsigned int off, unsigned int *len )
++{
++    size_t pos = (size_t)REGF_BASE + off;
++    int size;
++
++    if (off == 0xffffffff || pos + 4 > h->size) return NULL;
++    size = (int)regf_u32( h->data + pos );
++    if (size < 0) size = -size;  /* allocated cells have a negative size */
++    if (size < 4 || pos + size > h->size) return NULL;
++    *len = size - 4;
++    return h->data + pos + 4;
++}
++
++static void regf_name( struct regf *h, const unsigned char *p, unsigned int len, int ascii, struct unicode_str *str )
++{
++    unsigned int i;
++
++    if (ascii)
++    {
++        if (len > ARRAY_SIZE(h->name)) len = ARRAY_SIZE(h->name);
++        for (i = 0; i < len; i++) h->name[i] = p[i];
++        str->len = len * sizeof(WCHAR);
++    }
++    else
++    {
++        len &= ~1;
++        if (len > sizeof(h->name)) len = sizeof(h->name);
++        memcpy( h->name, p, len );
++        str->len = len;
++    }
++    str->str = h->name;
++}
++
++/* value data stored in a "db" big-data cell: segments of up to 16344 bytes */
++static unsigned char *regf_big_data( const struct regf *h, const unsigned char *db, unsigned int dblen, unsigned int len )
++{
++    unsigned int count = regf_u16( db + 2 ), listlen, seglen, i, done = 0, n;
++    const unsigned char *list = regf_cell( h, regf_u32( db + 4 ), &listlen ), *seg;
++    unsigned char *ret;
++
++    if (!list || count > listlen / 4 || !(ret = malloc( len ))) return NULL;
++    for (i = 0; i < count && done < len; i++)
++    {
++        if (!(seg = regf_cell( h, regf_u32( list + 4 * i ), &seglen ))) break;
++        n = min( min( seglen, 16344 ), len - done );
++        memcpy( ret + done, seg, n );
++        done += n;
++    }
++    if (done < len)
++    {
++        free( ret );
++        return NULL;
++    }
++    return ret;
++}
++
++static void regf_load_values( struct regf *h, struct key *key, const unsigned char *nk )
++{
++    unsigned int count = regf_u32( nk + 0x24 ), listlen, i;
++    const unsigned char *list;
++
++    if (!count || !(list = regf_cell( h, regf_u32( nk + 0x28 ), &listlen ))) return;
++    if (count > listlen / 4) count = listlen / 4;
++    for (i = 0; i < count; i++)
++    {
++        unsigned int vklen, namelen, len, celllen;
++        const unsigned char *vk = regf_cell( h, regf_u32( list + 4 * i ), &vklen ), *cell;
++        const void *data = NULL;
++        unsigned char *big = NULL;
++        struct unicode_str name;
++
++        if (!vk || vklen < 0x14 || vk[0] != 'v' || vk[1] != 'k') continue;
++        namelen = regf_u16( vk + 2 );
++        len = regf_u32( vk + 4 );
++        if (0x14 + namelen > vklen) continue;
++        if (len & 0x80000000)  /* stored in the data offset field */
++        {
++            len &= 0x7fffffff;
++            if (len > 4) continue;
++            data = vk + 8;
++        }
++        else if (len)
++        {
++            if (!(cell = regf_cell( h, regf_u32( vk + 8 ), &celllen ))) continue;
++            if (len > 16344 && celllen >= 8 && cell[0] == 'd' && cell[1] == 'b')
++            {
++                if (!(big = regf_big_data( h, cell, celllen, len ))) continue;
++                data = big;
++            }
++            else if (len <= celllen) data = cell;
++            else continue;
++        }
++        regf_name( h, vk + 0x14, namelen, regf_u16( vk + 0x10 ) & 1, &name );
++        set_value( key, &name, regf_u32( vk + 0x0c ), data, len );
++        free( big );
++    }
++}
++
++static void regf_load_key( struct regf *h, struct key *parent, unsigned int off, struct key *root );
++
++static void regf_load_subkeys( struct regf *h, struct key *key, unsigned int off, int level )
++{
++    unsigned int len, count, step, i;
++    const unsigned char *list;
++
++    if (level > 8 || !(list = regf_cell( h, off, &len )) || len < 4) return;
++    if (list[0] == 'l' && (list[1] == 'f' || list[1] == 'h')) step = 8;
++    else if ((list[0] == 'l' || list[0] == 'r') && list[1] == 'i') step = 4;
++    else return;
++    count = min( regf_u16( list + 2 ), (len - 4) / step );
++    for (i = 0; i < count; i++)
++    {
++        if (list[0] == 'r') regf_load_subkeys( h, key, regf_u32( list + 4 + i * step ), level + 1 );
++        else regf_load_key( h, key, regf_u32( list + 4 + i * step ), NULL );
++    }
++}
++
++/* load the key node at off as a subkey of parent, or into root for the hive's root node */
++static void regf_load_key( struct regf *h, struct key *parent, unsigned int off, struct key *root )
++{
++    unsigned int len, namelen;
++    const unsigned char *nk = regf_cell( h, off, &len );
++    struct unicode_str name;
++    struct key *key;
++
++    if (h->depth > 512 || !nk || len < 0x4c || nk[0] != 'n' || nk[1] != 'k') return;
++    namelen = regf_u16( nk + 0x48 );
++    if (0x4c + namelen > len) return;
++    if (root) key = (struct key *)grab_object( root );
++    else
++    {
++        regf_name( h, nk + 0x4c, namelen, regf_u16( nk + 2 ) & 0x20, &name );
++        if (!name.len || !(key = create_key_object( &parent->obj, &name, OBJ_OPENIF, 0, h->modif, NULL ))) return;
++    }
++    h->depth++;
++    regf_load_values( h, key, nk );
++    regf_load_subkeys( h, key, regf_u32( nk + 0x1c ), 0 );
++    h->depth--;
++    release_object( key );
++}
++
++static int neutron_regf_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *e = getenv( "NEUTRON_REGF" );
++        enabled = !(e && e[0] == '0');
++    }
++    return enabled;
++}
++
++/* returns 1 if fd holds a binary hive (loaded or not), 0 for any other file */
++static int load_regf( struct key *key, int fd )
++{
++    struct regf *h;
++    unsigned char magic[4];
++    unsigned char *data;
++    struct stat st;
++
++    if (!neutron_regf_enabled() || pread( fd, magic, 4, 0 ) != 4 || memcmp( magic, "regf", 4 )) return 0;
++    if (fstat( fd, &st ) == -1 || st.st_size < REGF_BASE + 0x20 || st.st_size > REGF_MAX_SIZE)
++    {
++        set_error( STATUS_REGISTRY_CORRUPT );
++        return 1;
++    }
++    if (!(h = mem_alloc( sizeof(*h) ))) return 1;
++    if (!(data = mem_alloc( st.st_size )))
++    {
++        free( h );
++        return 1;
++    }
++    if (pread( fd, data, st.st_size, 0 ) != st.st_size) file_set_error();
++    else
++    {
++        h->data = data;
++        h->size = st.st_size;
++        h->modif = current_time;
++        h->depth = 0;
++        regf_load_key( h, NULL, regf_u32( data + 0x24 ), key );  /* the base block's root cell */
++        if (debug_level) fprintf( stderr, "load_regf: %u bytes\n", (unsigned int)st.st_size );
++        clear_error();
++    }
++    free( data );
++    free( h );
++    return 1;
++}
++
+ /* load a part of the registry from a file */
+ static void load_registry( struct key *key, obj_handle_t handle )
+ {
+@@ -1797,6 +2014,11 @@
+     if (!(file = get_file_obj( current->process, handle, FILE_READ_DATA ))) return;
+     fd = dup( get_file_unix_fd( file ) );
+     release_object( file );
++    if (fd != -1 && load_regf( key, fd ))
++    {
++        close( fd );
++        return;
++    }
+     if (fd != -1)
+     {
+         FILE *f = fdopen( fd, "r" );

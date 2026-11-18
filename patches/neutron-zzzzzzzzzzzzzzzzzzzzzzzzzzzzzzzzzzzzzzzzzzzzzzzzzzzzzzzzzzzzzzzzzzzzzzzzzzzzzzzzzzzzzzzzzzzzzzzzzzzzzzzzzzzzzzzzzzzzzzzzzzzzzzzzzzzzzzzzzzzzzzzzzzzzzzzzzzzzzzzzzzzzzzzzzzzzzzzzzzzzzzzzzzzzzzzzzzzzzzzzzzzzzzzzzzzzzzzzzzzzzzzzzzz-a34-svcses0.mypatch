@@ -1,0 +1,92 @@
+server: system processes are in session 0 in the process list (AutoCAD 2027: "Autodesk CER Service" never starts, cer.msi 1627, bundle rolled back).
+
+What he'd see (after the wintrust/regf/appkey fixes): the installer runs ~48 packages, then fails on "Autodesk CER Service
+7.2.5 Windows" (Error 1627) and rolls AutoCAD back.
+Mechanism (SOLID): cer_service.exe is a Go program. Started by services.exe it logs a normal start (service.log:
+"daemon service started", HTTP server listening) but never calls StartServiceCtrlDispatcher (+service trace,
+logs/cerlab-4.log), so services.exe gives up after its 10 s pipe timeout (sc start: 1053, exit 1077). Go's
+x/sys/windows/svc.IsWindowsService() (like .NET's IsWindowsService) answers "service" only when the parent is
+services.exe AND in session 0 (SystemProcessInformation); Wine put every process, services.exe included, in session 1.
+Other exit paths checked: the NtLockFile "I/O completion on lock not implemented" FIXME is harmless here (LockFileEx
+returns success, cer.db is read on, the same FIXME appears in the passing arm); no panic/error line in service.log;
+the handshake timeout is the consequence. Windows: services.exe and every service run in session 0.
+Fix (rev 2, 8:20 PM): OTHER processes see a system process (is_system: services.exe, services after
+StartServiceCtrlDispatcher, winedevice, plugplay, unsecapp) in session 0, in both outside views:
+SystemProcessInformation (process list, WTSEnumerateProcesses) and ProcessSessionInformation
+(ProcessIdToSessionId(pid)). Windows reports 0 there for every service.
+Stays imperfect, by design: the service's OWN view (PEB SessionId, ProcessIdToSessionId(self), its own
+ProcessSessionInformation, TokenSessionId) stays 1 (Windows: 0). The PEB session is set at process start (before the
+process becomes a system process) and names its object directory \Sessions\1\BaseNamedObjects and its window
+station; moving services out would cut the Local\ objects and desktop Wine's services (rpcss, plugplay, winedevice)
+and vendor services share with the user's programs. A process therefore sees itself in session 1 everywhere,
+consistently; WTSGetActiveConsoleSessionId and the WTS session queries are unchanged.
+Lab evidence rev 2 (logs/ab-svc-3.txt): on 2/2 services.exe list=0 + ProcessIdToSessionId=0, self PEB/ProcessSessionInformation=1 token=1, CER service RUNNING; off 2/2 all 1, STOPPED after 11 s.
+Rev 1 evidence (probe/sessprobe.exe + the real cer_service.exe under sc create/start, logs/ab-svc-2.txt; ab-svc-1 off
+arms VOID: next arm reused the previous wineserver): on 2/2 services.exe session 0, service RUNNING in <=1 s;
+NEUTRON_SVC_SESSION0=0 2/2 session 1, STOPPED after 10 s; stock 214 2/2 session 1, STOPPED (ab-svc-base214.txt).
+Kill switch: NEUTRON_SVC_SESSION0=0 (environment of the process that starts wineserver).
+
+--- a/server/process.c
++++ b/server/process.c
+@@ -1153,6 +1153,8 @@
+ }
+ 
+ /* create a new process */
++static unsigned int neutron_seen_session_id( const struct process *process );
++
+ DECL_HANDLER(new_process)
+ {
+     struct startup_info *info;
+@@ -1549,7 +1551,7 @@
+         reply->peb              = process->peb;
+         reply->start_time       = process->start_time;
+         reply->end_time         = process->end_time;
+-        reply->session_id       = process->session_id;
++        reply->session_id       = neutron_seen_session_id( process );
+         reply->machine          = process->machine;
+         if (get_reply_max_size())
+         {
+@@ -2056,6 +2058,34 @@
+ }
+ 
+ /* Get a list of processes and threads currently running */
++/* Neutron (2026-11-17, AutoCAD 2027 install: "Autodesk CER Service" fails to start, cer.msi 1627, the bundle rolls back):
++ * other processes see the system processes (services.exe, the services, winedevice, plugplay, ...) in session 0, as every
++ * service is on Windows. Go's golang.org/x/sys/windows/svc.IsWindowsService() and .NET's
++ * WindowsServiceHelpers.IsWindowsService() decide "am I a service?" by the parent: named services.exe AND in session 0
++ * (NtQuerySystemInformation(SystemProcessInformation)). Wine put every process in session 1, so Autodesk's Go
++ * cer_service.exe started by services.exe took itself for a console program, never called
++ * StartServiceCtrlDispatcher, and services.exe gave up after its pipe timeout (sc start: 1053).
++ * Where Windows reports a service's session and what this gives:
++ *   - SystemProcessInformation (process list, WTSEnumerateProcesses)            0, seen by any OTHER process
++ *   - NtQueryInformationProcess(ProcessSessionInformation) / ProcessIdToSessionId(pid)   0, for another process
++ *   - the service's own view: PEB SessionId, ProcessIdToSessionId(self), its own ProcessSessionInformation,
++ *     TokenSessionId                                                           stays 1 (Windows: 0)
++ * Not covered, on purpose: the service's own view. Its PEB session (set at process start, before it becomes a system
++ * process) names its object directory \Sessions\1\BaseNamedObjects and its window station; moving Wine's own services
++ * (rpcss, plugplay, winedevice) and vendor services out of it would cut the "Local\" objects and the desktop they share
++ * with the user's programs. So a process sees itself in session 1 everywhere, consistently, and others see a service in 0.
++ * Kill switch NEUTRON_SVC_SESSION0=0 (environment of the process that starts wineserver). */
++static unsigned int neutron_seen_session_id( const struct process *process )
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *e = getenv( "NEUTRON_SVC_SESSION0" );
++        enabled = !(e && e[0] == '0');
++    }
++    return (enabled && process->is_system && process != current->process) ? 0 : process->session_id;
++}
++
+ DECL_HANDLER(list_processes)
+ {
+     struct process *process;
+@@ -2100,7 +2130,7 @@
+         process_info->priority = process->priority;
+         process_info->pid = process->id;
+         process_info->parent_pid = process->parent_id;
+-        process_info->session_id = process->session_id;
++        process_info->session_id = neutron_seen_session_id( process );
+         process_info->handle_count = get_handle_table_count(process);
+         process_info->unix_pid = process->unix_pid;
+         pos += sizeof(*process_info);

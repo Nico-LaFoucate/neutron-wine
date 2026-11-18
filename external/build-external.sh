@@ -221,7 +221,8 @@ must = {
     "vkd3d-proton/x86_64-windows/d3d12core.dll": [b"NEUTRON_DISABLE_BTW", b"NEUTRON_VKD3D_RT_PROBE",
                                                   b"NEUTRON_VKD3D_SHARED_BUFFERS",    # 0002, 11.10-122
                                                   b"NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR",    # 0003, 11.10-151
-                                                  b"NEUTRON_VKD3D_BTW_IDLE_WAIT"],          # 0004, 11.10-186
+                                                  b"NEUTRON_VKD3D_BTW_IDLE_WAIT",           # 0004, 11.10-186
+                                                  b"NEUTRON_VKD3D_LINEAR_ALIAS_FLAG"],      # 0005, 11.10-215
     "nvidia-libs/x86_64-unix/nvcuda.dll": [b"NEUTRON_CUDA_PLAYBACK_EXPERIMENT",
                                            b"NEUTRON_CUDA_D3D_INTEROP",                # 0002, 11.10-122
                                            b"NEUTRON_CUDA_D3D_ANY_ADAPTER"],           # 0003, 11.10-187
