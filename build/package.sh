@@ -286,6 +286,18 @@ for f in COPYING.LIB LICENSE AUTHORS COPYING.arial COPYING.cour COPYING.msyh COP
 done
 [ -f "$TREE/licenses/wine/COPYING.LIB" ] \
     || { echo "error: Wine's COPYING.LIB not found under $WINE_SRC" >&2; exit 7; }
+# Selawik 1.01 (Microsoft, SIL OFL 1.1): the stand-in the CLI names for "Segoe UI" (fonts Replacements + FontSubstitutes).
+# Wine loads every font in share/wine/fonts in every prefix, so GDI, DirectWrite and Microsoft's GDI+ all get the family with
+# no per-prefix copy. ORIGINAL files from Selawik_Release.zip, byte for byte: the OFL forbids renaming or altering them under
+# the name Selawik. The files live in build/overlay/fonts/ (so they are in the build's source tree and the source archive).
+mkdir -p "$TREE/share/wine/fonts"
+rm -rf "$TREE/licenses/selawik"; mkdir -p "$TREE/licenses/selawik"
+for f in selawk.ttf selawkb.ttf selawkl.ttf selawksb.ttf selawksl.ttf; do
+    cp "$REPO/build/overlay/fonts/$f" "$TREE/share/wine/fonts/$f" \
+        || { echo "error: Selawik font $f missing from build/overlay/fonts" >&2; exit 7; }
+done
+cp "$REPO/build/licenses/selawik/LICENSE.txt" "$TREE/licenses/selawik/LICENSE.txt" \
+    || { echo "error: build/licenses/selawik/LICENSE.txt missing" >&2; exit 7; }
 cat > "$TREE/licenses/README" <<LICENSES
 neutron-wine $VERSION bundles the following components.
 
@@ -300,6 +312,7 @@ nvcuda            LGPL-2.1            licenses/nvcuda/
 nvenc             LGPL-2.1            licenses/nvenc/         (nvcuvid, nvencodeapi64)
 wine-nvoptix      LGPL-2.1 and MIT    licenses/wine-nvoptix/  (nvoptix)
 ucrtbase shim     LGPL-2.1-or-later   part of neutron-wine (external/ucrtshim)
+Selawik 1.01      SIL OFL 1.1         licenses/selawik/       (share/wine/fonts/selawk*.ttf)
 Exact upstream commits, and which of these carry Neutron patches: share/neutron/natives.json.
 The complete source of this release is attached to it as $NAME-source.tar.xz.
 

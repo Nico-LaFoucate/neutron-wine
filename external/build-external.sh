@@ -201,6 +201,11 @@ for dll in ("nvapi64", "nvofapi64"):
 rows.append(("nvapi/i386-windows/nvapi.dll", "dxvk-nvapi", "nvapi", "native", "syswow64"))
 for dll, s in (("nvcuda", "nvcuda"), ("nvcuvid", "nvenc"), ("nvencodeapi64", "nvenc"), ("nvoptix", "wine-nvoptix")):
     rows.append((f"nvidia-libs/x86_64-unix/{dll}.dll", s, dll, "native", "system32"))
+# The CUDA driver where NVIDIA's own nvcuda.dll loader looks for it (DaVinci Resolve ships that loader in its folder, so
+# it loads before system32's): <driver store>\nvcuda64.dll, the folder win32u reports for the adapter through
+# D3DKMTQueryAdapterInfo(KMTQAITYPE_QUERYREGISTRY, DRIVERIMAGEPATH). Same file as system32\nvcuda.dll.
+rows.append(("nvidia-libs/x86_64-unix/nvcuda.dll", "nvcuda", "nvcuda64", "native",
+             "system32/DriverStore/FileRepository/nv_dispi.inf_amd64"))
 rows.append(("neutron/x86_64-windows/ucrtbase.dll", "ucrtshim", "*ucrtbase", "native,builtin", "system32"))
 rows.append(("neutron/x86_64-unix/amfrt64.dll", "amfrt64", "amfrt64", "native", "system32"))
 
@@ -225,7 +230,14 @@ must = {
                                                   b"NEUTRON_VKD3D_LINEAR_ALIAS_FLAG"],      # 0005, 11.10-215
     "nvidia-libs/x86_64-unix/nvcuda.dll": [b"NEUTRON_CUDA_PLAYBACK_EXPERIMENT",
                                            b"NEUTRON_CUDA_D3D_INTEROP",                # 0002, 11.10-122
-                                           b"NEUTRON_CUDA_D3D_ANY_ADAPTER"],           # 0003, 11.10-187
+                                           b"NEUTRON_CUDA_D3D_ANY_ADAPTER",            # 0003, 11.10-187
+                                           b"NEUTRON_CUDA_SEM_FORGET",                 # 0004 (VEGAS Pro 2027 clip import)
+                                           b"NEUTRON_CUDA_D3D11_TWIN",                 # 0005 (VEGAS Pro 2027 NVDEC: shared twin)
+                                           b"NEUTRON_CUDA_ARRAY_FORMAT",               # 0005
+                                           b"NEUTRON_CUDA_UNMAP_SYNC"],                # 0005
+    # patches/nvenc 0001 (VEGAS Pro 2027 NVENC): D3D11 sessions over CUDA, input formats, async caps.
+    "nvidia-libs/x86_64-unix/nvencodeapi64.dll": [b"NEUTRON_NVENC_D3D11", b"NEUTRON_NVENC_INPUT_FORMATS",
+                                                  b"NEUTRON_NVENC_ASYNC_CAPS"],
     # SveSop's additions (patches/dxvk-nvapi), absent from plain v0.9.2.
     "nvapi/x86_64-windows/nvapi64.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],
     "nvapi/i386-windows/nvapi.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],

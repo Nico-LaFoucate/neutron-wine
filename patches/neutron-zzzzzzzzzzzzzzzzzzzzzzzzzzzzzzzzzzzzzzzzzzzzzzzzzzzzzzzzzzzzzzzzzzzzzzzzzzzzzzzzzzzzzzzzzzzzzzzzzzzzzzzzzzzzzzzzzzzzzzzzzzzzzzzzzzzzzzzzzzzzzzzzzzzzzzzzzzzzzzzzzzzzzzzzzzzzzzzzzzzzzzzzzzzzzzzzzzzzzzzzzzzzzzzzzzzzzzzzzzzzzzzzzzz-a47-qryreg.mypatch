@@ -1,0 +1,283 @@
+From: Neutron lab (agent resolve) 2026-11-19
+Subject: win32u: answer D3DKMTQueryAdapterInfo(KMTQAITYPE_QUERYREGISTRY); write the display adapter's ProviderName
+
+What he saw: DaVinci Resolve 21.2 (Windows, free) starts with "No Supporting GPUs Found" on the RTX 5070; its GPU detection
+reports "NVIDIA GPU Driver: 620.70, supports CUDA -1.-1" and "Failed to find provider information of device 'NVIDIA GeForce
+RTX 5070': provider '' driver ''" (lab, 11.10-216; his app-list item C550).
+
+Mechanism 1 (CUDA): Resolve ships NVIDIA's own CUDA loader as nvcuda.dll in its program folder, so it loads before our
+system32 nvcuda bridge. The loader asks D3DKMTQueryAdapterInfo(KMTQAITYPE_QUERYREGISTRY, D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH)
+for the display driver's image path, takes its folder (the driver package in the driver store) and loads nvcuda64.dll from
+it. win32u returned STATUS_NOT_IMPLEMENTED ("type 48 not handled"); the loader then reported no CUDA device (100).
+Windows: QUERYREGISTRY (WDDM 2.4+) answers from the adapter's registry key and its driver package; NVIDIA's package holds
+nvcuda64.dll, System32\nvcuda.dll is itself only a loader.
+Fix: ADAPTERKEY reads the adapter's Control\Class\{4d36e968-...}\NNNN key (value type checked, BUFFER_OVERFLOW with the
+needed size); DRIVERSTOREPATH / DRIVERIMAGEPATH name C:\windows\System32\DriverStore\FileRepository\<vendor package>
+(\SystemRoot\... unless TranslatePath), plus the vendor's kernel driver file for the image path; SERVICEKEY: Status FAIL.
+The runtime stages the NVIDIA CUDA bridge there as nvcuda64.dll (external/build-external.sh natives row, separate diff).
+Mechanism 2 (provider): Windows' display class key carries the driver package's "ProviderName" (the same name as
+DEVPKEY_Device_DriverProvider, which Wine already writes). Resolve's GPUDetect reads it via Control\Video\{VideoID}\0000.
+
+Not covered: Resolve still stops at "No Supporting GPUs Found" after both fixes (its board manager finds no supported kind
+for the display GPU; open, see team/resolve/NOTES.md). GPUDetect's second value, Control\Video\{VideoID}\Video "Driver",
+is not written (unknown content; Windows probe pending). The driver-store folder name is fixed per vendor and only the
+NVIDIA package has files in it. AMD/Intel loaders that use QUERYREGISTRY get answers but no DLLs (as before: nothing).
+
+Kill switches: NEUTRON_D3DKMT_QUERYREGISTRY=0 (type 48 not handled, as before), NEUTRON_GPU_PROVIDER_NAME=0.
+
+Lab evidence (runtime 11.10-216rs = 216 + this win32u.so; prefix = Prg1 copy, provision on 216rs with the natives row):
+- Resolve, fresh copy per run (tools/ab.sh, logs/ab.txt): fix a1, a2 "supports CUDA 13.5", "defaulting to CUDA",
+  provider 'NVIDIA'; NEUTRON_D3DKMT_QUERYREGISTRY=0 k1, k2 "supports CUDA -1.-1", "defaulting to OpenCL";
+  NEUTRON_GPU_PROVIDER_NAME=0 p1, p2 "provider ''". Stock 216: -1.-1 and provider '' (r1, r2, r5; 215vk r4 the same).
+- probe/cuprobe.exe on Resolve's nvcuda.dll: fix 2/2 cuInit 0 + RTX 5070, kill 2/2 cuInit 100 (CUDA_ERROR_NO_DEVICE).
+- probe/gpureg.exe (also the Windows reference probe): ADAPTERKEY ProviderName -> "NVIDIA", DRIVERSTOREPATH and
+  DRIVERIMAGEPATH -> the folder / nvlddmkm.sys, n=2; kill -> c0000002 for all three.
+
+--- a/include/ddk/d3dkmthk.h
++++ b/include/ddk/d3dkmthk.h
+@@ -288,6 +288,55 @@
+     UINT                    PrivateDriverDataSize;
+ } D3DKMT_QUERYADAPTERINFO;
+ 
++typedef enum _D3DDDI_QUERYREGISTRY_TYPE
++{
++    D3DDDI_QUERYREGISTRY_SERVICEKEY      = 0,
++    D3DDDI_QUERYREGISTRY_ADAPTERKEY      = 1,
++    D3DDDI_QUERYREGISTRY_DRIVERSTOREPATH = 2,
++    D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH = 3,
++    D3DDDI_QUERYREGISTRY_MAX,
++} D3DDDI_QUERYREGISTRY_TYPE;
++
++typedef struct _D3DDDI_QUERYREGISTRY_FLAGS
++{
++    union
++    {
++        struct
++        {
++            UINT TranslatePath : 1;
++            UINT MutableValue  : 1;
++            UINT Reserved      : 30;
++        };
++        UINT Value;
++    };
++} D3DDDI_QUERYREGISTRY_FLAGS;
++
++typedef enum _D3DDDI_QUERYREGISTRY_STATUS
++{
++    D3DDDI_QUERYREGISTRY_STATUS_SUCCESS         = 0,
++    D3DDDI_QUERYREGISTRY_STATUS_BUFFER_OVERFLOW = 1,
++    D3DDDI_QUERYREGISTRY_STATUS_FAIL            = 2,
++    D3DDDI_QUERYREGISTRY_STATUS_MAX,
++} D3DDDI_QUERYREGISTRY_STATUS;
++
++typedef struct _D3DDDI_QUERYREGISTRY_INFO
++{
++    D3DDDI_QUERYREGISTRY_TYPE   QueryType;
++    D3DDDI_QUERYREGISTRY_FLAGS  QueryFlags;
++    WCHAR                       ValueName[MAX_PATH];
++    ULONG                       ValueType;
++    ULONG                       PhysicalAdapterIndex;
++    ULONG                       OutputValueSize;
++    D3DDDI_QUERYREGISTRY_STATUS Status;
++    union
++    {
++        DWORD  OutputDword;
++        UINT64 OutputQword;
++        WCHAR  OutputString[1];
++        BYTE   OutputBinary[1];
++    };
++} D3DDDI_QUERYREGISTRY_INFO;
++
+ typedef enum _D3DKMT_QUERYRESULT_PREEMPTION_ATTEMPT_RESULT
+ {
+     D3DKMT_PreemptionAttempt                               = 0,
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -166,6 +166,7 @@
+ {
+     struct d3dkmt_object obj;
+     struct vulkan_physical_device *physical_device;
++    LUID luid; /* NEUTRON: which GPU, for KMTQAITYPE_QUERYREGISTRY */
+ };
+ 
+ struct d3dkmt_device
+@@ -623,6 +624,7 @@
+     if (!(instance = get_d3dkmt_vulkan_instance())) WARN( "Vulkan is unavailable.\n" );
+     else adapter->physical_device = get_vulkan_physical_device( instance, &desc->AdapterLuid );
+     if (!adapter->physical_device) WARN( "Failed to find Vulkan physical device\n" );
++    adapter->luid = desc->AdapterLuid;
+ 
+     desc->hAdapter = adapter->obj.local;
+     return STATUS_SUCCESS;
+@@ -710,6 +712,26 @@
+         *value = KMT_DRIVERVERSION_WDDM_3_1;
+         return STATUS_SUCCESS;
+     }
++    case KMTQAITYPE_QUERYREGISTRY:
++    {
++        /* NEUTRON: Windows answers this from the adapter's registry keys and its driver package (WDDM 2.4+). NVIDIA's
++         * CUDA loader (nvcuda.dll as DaVinci Resolve ships it in its own folder) asks it for the driver store path and
++         * loads the CUDA driver from there; without an answer it reports no CUDA device. Kill switch:
++         * NEUTRON_D3DKMT_QUERYREGISTRY=0 (not handled, as before). */
++        struct d3dkmt_adapter *adapter;
++        const char *env = getenv( "NEUTRON_D3DKMT_QUERYREGISTRY" );
++        LUID luid;
++
++        if (env && env[0] == '0')
++        {
++            FIXME( "type %d not handled.\n", desc->Type );
++            return STATUS_NOT_IMPLEMENTED;
++        }
++        if (desc->PrivateDriverDataSize < sizeof(D3DDDI_QUERYREGISTRY_INFO)) return STATUS_INVALID_PARAMETER;
++        if (!(adapter = get_d3dkmt_object( desc->hAdapter, D3DKMT_ADAPTER ))) return STATUS_INVALID_PARAMETER;
++        luid = adapter->luid;
++        return d3dkmt_query_registry( &luid, desc->pPrivateDriverData, desc->PrivateDriverDataSize );
++    }
+     default:
+     {
+         FIXME( "type %d not handled.\n", desc->Type );
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1639,6 +1639,16 @@
+     set_reg_value( hkey, memory_sizeW, REG_DWORD, &value, sizeof(value) );
+ 
+     set_reg_ascii_value( hkey, "DriverVersion", driver_version );
++    /* NEUTRON: the driver package's provider, as the INF writes it on Windows ("NVIDIA", "Advanced Micro Devices,
++     * Inc.", "Intel Corporation"); the same name as DEVPKEY_Device_DriverProvider above. DaVinci Resolve's GPUDetect
++     * reads it through Control\Video\{VideoID}\0000 (a link to this key) and logs "Failed to find provider
++     * information" without it. Kill switch NEUTRON_GPU_PROVIDER_NAME=0. */
++    {
++        const char *provider_env = getenv( "NEUTRON_GPU_PROVIDER_NAME" );
++        const char *provider = driver_vendor_to_name( pci->vendor );
++        if (!(provider_env && provider_env[0] == '0') && provider[0])
++            set_reg_ascii_value( hkey, "ProviderName", provider );
++    }
+     NtClose( hkey );
+ 
+ 
+@@ -8620,6 +8630,115 @@
+     return status;
+ }
+ 
++/* NEUTRON: copy a value into a D3DDDI_QUERYREGISTRY_INFO's output, as Windows does: OutputValueSize is the bytes written,
++ * or the bytes needed with STATUS_BUFFER_OVERFLOW when the caller's buffer is too small. */
++static void query_registry_output( D3DDDI_QUERYREGISTRY_INFO *info, UINT size, const void *data, ULONG data_size )
++{
++    ULONG room = size - offsetof( D3DDDI_QUERYREGISTRY_INFO, OutputDword );
++
++    info->OutputValueSize = data_size;
++    if (data_size > room)
++    {
++        info->Status = D3DDDI_QUERYREGISTRY_STATUS_BUFFER_OVERFLOW;
++        return;
++    }
++    memcpy( info->OutputBinary, data, data_size );
++    info->Status = D3DDDI_QUERYREGISTRY_STATUS_SUCCESS;
++}
++
++/* NEUTRON: KMTQAITYPE_QUERYREGISTRY (WDDM 2.4+) for the adapter with this LUID. ADAPTERKEY reads a value from the
++ * adapter's driver key (Control\Class\{4d36e968-...}\NNNN, which the GPU's Enum key names as its "Driver"), the key
++ * a display driver's INF writes its user-mode values into; DRIVERSTOREPATH is the folder of the adapter's driver
++ * package, from which loaders such as NVIDIA's nvcuda.dll load the vendor's user-mode driver. Wine has no driver
++ * packages: the path is C:\windows\System32\DriverStore\FileRepository\<the adapter key's "InfSection" or the
++ * vendor's package name>, and `neutron prefix provision` stages the vendor DLLs there. SERVICEKEY and
++ * DRIVERIMAGEPATH (the kernel driver) have nothing behind them under Wine: Status FAIL. */
++NTSTATUS d3dkmt_query_registry( const LUID *luid, D3DDDI_QUERYREGISTRY_INFO *info, UINT size )
++{
++    char buffer[4096];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    WCHAR pathW[MAX_PATH];
++    unsigned int index = 0, vendor = 0, found = 0;
++    const char *tmp;
++    struct gpu *gpu;
++    HKEY hkey;
++
++    info->Status = D3DDDI_QUERYREGISTRY_STATUS_FAIL;
++    info->OutputValueSize = 0;
++
++    if (!lock_display_devices( FALSE )) return STATUS_UNSUCCESSFUL;
++    LIST_FOR_EACH_ENTRY( gpu, &gpus, struct gpu, entry )
++    {
++        if (gpu->luid.LowPart != luid->LowPart || gpu->luid.HighPart != luid->HighPart) continue;
++        index = gpu->index;
++        if ((tmp = strstr( gpu->path, "VEN_" ))) vendor = strtoul( tmp + 4, NULL, 16 );
++        found = 1;
++        break;
++    }
++    unlock_display_devices();
++
++    ERR( "neutron-qreg: type %u flags %#x name %s valuetype %u physidx %u size %u found %u index %u vendor %04x\n",
++         info->QueryType, info->QueryFlags.Value, debugstr_wn( info->ValueName, MAX_PATH ), info->ValueType,
++         info->PhysicalAdapterIndex, size, found, index, vendor );
++    if (!found || info->PhysicalAdapterIndex) return STATUS_SUCCESS;
++
++    switch (info->QueryType)
++    {
++    case D3DDDI_QUERYREGISTRY_ADAPTERKEY:
++    {
++        UNICODE_STRING nameW;
++        ULONG len, ret_size;
++        NTSTATUS status;
++
++        for (len = 0; len < MAX_PATH && info->ValueName[len]; len++) ;
++        if (len == MAX_PATH) return STATUS_INVALID_PARAMETER;
++        /* full path: control_key is only opened in a process that (re)built the display devices */
++        snprintf( buffer, sizeof(buffer), "%s\\Class\\%s\\%04X", control_keyA, guid_devclass_displayA, index );
++        if (!(hkey = reg_open_ascii_key( NULL, buffer ))) return STATUS_SUCCESS;
++        nameW.Buffer = info->ValueName;
++        nameW.Length = nameW.MaximumLength = len * sizeof(WCHAR);
++        status = NtQueryValueKey( hkey, &nameW, KeyValuePartialInformation, value, sizeof(buffer), &ret_size );
++        NtClose( hkey );
++        if (status)
++        {
++            ERR( "neutron-qreg: %s not in the adapter key (%#x)\n", debugstr_wn( info->ValueName, len ), (int)status );
++            return STATUS_SUCCESS;
++        }
++        if (value->Type != info->ValueType && !(info->ValueType == REG_SZ && value->Type == REG_EXPAND_SZ))
++        {
++            ERR( "neutron-qreg: %s has type %u, asked %u\n", debugstr_wn( info->ValueName, len ), (int)value->Type,
++                 (int)info->ValueType );
++            return STATUS_SUCCESS;
++        }
++        query_registry_output( info, size, value->Data, value->DataLength );
++        break;
++    }
++    case D3DDDI_QUERYREGISTRY_DRIVERSTOREPATH:
++    case D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH:
++    {
++        /* the folder the vendor's user-mode DLLs are staged in (and, for DRIVERIMAGEPATH, the kernel driver's file in
++         * it, as a display driver package installs it), as a Win32 path when TranslatePath is set, \SystemRoot\...
++         * otherwise, as the kernel names it */
++        const char *package = vendor == 0x10de ? "nv_dispi.inf_amd64" : vendor == 0x1002 ? "u0_amd.inf_amd64" :
++                              vendor == 0x8086 ? "iigd_dch.inf_amd64" : NULL;
++        const char *kmd = vendor == 0x10de ? "\\nvlddmkm.sys" : vendor == 0x1002 ? "\\amdkmdag.sys" : "\\igdkmdn64.sys";
++        ULONG len;
++
++        if (!package) return STATUS_SUCCESS;
++        snprintf( buffer, sizeof(buffer), "%s\\System32\\DriverStore\\FileRepository\\%s%s",
++                  info->QueryFlags.TranslatePath ? "C:\\windows" : "\\SystemRoot", package,
++                  info->QueryType == D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH ? kmd : "" );
++        len = asciiz_to_unicode( pathW, buffer ); /* bytes, with the terminating NUL */
++        query_registry_output( info, size, pathW, len );
++        ERR( "neutron-qreg: driver store %s status %u\n", debugstr_w( pathW ), info->Status );
++        break;
++    }
++    default:
++        break;
++    }
++    return STATUS_SUCCESS;
++}
++
+ /******************************************************************************
+  *           NtGdiDdDDIOpenAdapterFromDeviceName    (win32u.@)
+  */
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -192,6 +192,7 @@
+ extern HMONITOR get_window_monitor_override( HWND hwnd );
+ extern UINT monitor_dpi_from_handle( HMONITOR handle, UINT *raw_dpi );
+ extern HMONITOR monitor_handle_from_raw_dpi( UINT want_raw );
++extern NTSTATUS d3dkmt_query_registry( const LUID *luid, D3DDDI_QUERYREGISTRY_INFO *info, UINT size );
+ extern RECT get_primary_monitor_rect( UINT dpi );
+ extern DWORD get_process_layout(void);
+ extern COLORREF get_sys_color( int index );

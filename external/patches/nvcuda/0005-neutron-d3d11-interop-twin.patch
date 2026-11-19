@@ -1,0 +1,403 @@
+From: Neutron lab (vgpu4, on vgpu2's interop work)
+Subject: [PATCH] nvcuda: D3D11 interop for any texture through a shared twin (VEGAS Pro 2027 NVDEC), array formats, map flags, unmap order
+
+Supersedes vgpu2/nvcuda-d3d11-interop.mypatch (apply after vgpu/nvcuda-sem-forget.mypatch). Goes with
+vgpu4/dxvk-allocinfo.mypatch; vgpu2/dxvk-export-on-interop.mypatch is DROPPED.
+
+What he saw: VEGAS Pro 2027 decodes H.264/HEVC on the CPU although "Hardware Decoder: NVIDIA" is selected.
+
+Mechanism: VEGAS's NVDEC reader (dp4.dec.video.nvidia) registers plain D3D11 planes with cuGraphicsD3D11RegisterResource
+(1920x1080 R8_UNORM + 960x540 R8G8_UNORM, bind SHADER_RESOURCE, MiscFlags 0) and copies each decoded frame into them.
+Linux CUDA can only reach Vulkan memory that was allocated exportable, and DXVK allocates that only for textures
+created shared: CreateSharedHandle failed, registration failed, VEGAS fell back to the CPU.
+
+Windows: CUDA and D3D11 are one driver; any texture of the device registers, and no other texture changes.
+
+Fix: a texture that was not created SHARED_NTHANDLE gets a shared TWIN at registration (same size and format, MiscFlags
+SHARED | SHARED_NTHANDLE, created on the texture's own device); CUDA imports the twin's memory. cuGraphicsMapResources
+copies the texture into the twin and waits for that copy (skipped for write-discard); cuGraphicsUnmapResources finishes
+the CUDA work on the stream and copies the twin back (skipped for read-only), so D3D11 sees CUDA's writes in the
+application's own texture. Map flags are tracked from Register / SetMapFlags(_v2) (vgpu2: SetMapFlags on our objects is
+accepted, as Windows does). D3D11 multithread protection is turned on (logged once) if the application left it off,
+because the copies run on the immediate context from the mapping thread. Also from vgpu2: CUarray format/channels from
+the DXGI format (NEUTRON_CUDA_ARRAY_FORMAT=0), unmap synchronizes the stream (NEUTRON_CUDA_UNMAP_SYNC=0, not for twins).
+Replaces the 11-18 design ("export mode 2": nvcuda set NEUTRON_DXVK_EXPORT_TEXTURES=2 at the first D3D11 interop call,
+making every later texture of the process exportable). Premiere calls cuD3D11GetDevice at startup, so mode 2 was on in
+every Premiere session and cost ~250 MiB GPU memory after an export while Premiere never registers a texture.
+
+Not covered: textures with mips, arrays or MSAA (logged, registration fails as before); two extra GPU copies per
+map/unmap of a registered non-shared texture (VEGAS: two 1080p planes per decoded frame).
+
+Lab evidence (desk vgpu3, VEGAS Pro 2027 on fresh px215 reflinks, lab 5 s H.264 clip on the timeline, 20 s playback from
+the clip start, +nvcuvid; Premiere 2026 nv49 project, CUDA renderer, NVENC H.264 export; nvidia-smi per process):
+- runtime 11.10-215vn = 215vk + this nvcuda + vgpu4 DXVK (mode 2 gone). VEGAS twin n2: 12 registrations, all through the
+  twin (6x 1920x1080 R8, 6x 960x540 R8G8), 150 cuvidDecodePicture (the whole clip), dmon dec>0, 0 wait timeouts, seh 0, no
+  Problem Report; Video Preview shows the decoded frames during playback (same picture as mode 2 k2 and CPU nk2).
+  Kill NEUTRON_CUDA_D3D11_TWIN=0 nk1, nk2: 8 CreateSharedHandle failures, 0 registered, 0 decodes (CPU) 2/2.
+  Mode-2 build 215vk k2: 150 decodes. [n3/nk3/k3 = second fixed-harness pair: see vgpu4/twin-ab.txt]
+- Premiere GPU memory (Premiere.exe, play / after export, MiB): 215 1079/1141, 1067/1125, 1066/1128; mode 2 (215vk)
+  1101/1386, 1103/1386; 215vk + NEUTRON_CUDA_EXPORT_ON_INTEROP=0 1079/1141, 1065/1133; twin (215vn) 1074/1136, 1067/1129.
+  Premiere never registers (registered 0 everywhere); exports valid in all arms.
+Kill switches: NEUTRON_CUDA_D3D11_TWIN=0, NEUTRON_CUDA_ARRAY_FORMAT=0, NEUTRON_CUDA_UNMAP_SYNC=0.
+---
+--- a/dlls/nvcuda/nvcuda.c
++++ b/dlls/nvcuda/nvcuda.c
+@@ -41,6 +41,7 @@
+ #include "initguid.h"   /* NEUTRON: instantiate IID_ID3D11Texture2D / IID_IDXGIResource1 here */
+ #include "d3d9.h"
+ #include "d3d11.h"
++#include "d3d11_4.h"  /* NEUTRON: ID3D11Multithread for the shared-twin copies */
+ #include "dxgi1_2.h"
+ #include <unistd.h>
+ 
+@@ -54,8 +55,17 @@
+     CUmipmappedArray mipmap;
+     unsigned int width, height;
+     int fd;
++    /* NEUTRON shared twin (see wine_cuGraphicsD3D11RegisterResource): set when the application's texture was not
++     * created shared. CUDA then works on twin; map copies orig -> twin, unmap copies twin -> orig. */
++    ID3D11Texture2D *orig, *twin;
++    ID3D11DeviceContext *ctx;
++    ID3D11Multithread *mt;
++    ID3D11Query *query;
++    unsigned int flags;         /* CU_GRAPHICS_MAP_RESOURCE_FLAGS_*: 1 read-only, 2 write-discard */
+ };
+ 
++static void neutron_twin_copy(struct neutron_gfx_resource *r, BOOL to_twin);
++
+ static struct list neutron_gfx_list = LIST_INIT( neutron_gfx_list );
+ static pthread_mutex_t neutron_gfx_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+@@ -2124,8 +2134,18 @@
+ 
+     /* NEUTRON: our D3D11-interop resources are already resident external memory -- there is
+      * nothing to map or unmap. Only hand the driver handles it actually owns. */
+-    for (i = 0; i < count; i++)
+-        if (neutron_gfx_find(resources[i])) return CUDA_SUCCESS;
++    {
++        struct neutron_gfx_resource *r;
++        BOOL ours = FALSE;
++        for (i = 0; i < count; i++)
++            if ((r = neutron_gfx_find(resources[i])))
++            {
++                ours = TRUE;
++                /* NEUTRON shared twin: CUDA must see the texture's current contents (not for write-discard) */
++                if (r->twin && !(r->flags & 2)) neutron_twin_copy(r, TRUE);
++            }
++        if (ours) return CUDA_SUCCESS;
++    }
+ 
+     return pcuGraphicsMapResources(count, resources, hStream);
+ }
+@@ -2151,6 +2171,13 @@
+ CUresult WINAPI wine_cuGraphicsResourceSetMapFlags(CUgraphicsResource resource, unsigned int flags)
+ {
+     TRACE("(%p, %u)\n", resource, flags);
++    /* NEUTRON: our D3D11-interop resources are not the driver's handles: the map flags (read-only / write-discard)
++     * are hints that change nothing for plain external memory, so accept them as Windows does. Passing our pointer
++     * to the driver failed, and VEGAS's NVDEC reader gave up on hardware decoding. */
++    {
++        struct neutron_gfx_resource *r;
++        if ((r = neutron_gfx_find(resource))) { r->flags = flags; return CUDA_SUCCESS; }
++    }
+     return pcuGraphicsResourceSetMapFlags(resource, flags);
+ }
+ 
+@@ -2177,8 +2204,27 @@
+ 
+     TRACE("(%u, %p, %p)\n", count, resources, hStream);
+ 
+-    for (i = 0; i < count; i++)
+-        if (neutron_gfx_find(resources[i])) return CUDA_SUCCESS;
++    /* NEUTRON: on Windows unmapping orders the CUDA work issued on hStream before any D3D11 work issued after it. Our
++     * resources are plain external memory DXVK knows nothing about, so finish that work here before D3D11 reads the
++     * texture (VEGAS copies each decoded frame into its planes and then draws them). */
++    {
++        struct neutron_gfx_resource *r;
++        BOOL ours = FALSE, synced = FALSE;
++        CUresult ret = CUDA_SUCCESS;
++        static int sync = -1;
++        char ev[4];
++
++        if (sync < 0) sync = !(GetEnvironmentVariableA("NEUTRON_CUDA_UNMAP_SYNC", ev, sizeof(ev)) && ev[0] == '0');
++        for (i = 0; i < count; i++)
++            if ((r = neutron_gfx_find(resources[i])))
++            {
++                ours = TRUE;
++                /* NEUTRON_CUDA_UNMAP_SYNC=0: old no-op -- except for a twin, whose copy-back must follow CUDA's work */
++                if (!synced && (sync || r->twin)) { ret = pcuStreamSynchronize(hStream); synced = TRUE; }
++                if (r->twin && !(r->flags & 1)) neutron_twin_copy(r, FALSE);
++            }
++        if (ours) return ret;
++    }
+ 
+     return pcuGraphicsUnmapResources(count, resources, hStream);
+ }
+@@ -2198,6 +2244,11 @@
+         if (res->ext_mem) pcuDestroyExternalMemory(res->ext_mem);
+         else if (res->mipmap) pcuMipmappedArrayDestroy(res->mipmap);
+         if (res->fd >= 0) close(res->fd);
++        if (res->query) ID3D11Query_Release(res->query);
++        if (res->mt) ID3D11Multithread_Release(res->mt);
++        if (res->ctx) ID3D11DeviceContext_Release(res->ctx);
++        if (res->twin) ID3D11Texture2D_Release(res->twin);
++        if (res->orig) ID3D11Texture2D_Release(res->orig);
+         free(res);
+         return CUDA_SUCCESS;
+     }
+@@ -3709,6 +3760,13 @@
+ CUresult WINAPI wine_cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource, unsigned int flags)
+ {
+     TRACE("(%p, %u)\n", resource, flags);
++    /* NEUTRON: our D3D11-interop resources are not the driver's handles: the map flags (read-only / write-discard)
++     * are hints that change nothing for plain external memory, so accept them as Windows does. Passing our pointer
++     * to the driver failed, and VEGAS's NVDEC reader gave up on hardware decoding. */
++    {
++        struct neutron_gfx_resource *r;
++        if ((r = neutron_gfx_find(resource))) { r->flags = flags; return CUDA_SUCCESS; }
++    }
+     return pcuGraphicsResourceSetMapFlags_v2(resource, flags);
+ }
+ 
+@@ -7046,6 +7104,38 @@
+     return e && *e == '1';
+ }
+ 
++
++/* CUarray format and channel count for a D3D11 texture format (what CUDA's own D3D11 interop maps it to). */
++static BOOL neutron_dxgi_array_format(DXGI_FORMAT fmt, unsigned int *format, unsigned int *channels)
++{
++    switch (fmt)
++    {
++    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_A8_UNORM:
++        *format = 0x01; *channels = 1; return TRUE;                       /* CU_AD_FORMAT_UNSIGNED_INT8 */
++    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT:
++        *format = 0x01; *channels = 2; return TRUE;
++    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_UINT:
++    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++        *format = 0x01; *channels = 4; return TRUE;
++    case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT:
++        *format = 0x02; *channels = 1; return TRUE;                       /* CU_AD_FORMAT_UNSIGNED_INT16 */
++    case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
++        *format = 0x02; *channels = 2; return TRUE;
++    case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
++        *format = 0x02; *channels = 4; return TRUE;
++    case DXGI_FORMAT_R16_FLOAT: *format = 0x10; *channels = 1; return TRUE;  /* CU_AD_FORMAT_HALF */
++    case DXGI_FORMAT_R16G16_FLOAT: *format = 0x10; *channels = 2; return TRUE;
++    case DXGI_FORMAT_R16G16B16A16_FLOAT: *format = 0x10; *channels = 4; return TRUE;
++    case DXGI_FORMAT_R32_FLOAT: *format = 0x20; *channels = 1; return TRUE;  /* CU_AD_FORMAT_FLOAT */
++    case DXGI_FORMAT_R32G32_FLOAT: *format = 0x20; *channels = 2; return TRUE;
++    case DXGI_FORMAT_R32G32B32A32_FLOAT: *format = 0x20; *channels = 4; return TRUE;
++    case DXGI_FORMAT_R32_UINT: *format = 0x03; *channels = 1; return TRUE;   /* CU_AD_FORMAT_UNSIGNED_INT32 */
++    case DXGI_FORMAT_R10G10B10A2_UNORM: *format = 0x03; *channels = 1; return TRUE;
++    default: return FALSE;
++    }
++}
++
+ CUresult WINAPI wine_cuD3D11GetDevice(CUdevice *pCudaDevice, IDXGIAdapter *pAdapter)
+ {
+     unsigned int count;
+@@ -7142,6 +7232,94 @@
+ static const GUID NEUTRON_ALLOC_INFO_GUID =
+     {0x6e657574,0x726f,0x6e01,{0xa1,0x00,0x00,0x00,0x00,0x00,0x00,0x01}};
+ 
++/* NEUTRON 2026-11-19 (VEGAS Pro 2027 NVDEC): on Windows cuGraphicsD3D11RegisterResource takes ANY texture of the
++ * device, because CUDA and D3D11 are one driver describing one allocation. Under DXVK only memory allocated exportable
++ * can reach CUDA, and VEGAS's NVDEC reader registers plain shader-resource planes (1920x1080 R8_UNORM + R8G8, MiscFlags
++ * 0). Instead of making every texture of the process exportable up front (the 11-18 "export mode 2", which also hit
++ * Premiere: +~250 MiB GPU memory in every session, nothing ever registered), a texture that was not created shared gets
++ * a shared TWIN of the same size and format at registration; CUDA maps the twin's memory. Mapping copies the texture
++ * into the twin (skipped for write-discard) and waits for the copy; unmapping finishes the CUDA work on the stream and
++ * copies the twin back (skipped for read-only), so D3D11 sees CUDA's writes in the application's own texture, as on
++ * Windows. Only registered textures pay: two GPU copies per map/unmap. Kill switch NEUTRON_CUDA_D3D11_TWIN=0 (a
++ * non-shared texture fails to register again). */
++static int neutron_twin_enabled(void)
++{
++    static int on = -1;
++    char ev[4];
++    if (on < 0) on = !(GetEnvironmentVariableA("NEUTRON_CUDA_D3D11_TWIN", ev, sizeof(ev)) && ev[0] == '0');
++    return on;
++}
++
++static ID3D11Texture2D *neutron_twin_create(ID3D11Texture2D *tex, const D3D11_TEXTURE2D_DESC *src,
++                                            ID3D11DeviceContext **ctx_out, ID3D11Multithread **mt_out, ID3D11Query **query_out)
++{
++    D3D11_TEXTURE2D_DESC d = *src;
++    D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
++    ID3D11Device *dev = NULL;
++    ID3D11Texture2D *twin = NULL;
++    ID3D11DeviceContext *ctx = NULL;
++    ID3D11Multithread *mt = NULL;
++    ID3D11Query *query = NULL;
++    HRESULT hr;
++
++    if (src->MipLevels != 1 || src->ArraySize != 1 || src->SampleDesc.Count != 1)
++    {
++        ERR("neutron-d3d11interop: no twin for %ux%u mips=%u array=%u samples=%u\n", src->Width, src->Height,
++            src->MipLevels, src->ArraySize, src->SampleDesc.Count);
++        return NULL;
++    }
++    d.Usage = D3D11_USAGE_DEFAULT;
++    d.CPUAccessFlags = 0;
++    d.BindFlags &= D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
++    if (!d.BindFlags) d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++    ID3D11Texture2D_GetDevice(tex, &dev);
++    if (FAILED(hr = ID3D11Device_CreateTexture2D(dev, &d, NULL, &twin)))
++    {
++        ERR("neutron-d3d11interop: shared twin %ux%u fmt=%u bind=%#x not created (hr %#lx)\n", d.Width, d.Height,
++            d.Format, d.BindFlags, hr);
++        ID3D11Device_Release(dev);
++        return NULL;
++    }
++    ID3D11Device_GetImmediateContext(dev, &ctx);
++    if (FAILED(ID3D11Device_CreateQuery(dev, &qd, &query))) query = NULL;
++    /* The copies run on the immediate context from whatever thread maps (VEGAS: its decode thread), so the device
++     * must serialize its context: turn D3D11 multithread protection on if the application left it off. */
++    if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11Multithread, (void **)&mt))
++        && !ID3D11Multithread_GetMultithreadProtected(mt))
++    {
++        ID3D11Multithread_SetMultithreadProtected(mt, TRUE);
++        ERR("neutron-d3d11interop: D3D11 multithread protection turned on for the shared-twin copies\n");
++    }
++    ID3D11Device_Release(dev);
++    *ctx_out = ctx; *mt_out = mt; *query_out = query;
++    return twin;
++}
++
++/* to_twin: copy the application's texture into the twin and wait until the GPU finished it (CUDA reads right after). */
++static void neutron_twin_copy(struct neutron_gfx_resource *r, BOOL to_twin)
++{
++    ULONGLONG start;
++    BOOL done = FALSE;
++    unsigned int n = 0;
++
++    if (r->mt) ID3D11Multithread_Enter(r->mt);
++    ID3D11DeviceContext_CopyResource(r->ctx, (ID3D11Resource *)(to_twin ? r->twin : r->orig),
++                                     (ID3D11Resource *)(to_twin ? r->orig : r->twin));
++    if (to_twin && r->query)
++    {
++        ID3D11DeviceContext_End(r->ctx, (ID3D11Asynchronous *)r->query);
++        start = GetTickCount64();
++        while (ID3D11DeviceContext_GetData(r->ctx, (ID3D11Asynchronous *)r->query, &done, sizeof(done), 0) != S_OK)
++        {
++            if (GetTickCount64() - start > 2000) { ERR("neutron-d3d11interop: twin copy wait timed out\n"); break; }
++            Sleep(++n > 64 ? 1 : 0);
++        }
++    }
++    else ID3D11DeviceContext_Flush(r->ctx);
++    if (r->mt) ID3D11Multithread_Leave(r->mt);
++}
++
+ CUresult WINAPI wine_cuGraphicsD3D11RegisterResource(CUgraphicsResource *pCudaResource, ID3D11Resource *pD3DResource, unsigned int Flags)
+ {
+     struct neutron_gfx_resource *res;
+@@ -7150,6 +7328,10 @@
+     D3D11_TEXTURE2D_DESC tex_desc;
+     ID3D11Texture2D *tex = NULL;
+     IDXGIResource1 *dxgi_res = NULL;
++    ID3D11Texture2D *twin = NULL, *exp_tex;
++    ID3D11DeviceContext *twin_ctx = NULL;
++    ID3D11Multithread *twin_mt = NULL;
++    ID3D11Query *twin_query = NULL;
+     HANDLE shared = NULL;
+     CUmipmappedArray mipmap;
+     void *ext_mem = NULL;
+@@ -7178,12 +7360,27 @@
+     }
+     /* Needs D3D11_RESOURCE_MISC_SHARED_NTHANDLE on the texture. If the app did not ask for a
+      * shared resource there is no exportable allocation and nothing we can do here. */
++    exp_tex = tex;
++    if (!(tex_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) && neutron_twin_enabled()
++        && (twin = neutron_twin_create(tex, &tex_desc, &twin_ctx, &twin_mt, &twin_query)))
++    {
++        /* NEUTRON: not created shared -> CUDA gets the shared twin's memory (see neutron_twin_create). */
++        IDXGIResource1_Release(dxgi_res);
++        dxgi_res = NULL;
++        exp_tex = twin;
++        if (FAILED(hr = ID3D11Texture2D_QueryInterface(twin, &IID_IDXGIResource1, (void **)&dxgi_res)))
++        {
++            ERR("neutron-d3d11interop: twin has no IDXGIResource1 (hr %#lx)\n", hr);
++            goto fail;
++        }
++    }
+     if (FAILED(hr = IDXGIResource1_CreateSharedHandle(dxgi_res, NULL,
+             DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &shared)))
+     {
+-        ERR("neutron-d3d11interop: CreateSharedHandle failed (hr %#lx) -- texture %ux%u misc=%#x "
+-            "is not shared/exportable, so its Vulkan memory cannot be handed to CUDA\n",
+-            hr, tex_desc.Width, tex_desc.Height, tex_desc.MiscFlags);
++        ERR("neutron-d3d11interop: CreateSharedHandle failed (hr %#lx) -- texture %ux%u fmt=%u misc=%#x bind=%#x "
++            "usage=%u cpu=%#x mips=%u array=%u flags=%#x is not shared/exportable, so its Vulkan memory cannot be "
++            "handed to CUDA\n", hr, tex_desc.Width, tex_desc.Height, tex_desc.Format, tex_desc.MiscFlags,
++            tex_desc.BindFlags, tex_desc.Usage, tex_desc.CPUAccessFlags, tex_desc.MipLevels, tex_desc.ArraySize, Flags);
+         goto fail;
+     }
+     /* Three ways to reach the host fd, best first.
+@@ -7225,7 +7422,7 @@
+         unsigned long long info[2] = {0, 0};
+         UINT info_size = sizeof(info);
+ 
+-        if (SUCCEEDED(ID3D11Texture2D_GetPrivateData(tex, &NEUTRON_ALLOC_INFO_GUID, &info_size, info))
++        if (SUCCEEDED(ID3D11Texture2D_GetPrivateData(exp_tex, &NEUTRON_ALLOC_INFO_GUID, &info_size, info))
+             && info_size == sizeof(info) && info[0])
+         {
+             alloc_size = info[0];
+@@ -7275,6 +7472,18 @@
+     mip.arrayDesc.Depth = 0;
+     mip.arrayDesc.Format = NEUTRON_CU_AD_FORMAT_UNSIGNED_INT8;
+     mip.arrayDesc.NumChannels = 4;
++    /* NEUTRON: the array has the texture's own element format (VEGAS: an R8 luma plane and an R8G8 chroma plane);
++     * 4 x 8 bit for every texture gave CUDA an array of the wrong shape. NEUTRON_CUDA_ARRAY_FORMAT=0: always 4 x 8 bit. */
++    {
++        unsigned int f, c;
++        char ev[4];
++        if (!(GetEnvironmentVariableA("NEUTRON_CUDA_ARRAY_FORMAT", ev, sizeof(ev)) && ev[0] == '0')
++            && neutron_dxgi_array_format(tex_desc.Format, &f, &c))
++        {
++            mip.arrayDesc.Format = f;
++            mip.arrayDesc.NumChannels = c;
++        }
++    }
+     mip.numLevels = 1;
+ 
+     /* Which array flags CUDA accepts depends on the Vulkan *usage* bits DXVK gave the image, and
+@@ -7356,6 +7565,18 @@
+     res->width = tex_desc.Width;
+     res->height = tex_desc.Height;
+     res->fd = -1;
++    res->flags = Flags;
++    if (twin)
++    {
++        res->orig = tex;   /* keeps the reference QueryInterface took */
++        res->twin = twin;
++        res->ctx = twin_ctx;
++        res->mt = twin_mt;
++        res->query = twin_query;
++        tex = NULL;
++        ERR("neutron-d3d11interop: %ux%u fmt=%u was not created shared: registered through a shared twin\n",
++            tex_desc.Width, tex_desc.Height, tex_desc.Format);
++    }
+     pthread_mutex_lock(&neutron_gfx_lock);
+     list_add_tail(&neutron_gfx_list, &res->entry);
+     pthread_mutex_unlock(&neutron_gfx_lock);
+@@ -7365,13 +7586,17 @@
+         tex_desc.Width, tex_desc.Height, res, Flags);
+ 
+     IDXGIResource1_Release(dxgi_res);
+-    ID3D11Texture2D_Release(tex);
++    if (tex) ID3D11Texture2D_Release(tex);
+     return CUDA_SUCCESS;
+ 
+ fail:
+     if (fd >= 0) close(fd);
+     if (shared) NtClose(shared);
+     if (dxgi_res) IDXGIResource1_Release(dxgi_res);
++    if (twin_query) ID3D11Query_Release(twin_query);
++    if (twin_mt) ID3D11Multithread_Release(twin_mt);
++    if (twin_ctx) ID3D11DeviceContext_Release(twin_ctx);
++    if (twin) ID3D11Texture2D_Release(twin);
+     if (tex) ID3D11Texture2D_Release(tex);
+     return CUDA_ERROR_UNKNOWN;
+ }

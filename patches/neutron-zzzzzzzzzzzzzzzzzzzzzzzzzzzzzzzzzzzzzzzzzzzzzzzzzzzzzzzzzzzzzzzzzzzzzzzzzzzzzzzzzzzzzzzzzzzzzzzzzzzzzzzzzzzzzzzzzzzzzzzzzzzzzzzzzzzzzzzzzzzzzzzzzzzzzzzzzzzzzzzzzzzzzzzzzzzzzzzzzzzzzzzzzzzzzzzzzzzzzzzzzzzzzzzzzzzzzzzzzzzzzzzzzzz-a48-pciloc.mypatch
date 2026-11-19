@@ -1,0 +1,275 @@
+From: Neutron lab (agent resolve2) 2026-11-19
+Subject: win32u, setupapi: report the GPU's real PCI location; write Control\Video\{VideoID}\Video
+
+APPLIES ON TOP OF team/resolve/d3dkmt-queryregistry.mypatch (same files; dry-run: fold216 wine-git + that patch + this one).
+
+What he saw: DaVinci Resolve 21.2 (free) "No Supporting GPUs Found" (app-list C550). This patch is NOT the fix for that
+(see hide-host-ocl-env.mypatch); it is Windows parity found on the way: Resolve's GPU detection logged "Failed to find
+provider information of device 'NVIDIA GeForce RTX 5070': provider 'NVIDIA' driver ''" twice and its EnumDisplayDevices
+detector found no GPU ("Win32: 0 detected"), and Wine reported the RTX 5070 on PCI bus 0 while CUDA/NVAPI say bus 1.
+
+Mechanism (gpudetect.dll, located by RE only): the Win32 detector takes EnumDisplayDevices' DeviceKey
+(...\Control\Video\{VideoID}\0000), reads ProviderName there and "Driver" from ...\{VideoID}\Video, then walks SetupAPI's
+display class devices for the one whose SPDRP_DRIVER equals that string and reads SPDRP_BUSNUMBER and SPDRP_ADDRESS
+(0x180048080); a failure drops the GPU. Wine had (1) no {VideoID}\Video key, (2) no SPDRP_BUSNUMBER / SPDRP_ADDRESS at all
+(the property map has no entry: both always returned FALSE), (3) DEVPKEY_Device_BusNumber = the GPU's index (0) and no
+DEVPKEY_Device_Address / LocationInformation. Its DirectX detector reads DEVPKEY BusNumber/Address by LUID (bus 0 here).
+
+Windows: Control\Video\{VideoID}\Video (his round-37 probe, RTX 5070, 32.0.15.9636): Service=nvlddmkm,
+DeviceDesc=@oem53.inf,...;NVIDIA GeForce RTX 5070, FeatureScore=207, Driver={4d36e968-e325-11ce-bfc1-08002be10318}\0000.
+SPDRP_BUSNUMBER / SPDRP_ADDRESS are PnP properties (CM_DRP_BUSNUMBER / CM_DRP_ADDRESS = DEVPKEY_Device_BusNumber /
+Address), REG_DWORD; Address = (device << 16) | function; LocationInformation "PCI bus B, device D, function F".
+
+Fix: win32u reads VK_EXT_pci_bus_info for each Vulkan GPU and writes DEVPKEY BusNumber (real bus), DEVPKEY Address and
+LocationInformation; it creates the volatile Video key with Driver (the same string as the device's "Driver" value, i.e.
+SPDRP_DRIVER), DeviceDesc (plain name) and, for NVIDIA, Service=nvlddmkm. setupapi answers SPDRP_BUSNUMBER / SPDRP_ADDRESS
+from the DEVPKEY properties (REG_DWORD; ERROR_INVALID_DATA when absent).
+
+Not covered: Service for AMD/Intel and FeatureScore are not written (not measured on Windows). Wine's GUID strings stay
+upper case ({4D36E968-...}; Windows writes lower case) -- Video\Driver and SPDRP_DRIVER use the same string, so a compare
+between them matches. Without VK_EXT_pci_bus_info the old index-as-bus stays. NVML (nvml.dll) is not bridged; lab: with a
+borrowed wine-nvml GPUDetect matched NVML too and nothing else changed (Resolve does not need it to start).
+
+Kill switches: NEUTRON_GPU_PCI_LOCATION=0 (index as bus, no Address/LocationInformation), NEUTRON_GPU_VIDEO_KEY=0 (no Video
+key), NEUTRON_SETUPAPI_PNP_LOCATION=0 (SPDRP_BUSNUMBER/ADDRESS fail as before). A kill-switch arm needs a prefix that never
+ran the fix (the Enum values persist).
+
+Lab evidence (runtime 11.10-216r2; fresh Rs3 copy per run):
+- probe/pciloc.exe (logs/probe-f.txt, probe-k.txt): fix f1, f2: SPDRP_BUSNUMBER 1 (REG_DWORD), SPDRP_ADDRESS dev 0 fn 0,
+  LOCATION "PCI bus 1, device 0, function 0", DEVPKEY bus 1 / address 0 = lspci 01:00.0; Video Driver
+  "{4D36E968-...}\0000" = SPDRP_DRIVER, Service nvlddmkm. NEUTRON_GPU_PCI_LOCATION=0: bus 0, ADDRESS fails;
+  NEUTRON_GPU_VIDEO_KEY=0: no Video key; NEUTRON_SETUPAPI_PNP_LOCATION=0: SPDRP_BUSNUMBER/ADDRESS fail; base 216rs: both fail,
+  DEVPKEY bus 0, no Video key.
+- Resolve GPUDetect (DEBUG log level): fix c1, F1, F2: "Win32: 1 detected", Matches CUDA, DirectX, NVAPI, OpenCL, Win32,
+  no provider error; all three kill switches A1, A2 (and b1 on the base): "Win32: 0", Matches without Win32, provider error.
+  Resolve's start verdict is the same either way (A1, A2 start with hide-host-ocl-env) -- parity, not the blocker.
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -263,6 +263,9 @@
+     /* NEUTRON: the host driver's version in Windows' display driver format ("35.0.16.2070"), or empty when
+      * there is no faithful mapping (see d3dkmt.c, gpu_driver_version_from_host). */
+     char driver_version[32];
++    /* NEUTRON: the GPU's PCI location from VK_EXT_pci_bus_info (see d3dkmt.c), valid when has_pci_location is set. */
++    BOOL has_pci_location;
++    UINT pci_bus, pci_device, pci_function;
+ };
+ 
+ extern BOOL get_vulkan_gpus( struct list *gpus );
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -978,6 +978,8 @@
+     VkPhysicalDeviceMemoryProperties mem_properties;
+     VkPhysicalDeviceDriverProperties driver; /* NEUTRON: valid when has_driver is set */
+     BOOL has_driver;
++    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus; /* NEUTRON: valid when has_pci_bus is set */
++    BOOL has_pci_bus;
+ };
+ 
+ /* NEUTRON: the host driver's version in the format Windows' display driver reports it (the DriverVersion of the
+@@ -1053,6 +1055,15 @@
+             devinfo[i].id.pNext = &devinfo[i].driver;
+             devinfo[i].has_driver = TRUE;
+         }
++        /* NEUTRON: the GPU's real PCI bus/device/function, which Windows reports through SetupAPI
++         * (SPDRP_BUSNUMBER, SPDRP_ADDRESS, SPDRP_LOCATION_INFORMATION, DEVPKEY_Device_BusNumber/Address). */
++        if (physical_device->extensions.has_VK_EXT_pci_bus_info)
++        {
++            devinfo[i].pci_bus.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
++            devinfo[i].pci_bus.pNext = devinfo[i].properties2.pNext;
++            devinfo[i].properties2.pNext = &devinfo[i].pci_bus;
++            devinfo[i].has_pci_bus = TRUE;
++        }
+ 
+         instance->p_vkGetPhysicalDeviceProperties2KHR( physical_device->host.physical_device, &devinfo[i].properties2 );
+         instance->p_vkGetPhysicalDeviceMemoryProperties( physical_device->host.physical_device, &devinfo[i].mem_properties );
+@@ -1069,6 +1080,15 @@
+         gpu->pci_id.vendor = devinfo[i].properties2.properties.vendorID;
+         gpu->pci_id.device = devinfo[i].properties2.properties.deviceID;
+         gpu_driver_version_from_host( &devinfo[i], gpu->driver_version, sizeof(gpu->driver_version) );
++        if (devinfo[i].has_pci_bus)
++        {
++            gpu->has_pci_location = TRUE;
++            gpu->pci_bus = devinfo[i].pci_bus.pciBus;
++            gpu->pci_device = devinfo[i].pci_bus.pciDevice;
++            gpu->pci_function = devinfo[i].pci_bus.pciFunction;
++            TRACE( "%s at PCI %04x:%02x:%02x.%x\n", debugstr_a(gpu->name), devinfo[i].pci_bus.pciDomain,
++                   gpu->pci_bus, gpu->pci_device, gpu->pci_function );
++        }
+ 
+         for (j = 0; j < devinfo[i].mem_properties.memoryHeapCount; j++)
+         {
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -59,6 +59,8 @@
+ static const char devpkey_device_driver_provider[] = "Properties\\{A8B865DD-2E3D-4094-AD97-E593A70C75D6}\\0009";
+ static const char devpkey_device_bus_number[] = "Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\0017";
+ static const char devpkey_device_removal_policy[] = "Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\0021";
++/* NEUTRON: DEVPKEY_Device_Address (30) */
++static const char devpkey_device_address[] = "Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\001E";
+ static const char devpropkey_device_ispresentA[] = "Properties\\{540B947E-8B40-45BC-A8A2-6A0B894CBDA2}\\0005";
+ static const char devpropkey_monitor_gpu_luidA[] = "Properties\\{CA085853-16CE-48AA-B114-DE9C72334223}\\0001";
+ static const char devpropkey_monitor_output_idA[] = "Properties\\{CA085853-16CE-48AA-B114-DE9C72334223}\\0002";
+@@ -108,6 +110,9 @@
+     UINT index;
+     GUID uuid;
+     UINT source_count;
++    /* NEUTRON: the PCI location from the Vulkan GPU, valid when has_pci_location is set */
++    BOOL has_pci_location;
++    UINT pci_bus, pci_device, pci_function;
+ };
+ 
+ struct source
+@@ -1516,6 +1521,8 @@
+     static const WCHAR ramdacW[] =
+         {'I','n','t','e','r','g','r','a','t','e','d',' ','R','A','M','D','A','C',0};
+     static const WCHAR driver_dateW[] = {'D','r','i','v','e','r','D','a','t','e',0};
++    static const WCHAR location_informationW[] =
++        {'L','o','c','a','t','i','o','n','I','n','f','o','r','m','a','t','i','o','n',0};
+ 
+ 
+     if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL ))) return FALSE;
+@@ -1569,14 +1576,37 @@
+         NtClose( subkey );
+     }
+ 
++    /* NEUTRON: Windows reports the GPU's real PCI location: DEVPKEY_Device_BusNumber = its bus, DEVPKEY_Device_Address =
++     * (device << 16) | function, and the "LocationInformation" value "PCI bus B, device D, function F" (SetupAPI's
++     * SPDRP_BUSNUMBER, SPDRP_ADDRESS and SPDRP_LOCATION_INFORMATION). Wine wrote the GPU's index as the bus number
++     * (0 for the first GPU, while CUDA and NVAPI report the real bus, e.g. 1 for 01:00.0) and no address. DaVinci
++     * Resolve's GPUDetect matches its detectors by PCI location. The location comes from VK_EXT_pci_bus_info; without
++     * it Wine's index stays. Kill switch NEUTRON_GPU_PCI_LOCATION=0. */
+     if (pci->vendor && pci->device)
+     {
++        const char *loc_env = getenv( "NEUTRON_GPU_PCI_LOCATION" );
++        BOOL real = gpu->has_pci_location && !(loc_env && loc_env[0] == '0');
++        UINT bus = real ? gpu->pci_bus : gpu->index;
++
+         if ((subkey = reg_create_ascii_key( hkey, devpkey_device_bus_number, 0, NULL )))
+         {
+-            set_reg_value( subkey, NULL, 0xffff0000 | DEVPROP_TYPE_UINT32,
+-                           &gpu->index, sizeof(gpu->index) );
++            set_reg_value( subkey, NULL, 0xffff0000 | DEVPROP_TYPE_UINT32, &bus, sizeof(bus) );
+             NtClose( subkey );
+         }
++        if (real)
++        {
++            UINT address = (gpu->pci_device << 16) | (gpu->pci_function & 0xffff);
++
++            if ((subkey = reg_create_ascii_key( hkey, devpkey_device_address, 0, NULL )))
++            {
++                set_reg_value( subkey, NULL, 0xffff0000 | DEVPROP_TYPE_UINT32, &address, sizeof(address) );
++                NtClose( subkey );
++            }
++            snprintf( buffer, sizeof(buffer), "PCI bus %u, device %u, function %u",
++                      gpu->pci_bus, gpu->pci_device, gpu->pci_function );
++            size = asciiz_to_unicode( bufferW, buffer );
++            set_reg_value( hkey, location_informationW, REG_SZ, bufferW, size );
++        }
+     }
+ 
+     if ((subkey = reg_create_ascii_key( hkey, devpkey_device_removal_policy, 0, NULL )))
+@@ -1652,6 +1682,26 @@
+     NtClose( hkey );
+ 
+ 
++    /* NEUTRON: Windows' Control\\Video\\{VideoID}\\Video key: the adapter's display class key ("Driver", the same
++     * string as the device's SPDRP_DRIVER), its description and, for NVIDIA, its kernel service. Measured on Windows
++     * (RTX 5070, driver 32.0.15.9636): Service=nvlddmkm, DeviceDesc, FeatureScore, Driver={4d36e968-...}\\0000.
++     * DaVinci Resolve's GPUDetect reads "Driver" here to find the adapter's SetupAPI device (and from it the PCI
++     * location); Wine had no Video key, so its EnumDisplayDevices detector dropped every GPU ("Failed to find
++     * provider information ... driver ''"). Kill switch NEUTRON_GPU_VIDEO_KEY=0. */
++    {
++        const char *video_env = getenv( "NEUTRON_GPU_VIDEO_KEY" );
++
++        snprintf( buffer, sizeof(buffer), "%s\\Video\\%s\\Video", control_keyA, gpu->guid );
++        if (!(video_env && video_env[0] == '0') && (hkey = reg_create_ascii_key( NULL, buffer, REG_OPTION_VOLATILE, NULL )))
++        {
++            snprintf( buffer, sizeof(buffer), "%s\\%04X", guid_devclass_displayA, gpu->index );
++            set_reg_ascii_value( hkey, "Driver", buffer );
++            set_reg_value( hkey, device_descW, REG_SZ, gpu->name, name_size );
++            if (pci->vendor == 0x10de) set_reg_ascii_value( hkey, "Service", "nvlddmkm" );
++            NtClose( hkey );
++        }
++    }
++
+     link_device( gpu->path, guid_devinterface_display_adapterA );
+     link_device( gpu->path, guid_display_device_arrivalA );
+ 
+@@ -1826,6 +1876,14 @@
+ 
+     NtClose( hkey );
+ 
++    if (vulkan_gpu && vulkan_gpu->has_pci_location)
++    {
++        gpu->has_pci_location = TRUE;
++        gpu->pci_bus = vulkan_gpu->pci_bus;
++        gpu->pci_device = vulkan_gpu->pci_device;
++        gpu->pci_function = vulkan_gpu->pci_function;
++    }
++
+     if (!memory && vulkan_gpu) memory = vulkan_gpu->memory;
+     if (!memory && opengl_gpu) memory = opengl_gpu->memory;
+     if (!memory) memory = 1024 * 1024 * 1024;
+--- a/dlls/setupapi/devinst.c
++++ b/dlls/setupapi/devinst.c
+@@ -3110,6 +3110,40 @@
+     return !ret;
+ }
+ 
++/* NEUTRON: SPDRP_BUSNUMBER and SPDRP_ADDRESS are not registry values on Windows: the PnP manager answers them
++ * (CM_DRP_BUSNUMBER, CM_DRP_ADDRESS), the same data as DEVPKEY_Device_BusNumber and DEVPKEY_Device_Address
++ * (pid = SPDRP + 2), returned as REG_DWORD. Wine's property map had no entry for them, so both always failed even
++ * for a GPU whose bus number is stored. DaVinci Resolve's GPUDetect reads them for the display adapter it finds
++ * through Control\\Video\\{VideoID}\\Video "Driver" and drops the adapter when either fails.
++ * Kill switch NEUTRON_SETUPAPI_PNP_LOCATION=0. */
++static BOOL get_pnp_location_property( struct device *device, DWORD prop, DWORD *reg_type, BYTE *buf,
++                                       DWORD buf_size, DWORD *required )
++{
++    DEVPROPKEY key = { DEVPKEY_Device_DeviceDesc.fmtid, prop + 2 };
++    DEVPROPTYPE type;
++    DWORD size = sizeof(DWORD);
++    char env[4];
++    LSTATUS ret;
++
++    if (GetEnvironmentVariableA( "NEUTRON_SETUPAPI_PNP_LOCATION", env, sizeof(env) ) && env[0] == '0')
++        return FALSE;
++
++    ret = get_device_reg_property( device->key, &key, &type, buf_size ? buf : NULL, buf_size, NULL, 0 );
++    if (ret == ERROR_NOT_FOUND || (ret != ERROR_INSUFFICIENT_BUFFER && ret) || (!ret && type != DEVPROP_TYPE_UINT32))
++    {
++        SetLastError( ERROR_INVALID_DATA );
++        return FALSE;
++    }
++    if (reg_type) *reg_type = REG_DWORD;
++    if (required) *required = size;
++    if (ret)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
+  *		SetupDiGetDeviceRegistryPropertyA (SETUPAPI.@)
+  */
+@@ -3149,6 +3183,9 @@
+         if (RequiredSize)
+             *RequiredSize = size;
+     }
++    else if (Property == SPDRP_BUSNUMBER || Property == SPDRP_ADDRESS)
++        ret = get_pnp_location_property( device, Property, PropertyRegDataType, PropertyBuffer,
++                                         PropertyBufferSize, RequiredSize );
+     return ret;
+ }
+ 
+@@ -3191,6 +3228,9 @@
+         if (RequiredSize)
+             *RequiredSize = size;
+     }
++    else if (Property == SPDRP_BUSNUMBER || Property == SPDRP_ADDRESS)
++        ret = get_pnp_location_property( device, Property, PropertyRegDataType, PropertyBuffer,
++                                         PropertyBufferSize, RequiredSize );
+     return ret;
+ }
+ 

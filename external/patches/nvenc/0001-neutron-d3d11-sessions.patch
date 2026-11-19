@@ -1,0 +1,569 @@
+From: Neutron lab (vgpu)
+Subject: [PATCH] nvencodeapi: Direct3D 11 sessions over CUDA, input formats, async caps
+
+What he saw: VEGAS Pro 2027 File I/O "Hardware Encoder" -- once the GPU is listed it offers the RTX 5070, but every
+render still ran on the CPU encoder (MainConcept mc_enc_hevc.dll; nvidia-smi enc 0%). On Windows NVENC encodes.
+
+Mechanism (three steps, all in this wrapper):
+1. VEGAS (mvencnvidia/mxcompoundplug) opens its NVENC session on its D3D11 device (NV_ENC_DEVICE_TYPE_DIRECTX) and
+   registers D3D11 textures as input. The Linux driver has only CUDA/OpenGL devices: NvEncOpenEncodeSessionEx
+   returned 2 (NV_ENC_ERR_UNSUPPORTED_DEVICE) for every DirectX session (lab trace, deviceType 0 -> 2, 1 -> 0).
+2. NvEncGetInputFormats forwarded to the driver's nvEncGetInputFormatCount: the app's format array was never filled.
+3. NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT is 0 on Linux; VEGAS's D3D11 path does not use NVENC without it. The wrapper
+   already emulated async (enableEncodeAsync off for the driver, completion event set when EncodePicture returns).
+
+Windows: DirectX sessions, D3D11 input textures and async encode are all supported by the Windows driver.
+
+Fix: a DirectX session is opened on the CUDA device that drives the D3D11 device's adapter (nvcuda's
+cuD3D11GetDevice, by LUID) with its primary context; each registered D3D11 input texture gets a pitched CUDA buffer
+of the same layout (NV12, P010, ARGB/ABGR(10), AYUV) registered as CUDADEVICEPTR, and every NvEncMapInputResource
+copies the texture into it (D3D11 staging copy -> host -> cuMemcpy2D). GetInputFormats fills the array. A bridged
+session reports ASYNC_ENCODE_SUPPORT = 1.
+Kill switches: NEUTRON_NVENC_D3D11=0 (DirectX sessions passed straight through again, incl. the async caps),
+NEUTRON_NVENC_INPUT_FORMATS=0 (old forwarding), NEUTRON_NVENC_ASYNC_CAPS=0 (bridged sessions report the driver's 0).
+Not covered: D3D12 devices/fences, D3D11 textures as NVENC output (ME-only), the old NvEncOpenEncodeSession entry
+point; the copy goes through host memory (1080p NV12 = 3 MB/frame; a zero-copy path needs exportable D3D11
+textures). Only VEGAS 2027 HEVC tested.
+
+Lab (215vg, Render > Web & Streaming HEVC FHD 29.97p, 58 s project with the lab clip; nvidia-smi dmon 1 Hz):
+  before (p3, p4 stock nvenc; n1 bridge only; n2 +formats): CPU HEVC, enc 0%, 15752873 bytes, ~70 s (p5 trace:
+  DirectX session -> 2 NV_ENC_ERR_UNSUPPORTED_DEVICE).
+  fix n3, r1 (n=2): 1743 NvEncEncodePicture, enc>0 in 47/88 and 24/52 samples, 14918895 bytes, HEVC Main 1080p,
+  1742 frames, ffmpeg decode clean, frame = CPU render (abs diff 0.14/255); r1 rendered in 31 s vs ~70 s.
+  Same-build A/B (vgpu2, runtime 11.10-215vh = this patch + the three companions, Web & Streaming HEVC, nvidia-smi dmon):
+  fix f2, f4: 1743 NvEncEncodePicture, enc>0 in 34/72 and 23/112 samples, 14918895 bytes, ffmpeg decode clean.
+  NEUTRON_NVENC_D3D11=0 rk1, rk2 / NEUTRON_NVENC_INPUT_FORMATS=0 fk1, fk2 / NEUTRON_NVENC_ASYNC_CAPS=0 ak1, ak2: 0
+  NvEncEncodePicture, enc 0 in every sample, 15752873 bytes (MainConcept CPU HEVC), decode clean -- 6/6. Each of the
+  three steps is needed on its own.
+---
+--- a/dlls/nvencodeapi/nvencodeapi.c
++++ b/dlls/nvencodeapi/nvencodeapi.c
+@@ -22,8 +22,16 @@
+ 
+ #include <stdarg.h>
+ 
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define COBJMACROS
+ #include "windef.h"
+ #include "winbase.h"
++#include "initguid.h"
++#include "d3d11.h"
++#include "dxgi.h"
+ #include "wine/debug.h"
+ 
+ #include "nvencodeapi.h"
+@@ -36,6 +44,334 @@
+ static NVENCSTATUS (*pNvEncodeAPICreateInstance)(LINUX_NV_ENCODE_API_FUNCTION_LIST *functionList);
+ static NVENCSTATUS (*pNvEncodeAPIGetMaxSupportedVersion)(uint32_t* version);
+ 
++
++/* NEUTRON (VEGAS Pro 2027 rendered in software although its Preferences offered the RTX 5070 as hardware encoder):
++ * on Windows an application may open its NVENC session on a Direct3D 11 device (NV_ENC_DEVICE_TYPE_DIRECTX) and hand
++ * NVENC its D3D11 textures (NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX). The Linux driver only knows CUDA and OpenGL devices,
++ * so the session failed with NV_ENC_ERR_UNSUPPORTED_DEVICE and VEGAS fell back to its CPU encoder. Here a DirectX
++ * session is opened on the CUDA device that drives the D3D11 device's adapter (nvcuda's cuD3D11GetDevice, matched
++ * by LUID, like Windows), and each D3D11 texture registered for input gets a CUDA buffer of the same layout; every
++ * NvEncMapInputResource copies the texture into it (D3D11 staging copy -> host -> cuMemcpy2D) before NVENC maps it.
++ * Bitstream buffers, input buffers NVENC allocates itself, caps and presets need nothing: the CUDA session answers.
++ * Not covered: D3D12 devices and fences, D3D11 textures as NVENC OUTPUT (motion-estimation-only), async events
++ * (the Linux driver reports no async encode, as for every CUDA session). NEUTRON_NVENC_D3D11=0 passes DirectX
++ * sessions straight through again (the old NV_ENC_ERR_UNSUPPORTED_DEVICE). */
++
++#ifndef NV_ENC_ERR_NO_ENCODE_DEVICE
++#define NV_ENC_ERR_NO_ENCODE_DEVICE 1
++#define NV_ENC_ERR_INVALID_PARAM 8
++#define NV_ENC_ERR_OUT_OF_MEMORY 10
++#define NV_ENC_ERR_MAP_FAILED 16
++#endif
++
++typedef int CUresult_t;
++typedef int CUdevice_t;
++typedef void *CUcontext_t;
++typedef unsigned long long CUdeviceptr_t;
++typedef struct
++{
++    size_t srcXInBytes, srcY; int srcMemoryType; const void *srcHost; CUdeviceptr_t srcDevice; void *srcArray; size_t srcPitch;
++    size_t dstXInBytes, dstY; int dstMemoryType; void *dstHost; CUdeviceptr_t dstDevice; void *dstArray; size_t dstPitch;
++    size_t WidthInBytes, Height;
++} CUDA_MEMCPY2D_t;
++#define CU_MEMORYTYPE_HOST_ 1
++#define CU_MEMORYTYPE_DEVICE_ 2
++
++static CUresult_t (*pcuInit)(unsigned int);
++static CUresult_t (*pcuDevicePrimaryCtxRetain)(CUcontext_t *, CUdevice_t);
++static CUresult_t (*pcuDevicePrimaryCtxRelease)(CUdevice_t);
++static CUresult_t (*pcuCtxPushCurrent)(CUcontext_t);
++static CUresult_t (*pcuCtxPopCurrent)(CUcontext_t *);
++static CUresult_t (*pcuMemAllocPitch)(CUdeviceptr_t *, size_t *, size_t, size_t, unsigned int);
++static CUresult_t (*pcuMemFree)(CUdeviceptr_t);
++static CUresult_t (*pcuMemcpy2D)(const CUDA_MEMCPY2D_t *);
++static CUresult_t (WINAPI *pcuD3D11GetDevice)(CUdevice_t *, IDXGIAdapter *);
++
++/* offsets that are the same in every NVENC API version this wrapper exports (12.x, 13.x) */
++struct reg_res_head
++{
++    uint32_t version, resourceType, width, height, pitch, subResourceIndex;
++    void *resourceToRegister;
++    void *registeredResource;
++    uint32_t bufferFormat, bufferUsage;
++};
++struct map_res_head
++{
++    uint32_t version, subResourceIndex;
++    void *inputResource;
++    void *registeredResource;
++    void *mappedResource;
++    uint32_t mappedBufferFmt;
++};
++#define NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX_ 0
++#define NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR_ 1
++
++struct d3d_session
++{
++    void *encoder;
++    ID3D11Device *device;
++    ID3D11DeviceContext *context;
++    CUdevice_t cu_device;
++    CUcontext_t cu_ctx;
++    struct d3d_session *next;
++};
++
++struct d3d_resource
++{
++    struct d3d_session *session;
++    void *registered;                /* the handle NVENC gave for our CUDA buffer */
++    ID3D11Texture2D *texture, *staging;
++    UINT subresource;
++    CUdeviceptr_t dptr;
++    size_t pitch, width_bytes, rows;
++    struct d3d_resource *next;
++};
++
++static pthread_mutex_t bridge_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct d3d_session *sessions;
++static struct d3d_resource *resources;
++static int bridge_state = -1;        /* -1 not tried, 0 off/unavailable, 1 on */
++
++static BOOL bridge_available(void)
++{
++    void *cuda;
++    HMODULE nvcuda;
++    const char *env;
++
++    if (bridge_state != -1) return bridge_state;
++    bridge_state = 0;
++    if ((env = getenv("NEUTRON_NVENC_D3D11")) && env[0] == '0')
++    {
++        ERR("NEUTRON_NVENC_D3D11=0: Direct3D 11 NVENC sessions are passed straight through\n");
++        return FALSE;
++    }
++    if (!(cuda = dlopen("libcuda.so.1", RTLD_NOW)))
++    {
++        ERR("neutron-nvenc-d3d11: libcuda.so.1 not found\n");
++        return FALSE;
++    }
++#define LOAD(f, n) if (!(p##f = dlsym(cuda, n))) { ERR("neutron-nvenc-d3d11: no %s\n", n); return FALSE; }
++    LOAD(cuInit, "cuInit");
++    LOAD(cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
++    LOAD(cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2");
++    LOAD(cuCtxPushCurrent, "cuCtxPushCurrent_v2");
++    LOAD(cuCtxPopCurrent, "cuCtxPopCurrent_v2");
++    LOAD(cuMemAllocPitch, "cuMemAllocPitch_v2");
++    LOAD(cuMemFree, "cuMemFree_v2");
++    LOAD(cuMemcpy2D, "cuMemcpy2D_v2");
++#undef LOAD
++    if ((nvcuda = LoadLibraryA("nvcuda.dll")))
++        pcuD3D11GetDevice = (void *)GetProcAddress(nvcuda, "cuD3D11GetDevice");
++    if (pcuInit(0))
++    {
++        ERR("neutron-nvenc-d3d11: cuInit failed\n");
++        return FALSE;
++    }
++    bridge_state = 1;
++    return TRUE;
++}
++
++static struct d3d_session *find_session(void *encoder)
++{
++    struct d3d_session *s;
++    for (s = sessions; s; s = s->next) if (s->encoder == encoder) return s;
++    return NULL;
++}
++
++static struct d3d_resource *find_resource(void *registered)
++{
++    struct d3d_resource *r;
++    for (r = resources; r; r = r->next) if (r->registered == registered) return r;
++    return NULL;
++}
++
++static NVENCSTATUS open_d3d11_session(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS *params, void **encoder)
++{
++    ID3D11Device *device = params->device;
++    IDXGIDevice *dxgi_device = NULL;
++    IDXGIAdapter *adapter = NULL;
++    struct d3d_session *session;
++    CUdevice_t cu_device = 0;
++    CUcontext_t ctx = NULL;
++    void *saved_device = params->device;
++    NVENCSTATUS status;
++
++    if (!device || FAILED(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device)))
++        return NV_ENC_ERR_UNSUPPORTED_DEVICE;
++    IDXGIDevice_GetAdapter(dxgi_device, &adapter);
++    IDXGIDevice_Release(dxgi_device);
++    if (!adapter) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
++    if (pcuD3D11GetDevice && pcuD3D11GetDevice(&cu_device, adapter))
++    {
++        /* Windows: an adapter that no CUDA device drives has no NVENC either */
++        IDXGIAdapter_Release(adapter);
++        WARN("neutron-nvenc-d3d11: no CUDA device for this D3D11 device's adapter\n");
++        return NV_ENC_ERR_UNSUPPORTED_DEVICE;
++    }
++    IDXGIAdapter_Release(adapter);
++    if (pcuDevicePrimaryCtxRetain(&ctx, cu_device)) return NV_ENC_ERR_NO_ENCODE_DEVICE;
++
++    params->deviceType = NV_ENC_DEVICE_TYPE_CUDA;
++    params->device = ctx;
++    status = origFunctions.nvEncOpenEncodeSessionEx(params, encoder);
++    params->deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
++    params->device = saved_device;
++    if (status)
++    {
++        pcuDevicePrimaryCtxRelease(cu_device);
++        return status;
++    }
++
++    session = calloc(1, sizeof(*session));
++    session->encoder = *encoder;
++    session->device = device;
++    ID3D11Device_AddRef(device);
++    ID3D11Device_GetImmediateContext(device, &session->context);
++    session->cu_device = cu_device;
++    session->cu_ctx = ctx;
++    pthread_mutex_lock(&bridge_lock);
++    session->next = sessions;
++    sessions = session;
++    pthread_mutex_unlock(&bridge_lock);
++    ERR("neutron-nvenc-d3d11: D3D11 device %p -> CUDA device %d, encoder %p\n", device, cu_device, *encoder);
++    return NV_ENC_SUCCESS;
++}
++
++static BOOL layout_for_format(uint32_t format, uint32_t width, uint32_t height, size_t *width_bytes, size_t *rows)
++{
++    switch (format)
++    {
++    case NV_ENC_BUFFER_FORMAT_NV12: *width_bytes = width; *rows = height + (height + 1) / 2; return TRUE;
++    case NV_ENC_BUFFER_FORMAT_YUV420_10BIT: *width_bytes = width * 2; *rows = height + (height + 1) / 2; return TRUE;
++    case NV_ENC_BUFFER_FORMAT_ARGB:
++    case NV_ENC_BUFFER_FORMAT_ABGR:
++    case NV_ENC_BUFFER_FORMAT_ARGB10:
++    case NV_ENC_BUFFER_FORMAT_ABGR10:
++    case NV_ENC_BUFFER_FORMAT_AYUV: *width_bytes = width * 4; *rows = height; return TRUE;
++    default: return FALSE;
++    }
++}
++
++static NVENCSTATUS register_d3d11_resource(struct d3d_session *session, void *encoder, struct reg_res_head *params)
++{
++    ID3D11Texture2D *texture = params->resourceToRegister;
++    D3D11_TEXTURE2D_DESC desc;
++    struct d3d_resource *res;
++    size_t width_bytes, rows, pitch = 0;
++    CUdeviceptr_t dptr = 0;
++    CUcontext_t popped;
++    struct reg_res_head saved = *params;
++    NVENCSTATUS status;
++
++    if (!texture || !layout_for_format(params->bufferFormat, params->width, params->height, &width_bytes, &rows))
++    {
++        FIXME("neutron-nvenc-d3d11: buffer format %#x not bridged\n", params->bufferFormat);
++        return NV_ENC_ERR_INVALID_PARAM;
++    }
++    ID3D11Texture2D_GetDesc(texture, &desc);
++    desc.MipLevels = 1; desc.ArraySize = 1;
++    desc.SampleDesc.Count = 1; desc.SampleDesc.Quality = 0;
++    desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; desc.MiscFlags = 0;
++
++    res = calloc(1, sizeof(*res));
++    if (FAILED(ID3D11Device_CreateTexture2D(session->device, &desc, NULL, &res->staging)))
++    {
++        ERR("neutron-nvenc-d3d11: staging texture (format %u %ux%u) failed\n", desc.Format, desc.Width, desc.Height);
++        free(res);
++        return NV_ENC_ERR_OUT_OF_MEMORY;
++    }
++    pcuCtxPushCurrent(session->cu_ctx);
++    if (pcuMemAllocPitch(&dptr, &pitch, width_bytes, rows, 16))
++    {
++        pcuCtxPopCurrent(&popped);
++        ID3D11Texture2D_Release(res->staging);
++        free(res);
++        return NV_ENC_ERR_OUT_OF_MEMORY;
++    }
++    params->resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR_;
++    params->resourceToRegister = (void *)(UINT_PTR)dptr;
++    params->pitch = pitch;
++    params->subResourceIndex = 0;
++    status = origFunctions.nvEncRegisterResource(encoder, (NV_ENC_REGISTER_RESOURCE *)params);
++    pcuCtxPopCurrent(&popped);
++    params->resourceType = saved.resourceType;
++    params->resourceToRegister = saved.resourceToRegister;
++    params->pitch = saved.pitch;
++    params->subResourceIndex = saved.subResourceIndex;
++    if (status)
++    {
++        pcuMemFree(dptr);
++        ID3D11Texture2D_Release(res->staging);
++        free(res);
++        return status;
++    }
++    res->session = session;
++    res->registered = params->registeredResource;
++    res->texture = texture;
++    ID3D11Texture2D_AddRef(texture);
++    res->subresource = saved.subResourceIndex;
++    res->dptr = dptr;
++    res->pitch = pitch;
++    res->width_bytes = width_bytes;
++    res->rows = rows;
++    pthread_mutex_lock(&bridge_lock);
++    res->next = resources;
++    resources = res;
++    pthread_mutex_unlock(&bridge_lock);
++    TRACE("neutron-nvenc-d3d11: texture %p (format %#x %ux%u) -> CUDA %#llx pitch %zu, registered %p\n", texture,
++          saved.bufferFormat, saved.width, saved.height, dptr, pitch, res->registered);
++    return NV_ENC_SUCCESS;
++}
++
++static void free_resource(struct d3d_resource *res)
++{
++    CUcontext_t popped;
++    pcuCtxPushCurrent(res->session->cu_ctx);
++    pcuMemFree(res->dptr);
++    pcuCtxPopCurrent(&popped);
++    ID3D11Texture2D_Release(res->staging);
++    ID3D11Texture2D_Release(res->texture);
++    free(res);
++}
++
++static NVENCSTATUS copy_d3d11_resource(struct d3d_resource *res)
++{
++    D3D11_MAPPED_SUBRESOURCE map;
++    CUDA_MEMCPY2D_t copy;
++    CUcontext_t popped;
++    CUresult_t ret;
++    HRESULT hr;
++
++    ID3D11DeviceContext_CopySubresourceRegion(res->session->context, (ID3D11Resource *)res->staging, 0, 0, 0, 0,
++            (ID3D11Resource *)res->texture, res->subresource, NULL);
++    if (FAILED(hr = ID3D11DeviceContext_Map(res->session->context, (ID3D11Resource *)res->staging, 0,
++            D3D11_MAP_READ, 0, &map)))
++    {
++        ERR("neutron-nvenc-d3d11: Map failed %#x\n", (unsigned int)hr);
++        return NV_ENC_ERR_MAP_FAILED;
++    }
++    memset(&copy, 0, sizeof(copy));
++    copy.srcMemoryType = CU_MEMORYTYPE_HOST_;
++    copy.srcHost = map.pData;
++    copy.srcPitch = map.RowPitch;
++    copy.dstMemoryType = CU_MEMORYTYPE_DEVICE_;
++    copy.dstDevice = res->dptr;
++    copy.dstPitch = res->pitch;
++    copy.WidthInBytes = res->width_bytes;
++    copy.Height = res->rows;
++    pcuCtxPushCurrent(res->session->cu_ctx);
++    ret = pcuMemcpy2D(&copy);
++    pcuCtxPopCurrent(&popped);
++    ID3D11DeviceContext_Unmap(res->session->context, (ID3D11Resource *)res->staging, 0);
++    if (ret)
++    {
++        ERR("neutron-nvenc-d3d11: cuMemcpy2D failed %d\n", ret);
++        return NV_ENC_ERR_MAP_FAILED;
++    }
++    return NV_ENC_SUCCESS;
++}
++
+ static NVENCSTATUS WINAPI NvEncOpenEncodeSession(void *device, uint32_t deviceType, void **encoder)
+ {
+     TRACE("(%p, %u, %p)\n", device, deviceType, encoder);
+@@ -73,17 +409,62 @@
+     return origFunctions.nvEncGetInputFormatCount(encoder, encodeGUID, inputFmtCount);
+ }
+ 
++/* NEUTRON: NvEncGetInputFormats called the driver's nvEncGetInputFormatCount, so the application's format array was
++ * never filled: VEGAS Pro 2027 found no input format it could feed (NV12) in it and rendered on the CPU. The driver
++ * fills the array, as on Windows. NEUTRON_NVENC_INPUT_FORMATS=0 restores the old forwarding (A/B only). */
+ static NVENCSTATUS WINAPI NvEncGetInputFormats(void *encoder, GUID encodeGUID, NV_ENC_BUFFER_FORMAT *inputFmts,
+                                                uint32_t inputFmtArraySize, uint32_t *inputFmtCount)
+ {
+-    TRACE("(%p, %s, %p)\n", encoder, debugstr_guid(&encodeGUID), inputFmtCount);
+-    return origFunctions.nvEncGetInputFormatCount(encoder, encodeGUID, inputFmtCount);
++    static int fixed = -1;
++    NVENCSTATUS status;
++    uint32_t i;
++
++    TRACE("(%p, %s, %p, %u, %p)\n", encoder, debugstr_guid(&encodeGUID), inputFmts, inputFmtArraySize, inputFmtCount);
++    if (fixed == -1)
++    {
++        const char *env = getenv("NEUTRON_NVENC_INPUT_FORMATS");
++        fixed = !(env && env[0] == '0');
++        if (!fixed) ERR("NEUTRON_NVENC_INPUT_FORMATS=0: input formats are not filled in\n");
++    }
++    if (!fixed) return origFunctions.nvEncGetInputFormatCount(encoder, encodeGUID, inputFmtCount);
++    status = origFunctions.nvEncGetInputFormats(encoder, encodeGUID, inputFmts, inputFmtArraySize, inputFmtCount);
++    if (TRACE_ON(nvencodeapi) && !status && inputFmts && inputFmtCount)
++        for (i = 0; i < *inputFmtCount && i < inputFmtArraySize; i++) TRACE("  format %#x\n", inputFmts[i]);
++    return status;
++}
++
++/* NEUTRON_NVENC_ASYNC_CAPS=0: a bridged Direct3D session reports the Linux driver's ASYNC_ENCODE_SUPPORT (0) again
++ * (A/B only). */
++static BOOL async_caps_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv("NEUTRON_NVENC_ASYNC_CAPS");
++        enabled = !(env && env[0] == '0');
++        if (!enabled) ERR("NEUTRON_NVENC_ASYNC_CAPS=0: bridged sessions report the driver's async caps\n");
++    }
++    return enabled;
+ }
+ 
+ static NVENCSTATUS WINAPI NvEncGetEncodeCaps(void *encoder, GUID encodeGUID, NV_ENC_CAPS_PARAM *capsParam, int *capsVal)
+ {
++    NVENCSTATUS status;
+     TRACE("(%p, %s, %p, %p)\n", encoder, debugstr_guid(&encodeGUID), capsParam, capsVal);
+-    return origFunctions.nvEncGetEncodeCaps(encoder, encodeGUID, capsParam, capsVal);
++    status = origFunctions.nvEncGetEncodeCaps(encoder, encodeGUID, capsParam, capsVal);
++    /* A Windows driver reports async encode for a session; this wrapper emulates it (enableEncodeAsync is taken off
++     * for the Linux driver and the completion event is set when nvEncEncodePicture returns), so a bridged Direct3D
++     * session answers like Windows: NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT (30) = 1. */
++    if (!status && capsParam && capsVal && ((uint32_t *)capsParam)[1] == 30 && bridge_state == 1
++        && async_caps_enabled())
++    {
++        pthread_mutex_lock(&bridge_lock);
++        if (find_session(encoder)) *capsVal = 1;
++        pthread_mutex_unlock(&bridge_lock);
++    }
++    if (capsParam && capsVal) TRACE("  caps %u -> %d (status %d)\n", ((uint32_t *)capsParam)[1], *capsVal, status);
++    return status;
+ }
+ 
+ static NVENCSTATUS WINAPI NvEncGetEncodePresetCount(void *encoder, GUID encodeGUID, uint32_t *encodePresetGUIDCount)
+@@ -219,7 +600,26 @@
+ 
+ static NVENCSTATUS WINAPI NvEncMapInputResource(void *encoder, NV_ENC_MAP_INPUT_RESOURCE *mapInputResParams)
+ {
++    struct map_res_head *head = (struct map_res_head *)mapInputResParams;
++    struct d3d_resource *res = NULL;
++    NVENCSTATUS status;
++    CUcontext_t popped;
++
+     TRACE("(%p, %p)\n", encoder, mapInputResParams);
++    if (bridge_state == 1 && head)
++    {
++        pthread_mutex_lock(&bridge_lock);
++        res = find_resource(head->registeredResource);
++        pthread_mutex_unlock(&bridge_lock);
++        if (res)
++        {
++            if ((status = copy_d3d11_resource(res))) return status;
++            pcuCtxPushCurrent(res->session->cu_ctx);
++            status = origFunctions.nvEncMapInputResource(encoder, mapInputResParams);
++            pcuCtxPopCurrent(&popped);
++            return status;
++        }
++    }
+     return origFunctions.nvEncMapInputResource(encoder, mapInputResParams);
+ }
+ 
+@@ -231,8 +631,37 @@
+ 
+ static NVENCSTATUS WINAPI NvEncDestroyEncoder(void *encoder)
+ {
++    struct d3d_session *session = NULL, **p;
++    struct d3d_resource *res, **r;
++    NVENCSTATUS status;
++
+     TRACE("(%p)\n", encoder);
+-    return origFunctions.nvEncDestroyEncoder(encoder);
++    status = origFunctions.nvEncDestroyEncoder(encoder);
++    if (bridge_state == 1)
++    {
++        pthread_mutex_lock(&bridge_lock);
++        for (p = &sessions; *p; p = &(*p)->next)
++            if ((*p)->encoder == encoder) { session = *p; *p = session->next; break; }
++        pthread_mutex_unlock(&bridge_lock);
++        if (session)
++        {
++            for (;;)
++            {
++                res = NULL;
++                pthread_mutex_lock(&bridge_lock);
++                for (r = &resources; *r; r = &(*r)->next)
++                    if ((*r)->session == session) { res = *r; *r = res->next; break; }
++                pthread_mutex_unlock(&bridge_lock);
++                if (!res) break;
++                free_resource(res);
++            }
++            ID3D11DeviceContext_Release(session->context);
++            ID3D11Device_Release(session->device);
++            pcuDevicePrimaryCtxRelease(session->cu_device);
++            free(session);
++        }
++    }
++    return status;
+ }
+ 
+ static NVENCSTATUS WINAPI NvEncInvalidateRefFrames(void *encoder, uint64_t invalidRefFrameTimeStamp)
+@@ -244,19 +673,43 @@
+ static NVENCSTATUS WINAPI NvEncOpenEncodeSessionEx(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS *openSessionExParams, void **encoder)
+ {
+     TRACE("(%p, %p)\n", openSessionExParams, encoder);
++    if (openSessionExParams && openSessionExParams->deviceType == NV_ENC_DEVICE_TYPE_DIRECTX && bridge_available())
++        return open_d3d11_session(openSessionExParams, encoder);
+     return origFunctions.nvEncOpenEncodeSessionEx(openSessionExParams, encoder);
+ }
+ 
+ static NVENCSTATUS WINAPI NvEncRegisterResource(void *encoder, NV_ENC_REGISTER_RESOURCE *registerResParams)
+ {
++    struct reg_res_head *head = (struct reg_res_head *)registerResParams;
++    struct d3d_session *session = NULL;
++
+     TRACE("(%p, %p)\n", encoder, registerResParams);
++    if (bridge_state == 1 && head && head->resourceType == NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX_)
++    {
++        pthread_mutex_lock(&bridge_lock);
++        session = find_session(encoder);
++        pthread_mutex_unlock(&bridge_lock);
++        if (session) return register_d3d11_resource(session, encoder, head);
++    }
+     return origFunctions.nvEncRegisterResource(encoder, registerResParams);
+ }
+ 
+ static NVENCSTATUS WINAPI NvEncUnregisterResource(void *encoder, NV_ENC_REGISTERED_PTR registeredResource)
+ {
++    struct d3d_resource *res = NULL, **r;
++    NVENCSTATUS status;
++
+     TRACE("(%p, %p)\n", encoder, registeredResource);
+-    return origFunctions.nvEncUnregisterResource(encoder, registeredResource);
++    status = origFunctions.nvEncUnregisterResource(encoder, registeredResource);
++    if (bridge_state == 1)
++    {
++        pthread_mutex_lock(&bridge_lock);
++        for (r = &resources; *r; r = &(*r)->next)
++            if ((*r)->registered == registeredResource) { res = *r; *r = res->next; break; }
++        pthread_mutex_unlock(&bridge_lock);
++        if (res) free_resource(res);
++    }
++    return status;
+ }
+ 
+ static NVENCSTATUS WINAPI NvEncReconfigureEncoder(void *encoder, NV_ENC_RECONFIGURE_PARAMS *reInitEncodeParams)
