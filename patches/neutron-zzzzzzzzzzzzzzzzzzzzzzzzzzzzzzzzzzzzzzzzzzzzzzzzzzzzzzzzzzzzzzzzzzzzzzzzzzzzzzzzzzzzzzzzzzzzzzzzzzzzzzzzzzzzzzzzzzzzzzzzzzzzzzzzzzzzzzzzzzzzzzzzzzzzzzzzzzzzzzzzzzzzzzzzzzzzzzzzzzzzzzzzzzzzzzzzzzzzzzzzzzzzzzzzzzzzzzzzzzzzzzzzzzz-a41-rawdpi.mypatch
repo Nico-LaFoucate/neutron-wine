@@ -1,0 +1,101 @@
+win32u: a driver-given raw window rect is converted at the WINDOW's dpi, not the calling thread's (AutoCAD 2027: mouse clicks never reach the Privacy Settings dialog on a 100% screen next to a 175% one).
+
+What he'd see (acad2 lab, 11-17; acad3 11-18 with his output layout incl. both top panels): AutoCAD 2027 opened on the 100%
+screen shows "Privacy Settings" (We care about your privacy) over its main window; clicking its checkboxes or OK does
+nothing (KWin has the pointer over the window), the keyboard works. On the 175% screen the same clicks work.
+
+Mechanism (SOLID, probe/acwin + a +win trace): AutoCAD is system-dpi aware (168). The dialog (#32770, owned popup, drawn as
+a subsurface of the main window) is created centred on the 175% screen at (1220,627) 1400x962. The compositor puts the main
+window on the 100% screen; follow-output moves the main window there, and neutron_follow_owned moves the owned dialog along
+by the same scaled offset to RAW (4537,522), from a per-monitor-aware scope (it switched the thread to
+NTUSER_DPI_PER_MONITOR_AWARE to read raw monitor rects). set_raw_window_pos converted the raw rect at get_thread_dpi(),
+which is 0 ("no scaling") for a per-monitor thread, and set_window_pos does not map a per-monitor caller's coordinates into
+a DPI-virtualized window either: the raw rect was stored as the dialog's own (168-dpi virtual) rect, unchanged. In virtual
+coordinates the 100% screen starts at x=6722 (x1.75), so (4537,522) sat between the two screens; win32u counted the dialog
+on the 175% screen (raw == virt there): presented at scale 1.75 (1400x962 buffer = 800x548 on the 100% output, where it is
+seen), while the wineserver routes a click by mapping the raw point through the monitor under it (the 100% one) to virt
+(7989,1505): the disabled main window got every click. WindowFromPoint from a system-aware caller at the cursor = none.
+
+Windows: SetWindowPos from a per-monitor-aware thread on a DPI-virtualized window takes physical coordinates and the
+system converts them to the window's own. Here: when the window is not monitor-aware and the caller's dpi differs from the
+window's, the raw rect is converted (and SetWindowPos called) in the window's own DPI context, then the thread's context is
+restored. Monitor-aware windows and callers already at the window's dpi are unchanged. With it the dialog's raw rect is
+(4537,522)-(5337,1072) = 800x550 on the 100% screen (win32u's DPI-virtualized surface, like Windows' bitmap stretch).
+
+Not covered: set_window_pos itself still does not map a per-monitor caller's coordinates for a DPI-virtualized window
+(upstream behavior); only the driver's raw path is fixed. No Windows probe: his Windows box has one monitor, and this is
+documented Windows behavior.
+
+Lab (11.10-215 + this = 215a3, desk with his layout: V0 3840x2160@175% + 32px top panel, V1 1920x1080@100% at 2195,94 +
+32px top panel; fresh reflink of acad/pfx/AcI8-prelaunch with wineboot -u on 215; AutoCAD first launch on V1; real fakeptr
+clicks on the two optional boxes, KWin cursor over the window, then OK):
+  - on: 2/2 both boxes untick, OK closes the dialog, Drawing1.dwg opens (b1, f2)
+  - kill NEUTRON_RAWPOS_WINDOW_DPI=0 (same runtime): 2/2 boxes unchanged after both clicks (k1, k2; gate line in the log)
+  - stock 11.10-215: 2/2 boxes unchanged (a1, a2)
+  - regression, the same dialog on V0 with the fix: 2/2 untick + OK (v0f1, v0f2)
+
+Kill switch: NEUTRON_RAWPOS_WINDOW_DPI=0
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -7939,22 +7939,61 @@
+     release_win_ptr( win );
+ }
+ 
++/* NEUTRON rawpos-window-dpi (11-18, acad3): the driver hands set_raw_window_pos a RAW (physical) rect and it was converted
++ * to the CALLING THREAD's dpi. The driver often calls it from a per-monitor-aware scope (follow-output's owned-window
++ * follow and work-area constraint switch the thread to NTUSER_DPI_PER_MONITOR_AWARE to read raw monitor rects); there
++ * get_thread_dpi() is 0 ("no scaling") and set_window_pos does not map a per-monitor caller's coordinates into a
++ * DPI-virtualized window either, so the raw rect was stored as the window's own (virtual) rect unchanged. AutoCAD 2027's
++ * Privacy Settings dialog (system dpi aware, 168) followed its owner onto the 100% screen to raw (4537,522): stored as
++ * virt (4537,522), i.e. between the 175% screen (virt ..3840) and the 100% one (virt 6722..). Win32u then counted it on
++ * the 175% screen (presented 1400x962 at scale 1.75 = 800x548 on the 100% output, where the user sees it) while the
++ * wineserver routes a click by mapping the raw point through the monitor under it (the 100% one, x1.75): every click
++ * landed on the disabled main window. On Windows SetWindowPos from a per-monitor-aware thread on a DPI-virtualized window
++ * takes physical coordinates and the system converts them to the window's own; do that here by converting the raw rect
++ * in the window's own DPI context. Monitor-aware windows are unchanged (their coordinates are raw already).
++ * Kill switch NEUTRON_RAWPOS_WINDOW_DPI=0. */
++static BOOL neutron_rawpos_window_dpi(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_RAWPOS_WINDOW_DPI" );
++        on = !e || e[0] != '0';
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_RAWPOS_WINDOW_DPI = 0 (environment)\n" );
++    }
++    return on;
++}
++
+ static BOOL set_raw_window_pos( HWND hwnd, RECT rect, UINT flags, BOOL internal )
+ {
+     RECT raw = rect;
++    UINT win_context, prev_context = 0;
+     BOOL ret;
+ 
+     TRACE( "hwnd %p, rect %s, flags %#x, internal %u\n", hwnd, wine_dbgstr_rect(&rect), flags, internal );
+ 
++    /* NEUTRON rawpos-window-dpi: convert in the window's own context when the caller's dpi is not the window's */
++    if (neutron_rawpos_window_dpi() && (win_context = get_window_dpi_awareness_context( hwnd )) &&
++        !NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( win_context ) &&
++        get_thread_dpi() != NTUSER_DPI_CONTEXT_GET_DPI( win_context ))
++    {
++        UINT thread_dpi = get_thread_dpi();
++        if ((prev_context = set_thread_dpi_awareness_context( win_context & ~NTUSER_DPI_CONTEXT_FLAG_PROCESS )))
++            TRACE( "hwnd %p: raw rect converted at the window's dpi %u, not the caller's %u\n", hwnd,
++                   NTUSER_DPI_CONTEXT_GET_DPI( win_context ), thread_dpi );
++    }
++
+     rect = map_window_rect_raw_to_virt( rect, get_thread_dpi() );
+ 
+     if (internal)
+     {
+         NtUserSetInternalWindowPos( hwnd, SW_SHOW, &rect, NULL );
++        if (prev_context) set_thread_dpi_awareness_context( prev_context );
+         return TRUE;
+     }
+ 
+     ret = NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags );
++    if (prev_context) set_thread_dpi_awareness_context( prev_context );
+     if (ret && !(flags & SWP_NOMOVE)) neutron_move_normal_rect( hwnd, raw );
+     return ret;
+ }
