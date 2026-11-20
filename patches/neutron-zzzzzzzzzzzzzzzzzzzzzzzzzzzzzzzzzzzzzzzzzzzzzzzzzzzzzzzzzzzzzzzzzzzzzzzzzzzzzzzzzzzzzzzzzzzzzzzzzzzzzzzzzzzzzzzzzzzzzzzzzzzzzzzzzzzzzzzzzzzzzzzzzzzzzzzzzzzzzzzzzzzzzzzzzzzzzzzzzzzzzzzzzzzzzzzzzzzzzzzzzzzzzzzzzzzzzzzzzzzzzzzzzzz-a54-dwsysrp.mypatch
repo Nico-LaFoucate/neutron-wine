@@ -1,0 +1,153 @@
+dwrite: default rendering parameters come from the system's text settings (Avalon.Graphics keys, ClearType setting), not constants
+
+What was seen: fsprobe round 42 on his Windows 11 PC (ClearType on, RGB): IDWriteFactory::CreateRenderingParams = gamma 1.8,
+enhanced contrast 0.5, ClearType level 1.0, pixel geometry 1 (RGB), rendering mode 0. Wine: 2.0 / 0.0 / 0.0 / 0 (FLAT) / 0, the
+constants of a FIXME in dlls/dwrite/main.c CreateMonitorRenderingParams.
+
+Mechanism (SOLID, source): CreateMonitorRenderingParams ignored the monitor and the system and returned fixed values; Wine's d2d1
+picks ClearType for D2D1_TEXT_ANTIALIAS_MODE_DEFAULT only when the default params' ClearType level is > 0, so Wine's Direct2D
+text was always grayscale and every caller that blends with the default gamma/contrast (Chromium/CEF/Skia, WPF, Windows Terminal
+style renderers) got gamma 2.0 and no contrast boost.
+
+Windows structure mirrored (sources):
+ - per display, HKCU then HKLM \Software\Microsoft\Avalon.Graphics\DISPLAYn: GammaLevel (1000..2200, /1000), EnhancedContrastLevel
+   (0..1000, /100), GrayscaleEnhancedContrastLevel (/100), ClearTypeLevel (0..100, /100), PixelStructure (0 flat, 1 RGB, 2 BGR).
+   Microsoft's WPF "ClearType Registry Settings" page (keys, ranges, per-display), Firefox all.js (ranges, "DirectWrite uses the
+   Enhanced Contrast Level"), the ClearType tuner writes these keys + HKCU overrides HKLM (BetterClearTypeTuner investigations).
+ - defaults without keys: gamma 1.8 (his PC; Microsoft's Windows Terminal dwrite_helpers: "The default value for this are the 1.8
+   gamma ratios"), enhanced contrast 0.5 (his PC; Firefox: default 50), ClearType level 1.0 (his PC; WPF/Firefox default 100),
+   grayscale enhanced contrast 1.0 (Wine already; tuner default 100), rendering mode DEFAULT (his PC; Wine test).
+ - pixel geometry without PixelStructure: from SPI_GETFONTSMOOTHINGORIENTATION (RGB -> 1, BGR -> 2). His PC: orientation 1 -> 1.
+   INFERRED: round 42 did not print whether his PC has Avalon keys (a tuner run writes PixelStructure); fsprobe2 prints them.
+ - INFERRED (no Windows measurement yet): when font smoothing is off or not ClearType (FontSmoothingType 1), ClearType level 0 and
+   geometry FLAT, so a D2D target in its default mode draws grayscale, as Windows does when ClearType is switched off. Wine before
+   this patch reported exactly that in both Types, so Type 1 output only changes by gamma 1.8 / contrast 0.5.
+   fsprobe2 run once with ClearType off on his PC settles it.
+
+What is not covered: the rendering mode stays DEFAULT also with font smoothing off entirely (Windows may report ALIASED there;
+unmeasured). Wine's d2d1 "ClearType" is a 3x horizontal coverage averaged to one alpha (no colored subpixels), and it does not
+downgrade to grayscale on alpha targets as D2D documents; both unchanged here.
+
+Kill switch NEUTRON_DWRITE_SYSTEM_RENDERING_PARAMS=0: the upstream constants.
+
+Lab evidence (lab runtime 11.10-218fp = 218pv + this patch + spi-fontsmoothingcontrast-default; fix vs kill switch, SAME runtime):
+ - fsprobe v1 (round 42's exe), Type 2: 1.8 / 0.5 / 1.0 / 1 / 0 = Windows round 42 line for line (all 13 lines of the probe equal);
+   kill = 2.0 / 0 / 0 / 0 / 0 (== 218pv). Type 1: 1.8 / 0.5 / 0 / 0 (FLAT) / 0. 64- and 32-bit dwrite agree.
+ - Registry path (tools/avtest.sh): HKCU DISPLAY1 ClearTypeLevel 50, EnhancedContrastLevel 100, GammaLevel 1400 + HKLM GammaLevel 2200,
+   PixelStructure 2 -> 1.4 / 1.0 / 0.5 / 2 (HKCU wins, HKLM fills in); Type 1 -> level 0, FLAT; kill -> constants.
+ - Wine's dwrite tests analyzer/font/layout: identical failure lines with and without the patch (0 new; 5343 pre-existing font failures
+   from the face keep-alive refcount checks and a temp-file rig error).
+ - Direct2D text in the default antialias mode (probe d2dtext.exe, opaque WIC target, Tahoma/Segoe UI 13 px): byte-identical output
+   on 218pv, fix and kill, Type 1 and 2 (Wine's rasterizer does not apply gamma/contrast; its 3x1 path averages back to the same coverage).
+ - Photoshop 96 + 168 dpi (menus, panel tabs, options bar, CEF Home), n=2 per arm: 0 px between arms at every step except steps whose
+   same-arm pairs differ just as much (thumbnail loading, floating task bar placement, Lightroom-photos row = launch order).
+   InDesign 96 (home, File menu, new document, Preferences), n=2: 0 px everywhere. Premiere 168: never calls CreateRenderingParams.
+   One dwrite gate line in every Photoshop/InDesign kill-switch log.
+ => Today no lab app shows a pixel change: the values now match Windows for apps that read them (Chromium/Skia text gamma, WPF,
+   custom D2D/DirectWrite renderers); Windows parity is the reason to ship.
+
+--- a/dlls/dwrite/main.c
++++ b/dlls/dwrite/main.c
+@@ -1473,15 +1473,102 @@
+     return IDWriteFactory7_CreateMonitorRenderingParams(iface, monitor, params);
+ }
+ 
++/* NEUTRON: the system's text rendering settings for one monitor, as Windows' DirectWrite reports them.
++ * Per-display tuner values live under Software\Microsoft\Avalon.Graphics\DISPLAYn (HKCU first, then HKLM):
++ * GammaLevel (1000..2200, /1000), EnhancedContrastLevel (0..1000, /100), GrayscaleEnhancedContrastLevel (/100),
++ * ClearTypeLevel (0..100, /100), PixelStructure (0 flat, 1 RGB, 2 BGR). Without a value Windows 11 reports gamma 1.8,
++ * enhanced contrast 0.5, ClearType level 1.0, pixel geometry RGB for FontSmoothingOrientation RGB, rendering mode
++ * DEFAULT (fsprobe round 42). When the system is not set to ClearType the level is 0 and the geometry flat, so a
++ * Direct2D target in its default antialias mode draws grayscale as the system asks.
++ * Kill switch NEUTRON_DWRITE_SYSTEM_RENDERING_PARAMS=0: upstream constants (2.0 / 0 / 1.0 / 0 / FLAT). */
++static BOOL neutron_system_rendering_params(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        char buf[8];
++        on = !(GetEnvironmentVariableA("NEUTRON_DWRITE_SYSTEM_RENDERING_PARAMS", buf, sizeof(buf)) && buf[0] == '0');
++        if (!on) ERR("neutron-gateresolved: NEUTRON_DWRITE_SYSTEM_RENDERING_PARAMS = 0 (environment)\n");
++    }
++    return on;
++}
++
++static BOOL avalon_graphics_value(const WCHAR *display, const WCHAR *name, DWORD max_value, DWORD *value)
++{
++    static const HKEY roots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
++    WCHAR path[64];
++    unsigned int i;
++    DWORD size;
++
++    swprintf(path, ARRAY_SIZE(path), L"Software\\Microsoft\\Avalon.Graphics\\%s", display);
++    for (i = 0; i < ARRAY_SIZE(roots); ++i)
++    {
++        size = sizeof(*value);
++        if (!RegGetValueW(roots[i], path, name, RRF_RT_REG_DWORD, NULL, value, &size) && *value <= max_value)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static void system_rendering_params(HMONITOR monitor, float *gamma, float *contrast, float *grayscale_contrast,
++        float *cleartype_level, DWRITE_PIXEL_GEOMETRY *geometry)
++{
++    UINT smoothing = 1, type = FE_FONTSMOOTHINGCLEARTYPE, orientation = FE_FONTSMOOTHINGORIENTATIONRGB;
++    const WCHAR *display = L"DISPLAY1", *p;
++    MONITORINFOEXW info;
++    DWORD value;
++
++    info.cbSize = sizeof(info);
++    if (monitor && GetMonitorInfoW(monitor, (MONITORINFO *)&info) && (p = wcsrchr(info.szDevice, '\\')) && p[1])
++        display = p + 1;
++
++    *gamma = 1.8f;
++    *contrast = 0.5f;
++    *grayscale_contrast = 1.0f;
++    *cleartype_level = 1.0f;
++    if (avalon_graphics_value(display, L"GammaLevel", 2200, &value) && value >= 1000) *gamma = value / 1000.0f;
++    if (avalon_graphics_value(display, L"EnhancedContrastLevel", 1000, &value)) *contrast = value / 100.0f;
++    if (avalon_graphics_value(display, L"GrayscaleEnhancedContrastLevel", 1000, &value)) *grayscale_contrast = value / 100.0f;
++    if (avalon_graphics_value(display, L"ClearTypeLevel", 100, &value)) *cleartype_level = value / 100.0f;
++
++    SystemParametersInfoW(SPI_GETFONTSMOOTHINGORIENTATION, 0, &orientation, 0);
++    if (avalon_graphics_value(display, L"PixelStructure", DWRITE_PIXEL_GEOMETRY_BGR, &value))
++        *geometry = value;
++    else
++        *geometry = orientation == FE_FONTSMOOTHINGORIENTATIONBGR ? DWRITE_PIXEL_GEOMETRY_BGR : DWRITE_PIXEL_GEOMETRY_RGB;
++
++    SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0, &smoothing, 0);
++    SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, &type, 0);
++    if (!smoothing || type != FE_FONTSMOOTHINGCLEARTYPE)
++    {
++        *cleartype_level = 0.0f;
++        *geometry = DWRITE_PIXEL_GEOMETRY_FLAT;
++    }
++
++    TRACE("%s: gamma %.3f, contrast %.3f, grayscale contrast %.3f, ClearType level %.3f, geometry %d.\n",
++            debugstr_w(display), *gamma, *contrast, *grayscale_contrast, *cleartype_level, *geometry);
++}
++
+ static HRESULT WINAPI dwritefactory_CreateMonitorRenderingParams(IDWriteFactory7 *iface, HMONITOR monitor,
+     IDWriteRenderingParams **params)
+ {
+     IDWriteRenderingParams3 *params3;
+     static int fixme_once = 0;
++    float gamma, contrast, grayscale_contrast, cleartype_level;
++    DWRITE_PIXEL_GEOMETRY geometry;
+     HRESULT hr;
+ 
+     TRACE("%p, %p, %p.\n", iface, monitor, params);
+ 
++    if (neutron_system_rendering_params())
++    {
++        system_rendering_params(monitor, &gamma, &contrast, &grayscale_contrast, &cleartype_level, &geometry);
++        hr = IDWriteFactory7_CreateCustomRenderingParams(iface, gamma, contrast, grayscale_contrast, cleartype_level,
++                geometry, DWRITE_RENDERING_MODE1_DEFAULT, DWRITE_GRID_FIT_MODE_DEFAULT, &params3);
++        *params = (IDWriteRenderingParams*)params3;
++        return hr;
++    }
++
+     if (!fixme_once++)
+         FIXME("(%p): monitor setting ignored\n", monitor);
+ 
