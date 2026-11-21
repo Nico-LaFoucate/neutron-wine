@@ -1,0 +1,127 @@
+dcomp: Drop presentations whose window was destroyed, releasing their swap chain.
+
+What was seen: Premiere Pro 2026's GPU memory (nvidia-smi, per process) rose ~72 MiB with every H.264 export
+from the Export page and never came back down -- not after 5 minutes idle, not after closing the project
+(lab, 5 exports per session; 216, 217 and 221 alike, so not a 220/221 regression).
+
+Mechanism: each time Export mode opens, Premiere creates a new preview window ("DroverLord - Window Class")
+and a windowed D3D12 swap chain on it (vkd3d-proton, via DXVK's dxgi); when it leaves Export mode it destroys
+the window and releases the chain. DXVK's PresentBase hook hands every windowed chain to
+dcomp_register_external(), and register_presentation() keeps a reference on the chain in its presentation.
+That reference was dropped only when another chain registered for the same window or when a composition
+target for that window was released. A plain windowed chain has no target, and the next Export page uses a
+new window, so every chain stayed alive: dcomp "live registrations" 2 -> 7 over 5 exports, vkd3d
+NEUTRON-SC-CREATE live=6 destroyed=0, one more VkSwapchainKHR per export (Vulkan layer object count) -- the
+swap chain images are driver-internal, which is why vkAllocateMemory totals and CUDA allocations stayed flat
+while the process grew.
+
+Windows behavior: nothing but the application holds a reference on a windowed swap chain; when its window is
+destroyed DWM drops what it showed for it. Our presentation list is Neutron-only bookkeeping for the GDI blit;
+a presentation whose window no longer exists can never blit again.
+
+Fix: the presentation worker checks every 16 ticks (~0.3 s) for presentations whose window is gone and drops
+them exactly as a target release does (async release off the locks, shared px section unmapped). The app's
+own Release then destroys the chain as on Windows.
+
+Not covered: a chain the application itself keeps after destroying its window stays alive (same as Windows).
+Presentations whose window still exists but that the app stopped presenting are unchanged.
+
+Lab evidence (11.10-221dr = 221 + this patch; dcomp.dll x86_64/i386 the only files that differ from 221; Premiere Pro 2026, nv49 project,
+5 H.264 hardware exports per session from the Export page, then 5 min idle, then project closed; same build, kill switch A/B;
+every session started at 1-min load <= 12, start load in brackets; GPU MiB = nvidia-smi per process 25 s after each export):
+  kill fK1 [3.3]  1384 1452 1528 1596 1680 | idle 5 min 1676 | closed 1513 | vkd3d swap chains created 6 destroyed 0 | dcomp registrations 1 -> 7
+  fix  fD2 [11.8] 1298 1288 1288 1288 1290 | idle 5 min 1290 | closed 1091 | created 6 destroyed 6 (never more than 2 live) | 1,2,3,2,3,...,2,1
+  fix  dD1 [7.7]  1300 1298 1294 1296 1296 | idle 5 min 1296 | closed 1101 | created 6 destroyed 6 | 1,2,3,2,3,...,2,1
+  kill dK1 [3.4]  1383 1449 1523 1595 1667 | idle 5 min 1664 | closed 1501 | created 6 destroyed 0 | 1 -> 7
+  (fix fD3 [8.7]: 1308 1298 1298 - 1300, export 4 not started by the harness; closed 1101.) Every export 4496 frames; 216 and 217 without
+  the patch grow the same way as the kill arm (+68..+74 MiB per export). The Export page preview, re-created on a new window each time,
+  shows the current frame on every entry (screenshots, fix arm). Load rose above 12 during most sessions (other lab work); the numbers
+  are the same within 15 MiB across loaded and quiet sessions.
+Other users of the registration path, fix vs kill on the same build: Photoshop 2026 (canvas strokes, Camera Raw, Image Size x2, dock
+resize x3) and Illustrator (GPU on: new document x2, GPU/CPU preview toggle) render the same in both arms; the fix drops 3 (Photoshop)
+and 1 (Illustrator) presentations of destroyed windows, the kill arm leaves Photoshop with one stale registration.
+
+Kill switch: NEUTRON_DCOMP_DEAD_WINDOW_REAP=0.
+
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1270,6 +1270,44 @@
+ static int neutron_ztree_diag(void);
+ static void ztree_dump(void);
+ 
++/* NEUTRON dead-window reap (2026-11-20, Premiere GPU memory +72 MiB per H.264 export): a presentation holds a
++ * reference on its swap chain (register_presentation takes the QI ref) and was released only when another chain
++ * registered for the same window or a composition target for it was released. DXVK's Present hook registers plain
++ * windowed chains too (dcomp_register_external), and those windows never get a target: Premiere's Export-page
++ * preview creates a new window + D3D12 swap chain each time Export mode opens, destroys the window and releases the
++ * chain when it leaves -- and our registration kept every chain alive (registrations 2 -> 7 over 5 exports, vkd3d
++ * NEUTRON-SC-CREATE live=6 destroyed=0, ~72 MiB of swap chain images each). On Windows nothing but the application
++ * holds a windowed swap chain; DWM drops what it showed for a window when the window is destroyed. A presentation
++ * whose window no longer exists can never blit again, so drop it (and its reference) like a target release does.
++ * Kill switch NEUTRON_DCOMP_DEAD_WINDOW_REAP=0. */
++static int neutron_dead_window_reap(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        char b[8];
++        v = (GetEnvironmentVariableA("NEUTRON_DCOMP_DEAD_WINDOW_REAP", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        ERR("neutron-gateresolved: NEUTRON_DCOMP_DEAD_WINDOW_REAP = %d\n", v);
++    }
++    return v;
++}
++
++/* Called with blit_cs and presentations_cs held: move the presentations of destroyed windows to *removed. */
++static void collect_dead_window_presentations(struct list *removed)
++{
++    struct presentation *p, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(p, next, &presentations, struct presentation, entry)
++    {
++        if (!p->hwnd || IsWindow(p->hwnd)) continue;
++        ERR("neutron-deadreap: window %p is gone; dropping its presentation (swapchain %p)\n", p->hwnd, p->swapchain);
++        if (p->present_hwnd && p->present_hwnd != p->hwnd && IsWindow(p->present_hwnd))
++            RemovePropW(p->present_hwnd, L"__wine_dcomp_present");
++        list_remove(&p->entry);
++        list_add_tail(removed, &p->entry);
++    }
++}
++
+ static DWORD WINAPI presentations_proc(void *arg)
+ {
+     struct presentation **snap = NULL;
+@@ -1278,6 +1316,7 @@
+     for (;;)
+     {
+         struct presentation *p;
++        struct list dead = LIST_INIT(dead);
+         int nlive = 0;
+         static ULONGLONG regt;
+         static unsigned int tick;
+@@ -1290,6 +1329,7 @@
+ 
+         EnterCriticalSection(&blit_cs);
+         EnterCriticalSection(&presentations_cs);
++        if (!(tick % 16) && neutron_dead_window_reap()) collect_dead_window_presentations(&dead);
+         tick0 = neutron_qpc_ms();
+         blit_ms_d3d = blit_ms_gdi = blit_ms_px = 0;
+         LIST_FOR_EACH_ENTRY(p, &presentations, struct presentation, entry) nlive++;
+@@ -1394,6 +1434,18 @@
+         }
+         if (!unlocked) LeaveCriticalSection(&presentations_cs);
+         LeaveCriticalSection(&blit_cs);
++        /* final releases off the locks, as in unregister_presentations_for_hwnd */
++        {
++            struct presentation *dp, *dnext;
++            LIST_FOR_EACH_ENTRY_SAFE(dp, dnext, &dead, struct presentation, entry)
++            {
++                list_remove(&dp->entry);
++                release_swapchain_async(dp->swapchain, dp->staging);
++                if (dp->px_view) UnmapViewOfFile(dp->px_view);
++                if (dp->px_map) CloseHandle(dp->px_map);
++                free(dp);
++            }
++        }
+         {
+             LONGLONG took = neutron_qpc_ms() - tick0;
+             if (took >= 1000)

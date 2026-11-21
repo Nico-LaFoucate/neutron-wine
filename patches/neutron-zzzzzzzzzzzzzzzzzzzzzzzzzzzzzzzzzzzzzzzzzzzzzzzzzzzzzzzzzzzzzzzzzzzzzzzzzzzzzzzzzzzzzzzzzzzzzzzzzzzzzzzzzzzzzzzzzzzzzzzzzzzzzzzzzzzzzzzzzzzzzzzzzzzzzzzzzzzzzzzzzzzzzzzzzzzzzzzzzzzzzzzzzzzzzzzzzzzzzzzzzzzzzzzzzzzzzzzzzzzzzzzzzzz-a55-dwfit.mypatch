@@ -1,0 +1,661 @@
+dwrite: glyph run analyses fit glyphs at the device size and place them by Windows' sub-pixel rules (dw-natural-fit)
+
+What he saw (Toon Boom Storyboard Pro 27.1, Qt 6.4.2, runtime 220, 168 dpi): the trial screen shows uneven letter
+spacing: "mu st", "Ac tivate", "l icense", "27.1." gaps. The text is otherwise crisp and nothing is clipped.
+
+Mechanism (lab trace, capped ERR lines in create_glyphrunanalysis): on a scaled display Qt 6 uses its DirectWrite font
+engine. It takes natural (design, fractional) advances from GetDesignGlyphMetrics and draws every glyph through its own
+IDWriteFactory::CreateGlyphRunAnalysis: "Segoe UI" (= Selawik here) em 17 / 12 / 28 with a transform scale of 1.75,
+rendering mode NATURAL_SYMMETRIC (NATURAL for em 12), measuring mode NATURAL, the fraction of the glyph's x position in
+the transform's dx. Before it draws, Qt asks one glyph at 12 fractions and uses as many positions as it gets
+different images.
+Wine's glyph run analysis, in every rendering mode:
+  - set the FreeType size to the truncated em size (17) and ignored the transform scale, loaded the glyph with full
+    fitting in x and y (FreeType's autohinter: Selawik has no instructions), and only then stretched the fitted outline
+    by 1.75: stems and side bearings sat on a grid of 1.75 device pixels;
+  - truncated the glyph origin to a whole pixel, so all 12 images were identical and Qt fell back to one position
+    per pixel (it rounds each glyph's pen position).
+Fitted-then-stretched glyph boxes on rounded positions against natural advances = gaps off by up to 3 px.
+None of the win32u text rules is involved (NEUTRON_ONE_ADVANCE_PER_SIZE=0, NEUTRON_FONT_SMOOTHING_REGISTRY=0,
+FontSmoothingType 1: same gaps, the first two pixel-identical); runtimes 219 and 216 show the same mechanism.
+
+Windows 11 (probe dwprobe.exe on his PC, round 44: Segoe UI, size 17 x transform scale 1.75, 64 positions per pixel;
+team/sbgap/probe/dwprobe-win-output.txt):
+  - SCALE: all four modes (GDI_CLASSIC, GDI_NATURAL, NATURAL, NATURAL_SYMMETRIC) draw 17 px x 1.75 exactly like
+    29.75 px x 1.0, and 29.75 px differs from 29 px: the glyph is fitted at em size x transform scale.
+  - PHASE x, NATURAL and NATURAL_SYMMETRIC, by transform and by origin: 7 images of 64, changing at 64ths
+    0 6 16 27 38 48 59 = the nearest sixth of a pixel (the 7th image is the next whole pixel).
+  - PHASE y: NATURAL_SYMMETRIC 6 images, changing at 0 7 20 32 45 58 = the nearest fifth of a pixel; NATURAL 2 images,
+    changing at 32 = the nearest whole pixel.
+  - PHASE x, GDI_CLASSIC and GDI_NATURAL: 2 images, changing at 32 = the nearest whole pixel (Wine truncated).
+  - ADVANCE (GetGdiCompatibleGlyphMetrics at 29.75 px, "must"): 25.784 16.865 12.885 9.922 px = the whole-pixel
+    advances 26 17 13 10 of a 30 px em, reported in design units of a 30 px em. Wine: 25.000 15.994 11.999 9.994 =
+    the advances of a 29 px em (size truncated for the glyph) converted with 29.75.
+
+Fix, for glyph run analyses in GDI_CLASSIC, GDI_NATURAL, NATURAL and NATURAL_SYMMETRIC:
+  - font.c: each glyph origin is split into whole pixels and a fraction by the mode's rule: NATURAL modes x = nearest
+    sixth; NATURAL_SYMMETRIC y = nearest fifth; NATURAL y and GDI x = nearest whole pixel. The fraction (7 bits with the
+    fit kind) goes to the backend and into the glyph cache key (bbox and bitmap entries): at most 6 images per glyph
+    in NATURAL, 30 in NATURAL_SYMMETRIC, 1 in the GDI modes.
+  - freetype.c: when the transform only scales, the FreeType size is em size x scale (no stretching afterwards), so
+    fitting happens at the size the glyph has on the device: the fractional size in the NATURAL modes, the nearest
+    whole size with the font's full fitting in the GDI modes. In the NATURAL modes TrueType fonts without any
+    instructions (no fpgm, no prep, maxSizeOfInstructions 0: Selawik, Wine's Tahoma) load with FT_LOAD_TARGET_LIGHT =
+    fitting in y only; fonts with instructions and CFF fonts keep FreeType's default. The outline is shifted by the
+    fraction before the box is taken and the bitmap drawn.
+  - font.c, GDI-compatible advances (GetGdiCompatibleGlyphMetrics, GetGdiCompatibleGlyphAdvances, GDI-compatible
+    layouts): the size is rounded to the nearest whole pixel for the glyph AND for the conversion to design units
+    (was: truncated for the glyph, fractional for the conversion). Whole sizes are unchanged.
+  - font.c, glyph cache: the per-face cap goes from 32 KB to 30 x 32 KB (960 KB) while the fix is on. 32 KB was sized
+    for one image per glyph and size; with up to 30 images a scrolling list evicted on 54 % of its lookups (bench below).
+    NEUTRON_DWRITE_GLYPH_CACHE_KB still overrides it.
+  - Rotating / shearing transforms keep the old load path (plus the fraction). ALIASED, OUTLINE and
+    NATURAL_SYMMETRIC_DOWNSAMPLED runs are untouched. Embedded bitmap strikes are still used where they were.
+This is DirectWrite-wide: Direct2D text (Adobe apps' menus and panel tabs) takes the same path.
+
+Not covered / not asked on Windows: y in the GDI modes (still truncated), ALIASED runs, bearings in
+GetGdiCompatibleGlyphMetrics (still scaled by the fractional size), a transform in the GDI-compatible advance calls
+(still ignored, FIXME as before). "Segoe UI" is Selawik here, a font without instructions: FreeType's autohinter
+decides its GDI-compatible advances, e.g. "t" at 30 px = 11 px where Windows' Segoe UI gives 10 (the other three
+letters of the probe line match Windows to the thousandth). ClearType 3x1 textures still carry one coverage value
+per pixel (no per-stripe coverage), so x positions resolve through grayscale edges.
+
+Lab evidence (runtime 11.10-221nh = 221 + this dwrite; F = fix, K = F + NEUTRON_DW_NATURAL_FIT=0):
+  dwprobe under Wine, K == stock 221 byte for byte. F vs Windows 11:
+    PHASE x NATURAL / NATURAL_SYMMETRIC (transform and origin)   Windows 7 of 64 at 0 6 16 27 38 48 59   F the same   K 1
+    PHASE y NATURAL_SYMMETRIC                                    Windows 6 at 0 7 20 32 45 58            F the same   K 1
+    PHASE y NATURAL                                              Windows 2 at 0 32                       F the same   K 1
+    PHASE x GDI_CLASSIC / GDI_NATURAL                            Windows 2 at 0 32                       F the same   K 1
+    SCALE, all four modes: 17 x 1.75 == 29.75 x 1, 29.75 != 29   Windows yes                             F yes        K 17 x 1.75 != 29.75 x 1, 29.75 == 29
+    ADVANCE GDI classic px "must" at 29.75                       25.784 16.865 12.885 9.922              F 25.784 16.865 12.885 10.909   K 25.000 15.994 11.999 9.994
+    GAPS per glyph, 12ths, NATURAL_SYMMETRIC rms / max px        0.20 / 0.45                             F 0.17 / 0.47   K 1.28 / 2.77
+    GAPS one run, GDI_CLASSIC rms / max px                       0.63 / 1.23                             F 0.70 / 1.36   K 1.06 / 1.99
+  Storyboard Pro 27.1 trial screen at 168 dpi (signed-in copy, nothing clicked; gap error = measured gap minus the
+  font's own side bearings + kerning at 29.75 px, two body lines, tools/gaps.py), n=2 per arm, each pair pixel-identical:
+    K   rms 1.10 / 1.14 px, max 2.82 / 2.95 px, 18 + 18 pairs off by >= 1 px
+    F   rms 0.25 / 0.31 px, max 0.60 / 0.77 px, 0 pairs off by >= 1 px
+
+  In-app Storyboard Pro at 168 dpi (Continue Trial, Welcome, Create Project, menus, PDF export dialog, captions, tool
+  properties; fresh signed-in copy per run, n=2 per arm): same-arm pairs 0 px in 17 of 20 steps (the rest = text caret);
+  dialog text line F rms 0.29 / max 0.68 px, 0 pairs off by >= 1 px; K 0.86 / 1.78 px, 10 pairs ("Creat e Project",
+  "aft er", "Format :"). 159 differing regions viewed: glyph-level only, no layout or content change.
+  Regression, F vs K, n=2 per arm, every differing region viewed (team/sbgap2/out/*.png): Photoshop 96 and 168,
+  InDesign 96, Premiere 168, After Effects 168: differences only inside DirectWrite text (strings end about 1 px
+  further right in F); no layout, wrap or content change; Win32 menus, InDesign document and Preferences 0 px.
+  Cost (bench dwbench: 60 text lines, one analysis each, em 12 x 1.75, 400 frames scrolled by 0.37 px; n=2):
+    32 KB cache:  NATURAL_SYMMETRIC F 11.46 ms/frame, NATURAL F 6.08, K 0.58 (46 % cache hits, 1.9 M evictions)
+    960 KB cache: NATURAL_SYMMETRIC F 0.82 / 0.82, NATURAL F 0.71 / 0.71, GDI_CLASSIC F 0.57 / 0.56; K 0.57 / 0.57;
+                  first frame F 5.4 ms, K 1.2 ms; cache peak 451 KB (K 35 KB); working set 25.4 MB against 25.0 MB.
+    Apps (RSS and CPU at the end of the same steps): no difference outside run-to-run spread.
+  Wine conformance tests, 221 vs F vs K: dwrite font / layout / analyzer and d2d1: identical failure and todo lines
+  (font 5321 pre-existing in all three, layout 0, analyzer 0, d2d1 the known 2), 0 new.
+
+Kill switch: NEUTRON_DW_NATURAL_FIT=0 (read in dwrite.dll; logs one neutron-gateresolved line). It restores every rule
+above, the GDI-compatible advance size and the 32 KB cache included.
+
+--- a/dlls/dwrite/dwrite_private.h
++++ b/dlls/dwrite/dwrite_private.h
+@@ -677,6 +677,7 @@
+     RECT bbox;
+     BYTE *buf;
+     DWRITE_MATRIX *m;
++    unsigned int natural; /* NEUTRON dw-natural-fit: see NEUTRON_DW_FIT in unixlib.h */
+ };
+ 
+ enum dwrite_outline_tags
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -40,6 +40,8 @@
+ static LONG neutron_glyph_peak;
+ static LONG neutron_face_inits, neutron_face_clears;
+ 
++static BOOL neutron_dw_natural_fit(void);
++
+ static size_t neutron_glyph_cache_max(void)
+ {
+     static size_t v;
+@@ -48,7 +50,10 @@
+         char buf[16];
+         DWORD n = GetEnvironmentVariableA("NEUTRON_DWRITE_GLYPH_CACHE_KB", buf, sizeof(buf));
+         unsigned kb = (n && n < sizeof(buf)) ? (unsigned)atoi(buf) : 0;
+-        v = kb ? (size_t)kb * 1024 : 0x8000;   /* 32 KB = the historical default */
++        /* 32 KB = the historical default, sized for ONE image per glyph and size. dw-natural-fit keeps up to 30
++         * (6 x positions x 5 y positions in NATURAL_SYMMETRIC): at 32 KB a scrolling list of 60 text lines evicted
++         * on 54 % of its lookups and took 11.4 ms a frame instead of 0.8 (bench dwbench, peak use 451 KB). */
++        v = kb ? (size_t)kb * 1024 : neutron_dw_natural_fit() ? 30 * 0x8000 : 0x8000;
+     }
+     return v;
+ }
+@@ -211,6 +216,10 @@
+     struct get_glyph_bbox_params params;
+     struct cache_entry *entry;
+ 
++    /* NEUTRON dw-natural-fit: the box depends on the fitting and on the fraction of the position. */
++    if ((params.natural = bitmap->natural))
++        key.mode |= (bitmap->natural & 0x7f) << 9;
++
+     params.object = fontface->get_font_object(fontface);
+     params.simulations = bitmap->simulations;
+     params.glyph = bitmap->glyph;
+@@ -265,6 +274,9 @@
+     params.pitch = bitmap->pitch;
+     params.bitmap = bitmap->buf;
+     params.is_1bpp = is_1bpp;
++    /* NEUTRON dw-natural-fit: the image depends on the fitting and on the fraction of the position. */
++    if ((params.natural = bitmap->natural))
++        key.mode |= (bitmap->natural & 0x7f) << 9;
+     matrix_2x2_from_dwrite_matrix(&params.m, bitmap->m ? bitmap->m : &identity);
+ 
+     key.m = params.m;
+@@ -481,6 +493,7 @@
+     RECT bounds;
+     BYTE *bitmap;
+     UINT32 max_glyph_bitmap_size;
++    BOOL natural_fit; /* NEUTRON dw-natural-fit: on for this run */
+ };
+ 
+ struct dwrite_colorglyphenum
+@@ -1405,6 +1418,15 @@
+     return hr;
+ }
+ 
++/* NEUTRON dw-natural-fit: GDI-compatible advances are those of the WHOLE pixel size nearest to the requested one
++ * (Windows 11: Segoe UI at 29.75 px gives the advances of 30 px: 26 17 13 10 px for "must", reported in design units
++ * of a 30 px em). The size used to be truncated for the glyph and left fractional for the conversion. */
++static float neutron_gdi_compatible_size(float size)
++{
++    float whole = floorf(size + 0.5f);
++    return (whole >= 1.0f && whole < 65536.0f && neutron_dw_natural_fit()) ? whole : size;
++}
++
+ static inline int round_metric(FLOAT metric)
+ {
+     return (int)floorf(metric + 0.5f);
+@@ -1425,7 +1447,7 @@
+     struct dwrite_fontface *fontface = impl_from_IDWriteFontFace5(iface);
+     UINT32 adjustment = fontface_get_horz_metric_adjustment(fontface);
+     DWRITE_MEASURING_MODE mode;
+-    FLOAT scale, size;
++    FLOAT scale, size, gdi_size;
+     HRESULT hr = S_OK;
+     UINT32 i;
+ 
+@@ -1436,6 +1458,7 @@
+         FIXME("transform is not supported, %s\n", debugstr_matrix(m));
+ 
+     size = emSize * ppdip;
++    gdi_size = neutron_gdi_compatible_size(size);
+     scale = size / fontface->metrics.designUnitsPerEm;
+     mode = use_gdi_natural ? DWRITE_MEASURING_MODE_GDI_NATURAL : DWRITE_MEASURING_MODE_GDI_CLASSIC;
+ 
+@@ -1450,11 +1473,11 @@
+         if (FAILED(hr))
+             break;
+ 
+-        ret->advanceWidth = fontface_get_glyph_advance(fontface, size, glyphs[i], mode, &has_contours);
++        ret->advanceWidth = fontface_get_glyph_advance(fontface, gdi_size, glyphs[i], mode, &has_contours);
+         if (has_contours)
+-            ret->advanceWidth = round_metric(ret->advanceWidth * fontface->metrics.designUnitsPerEm / size + adjustment);
++            ret->advanceWidth = round_metric(ret->advanceWidth * fontface->metrics.designUnitsPerEm / gdi_size + adjustment);
+         else
+-            ret->advanceWidth = round_metric(ret->advanceWidth * fontface->metrics.designUnitsPerEm / size);
++            ret->advanceWidth = round_metric(ret->advanceWidth * fontface->metrics.designUnitsPerEm / gdi_size);
+ 
+ #define SCALE_METRIC(x) ret->x = round_metric(round_metric((design.x) * scale) / scale)
+         SCALE_METRIC(leftSideBearing);
+@@ -1597,6 +1620,7 @@
+             if (transform && memcmp(transform, &identity, sizeof(*transform)))
+                 FIXME("Transform is not supported.\n");
+ 
++            emsize = neutron_gdi_compatible_size(emsize);
+             advance = fontface_get_glyph_advance(fontface, emsize, glyph, measuring_mode, &has_contours);
+             if (has_contours)
+                 advance = round_metric(advance * fontface->metrics.designUnitsPerEm / emsize + adjustment);
+@@ -6092,6 +6116,91 @@
+     return v;
+ }
+ 
++/* NEUTRON dw-natural-fit: where and at what size a glyph run analysis fits its glyphs.
++ *
++ * Seen: Toon Boom Storyboard Pro 27.1 (Qt 6.4) on a 175 % display draws its text with uneven letter gaps
++ * ("mu st", "Ac tivate", "l icense"). Qt's DirectWrite font engine (used whenever Qt scales for the display) lays
++ * glyphs out on the font's natural, fractional advances and asks one glyph run analysis per glyph: size 17, transform
++ * scale 1.75, mode NATURAL_SYMMETRIC, the fraction of the glyph's position in the transform. It first asks the same
++ * glyph at 12 fractions and uses as many positions as it gets different images.
++ *
++ * Before: every mode loaded the glyph at the truncated size WITHOUT the transform, fully grid-fitted in both
++ * directions (FreeType's autohinter for a font without instructions, such as Selawik), then stretched the fitted
++ * outline by the transform, and truncated the position. So stems sat on a grid of 1.75 device pixels, all 12 images
++ * were the same (Qt then rounds every glyph to a whole pixel), and gaps were off by up to 3 px.
++ *
++ * Windows 11 (probe dwprobe.exe, Segoe UI, size 17 x transform 1.75, 64 positions per pixel):
++ *   - all four modes fit the glyph at em size x transform scale (17 x 1.75 draws the same image as 29.75 x 1);
++ *   - NATURAL and NATURAL_SYMMETRIC place a glyph in x at the nearest SIXTH of a pixel (images change at 6 16 27 38
++ *     48 59 of 64, the last step being the next whole pixel), by transform and by origin alike;
++ *   - NATURAL_SYMMETRIC places it in y at the nearest FIFTH of a pixel (changes at 7 20 32 45 58); NATURAL rounds y
++ *     to the nearest pixel;
++ *   - GDI_CLASSIC and GDI_NATURAL round x to the nearest pixel (change at 32).
++ *
++ * Now: the same rules. The backend sets the size to em size x transform scale (whole pixels for the GDI modes,
++ * fractional for the NATURAL modes), fits y only in the NATURAL modes when the font has no instructions of its own,
++ * and shifts the outline by the fraction. Transforms that rotate or shear keep the old load path (plus the
++ * fraction). Not asked on Windows and left alone: y in the GDI modes, ALIASED and the other modes.
++ *
++ * Kill switch: NEUTRON_DW_NATURAL_FIT=0. */
++static BOOL neutron_dw_natural_fit(void)
++{
++    static int on = -1;
++
++    if (on < 0)
++    {
++        char buf[8];
++        on = !(GetEnvironmentVariableA("NEUTRON_DW_NATURAL_FIT", buf, sizeof(buf)) && buf[0] == '0');
++        if (!on) ERR("neutron-gateresolved: NEUTRON_DW_NATURAL_FIT = 0 (environment)\n");
++    }
++    return on;
++}
++
++/* Nearest 1/steps of a pixel: whole pixels in *whole, the step (0 .. steps - 1) returned. */
++static unsigned int neutron_origin_steps(float v, unsigned int steps, int *whole)
++{
++    float fl = floorf(v);
++    unsigned int step = (v - fl) * steps + 0.5f;
++
++    if (step >= steps)
++    {
++        fl += 1.0f;
++        step = 0;
++    }
++    *whole = fl;
++    return step;
++}
++
++/* Whole-pixel position of a glyph of the run; returns what the backend needs for the rest (0 = old behaviour). */
++static unsigned int glyphrunanalysis_glyph_position(const struct dwrite_glyphrunanalysis *analysis,
++        const D2D_POINT_2F *origin, int *x, int *y)
++{
++    unsigned int ret;
++
++    *x = glyph_origin_coord(origin->x);
++    *y = glyph_origin_coord(origin->y);
++
++    if (!analysis->natural_fit || !(origin->x > -1e9f && origin->x < 1e9f) || !(origin->y > -1e9f && origin->y < 1e9f))
++        return 0;
++
++    switch (analysis->rendering_mode)
++    {
++        case DWRITE_RENDERING_MODE1_GDI_CLASSIC:
++        case DWRITE_RENDERING_MODE1_GDI_NATURAL:
++            neutron_origin_steps(origin->x, 1, x);
++            return NEUTRON_DW_FIT_GDI;
++        case DWRITE_RENDERING_MODE1_NATURAL:
++            ret = NEUTRON_DW_FIT | neutron_origin_steps(origin->x, 6, x);
++            neutron_origin_steps(origin->y, 1, y);
++            return ret;
++        case DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC:
++            ret = NEUTRON_DW_FIT | neutron_origin_steps(origin->x, 6, x);
++            return ret | (neutron_origin_steps(origin->y, 5, y) << 3);
++        default:
++            return 0;
++    }
++}
++
+ /* Size in bytes of a texture of this run covering r, computed without overflow. */
+ static UINT64 glyphrunanalysis_texture_size(const struct dwrite_glyphrunanalysis *analysis, const RECT *r)
+ {
+@@ -6124,8 +6233,10 @@
+     for (i = 0; i < analysis->run.glyphCount; i++) {
+         RECT *bbox = &glyph_bitmap.bbox;
+         UINT32 bitmap_size;
++        int origin_x, origin_y;
+ 
+         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
++        glyph_bitmap.natural = glyphrunanalysis_glyph_position(analysis, &analysis->origins[i], &origin_x, &origin_y);
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+         bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
+@@ -6133,7 +6244,7 @@
+         if (bitmap_size > analysis->max_glyph_bitmap_size)
+             analysis->max_glyph_bitmap_size = bitmap_size;
+ 
+-        OffsetRect(bbox, glyph_origin_coord(analysis->origins[i].x), glyph_origin_coord(analysis->origins[i].y));
++        OffsetRect(bbox, origin_x, origin_y);
+         UnionRect(&analysis->bounds, &analysis->bounds, bbox);
+     }
+ 
+@@ -6212,10 +6323,11 @@
+     for (i = 0; i < analysis->run.glyphCount; ++i)
+     {
+         BYTE *src = glyph_bitmap.buf, *dst;
+-        int x, y, width, height;
++        int x, y, width, height, origin_x, origin_y;
+         unsigned int is_1bpp;
+ 
+         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
++        glyph_bitmap.natural = glyphrunanalysis_glyph_position(analysis, &analysis->origins[i], &origin_x, &origin_y);
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+         if (IsRectEmpty(bbox))
+@@ -6233,7 +6345,7 @@
+             continue;
+         }
+ 
+-        OffsetRect(bbox, glyph_origin_coord(analysis->origins[i].x), glyph_origin_coord(analysis->origins[i].y));
++        OffsetRect(bbox, origin_x, origin_y);
+ 
+         /* blit to analysis bitmap */
+         dst = get_pixel_ptr(analysis->bitmap, analysis->texture_type, bbox, &analysis->bounds);
+@@ -6322,15 +6434,16 @@
+     {
+         RECT glyph_rect, part;
+         unsigned int is_1bpp;
+-        int x, y;
++        int x, y, origin_x, origin_y;
+ 
+         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
++        glyph_bitmap.natural = glyphrunanalysis_glyph_position(analysis, &analysis->origins[i], &origin_x, &origin_y);
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+         if (IsRectEmpty(bbox))
+             continue;
+ 
+         glyph_rect = *bbox;
+-        OffsetRect(&glyph_rect, glyph_origin_coord(analysis->origins[i].x), glyph_origin_coord(analysis->origins[i].y));
++        OffsetRect(&glyph_rect, origin_x, origin_y);
+         if (!IntersectRect(&part, &glyph_rect, bounds))
+             continue;
+ 
+@@ -6540,6 +6653,8 @@
+     analysis->IDWriteGlyphRunAnalysis_iface.lpVtbl = &glyphrunanalysisvtbl;
+     analysis->refcount = 1;
+     analysis->rendering_mode = desc->rendering_mode;
++    analysis->natural_fit = desc->rendering_mode >= DWRITE_RENDERING_MODE1_GDI_CLASSIC
++            && desc->rendering_mode <= DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC && neutron_dw_natural_fit();
+ 
+     if (desc->rendering_mode == DWRITE_RENDERING_MODE1_ALIASED
+             || desc->aa_mode == DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)
+--- a/dlls/dwrite/freetype.c
++++ b/dlls/dwrite/freetype.c
+@@ -75,6 +75,7 @@
+ MAKE_FUNCPTR(FT_Init_FreeType);
+ MAKE_FUNCPTR(FT_Library_Version);
+ MAKE_FUNCPTR(FT_Load_Glyph);
++MAKE_FUNCPTR(FT_Load_Sfnt_Table);
+ MAKE_FUNCPTR(FT_Matrix_Multiply);
+ MAKE_FUNCPTR(FT_MulDiv);
+ MAKE_FUNCPTR(FT_New_Memory_Face);
+@@ -87,6 +88,7 @@
+ MAKE_FUNCPTR(FT_Outline_New);
+ MAKE_FUNCPTR(FT_Outline_Transform);
+ MAKE_FUNCPTR(FT_Outline_Translate);
++MAKE_FUNCPTR(FT_Set_Char_Size);
+ MAKE_FUNCPTR(FT_Set_Pixel_Sizes);
+ #undef MAKE_FUNCPTR
+ 
+@@ -141,6 +143,7 @@
+     LOAD_FUNCPTR(FT_Init_FreeType)
+     LOAD_FUNCPTR(FT_Library_Version)
+     LOAD_FUNCPTR(FT_Load_Glyph)
++    LOAD_FUNCPTR(FT_Load_Sfnt_Table)
+     LOAD_FUNCPTR(FT_Matrix_Multiply)
+     LOAD_FUNCPTR(FT_MulDiv)
+     LOAD_FUNCPTR(FT_New_Memory_Face)
+@@ -153,6 +156,7 @@
+     LOAD_FUNCPTR(FT_Outline_New)
+     LOAD_FUNCPTR(FT_Outline_Transform)
+     LOAD_FUNCPTR(FT_Outline_Translate)
++    LOAD_FUNCPTR(FT_Set_Char_Size)
+     LOAD_FUNCPTR(FT_Set_Pixel_Sizes)
+ #undef LOAD_FUNCPTR
+ 
+@@ -565,39 +569,128 @@
+     return TRUE;
+ }
+ 
+-static NTSTATUS get_glyph_bbox(void *args)
++/* NEUTRON dw-natural-fit (see font.c): a TrueType font without instructions (no 'fpgm', no 'prep', no glyph
++ * programs: Selawik, Wine's Tahoma) is fitted by FreeType's autohinter. Its light target fits y only, which is
++ * what the NATURAL modes do. Fonts with instructions and CFF fonts keep FreeType's default, which already leaves
++ * x alone. The answer is kept in the face's generic slot (unused otherwise): 1 = no instructions, 2 = other. */
++static BOOL face_has_no_instructions(FT_Face face)
++{
++    if (!face->generic.data)
++    {
++        FT_ULong len = 0, fpgm = 0, prep = 0;
++        TT_MaxProfile *maxp;
++        UINT_PTR ret = 2;
++
++        if (FT_IS_SFNT(face) && !pFT_Load_Sfnt_Table(face, FT_MAKE_TAG('g','l','y','f'), 0, NULL, &len) && len &&
++                (maxp = pFT_Get_Sfnt_Table(face, ft_sfnt_maxp)) && !maxp->maxSizeOfInstructions)
++        {
++            if (pFT_Load_Sfnt_Table(face, FT_MAKE_TAG('f','p','g','m'), 0, NULL, &fpgm)) fpgm = 0;
++            if (pFT_Load_Sfnt_Table(face, FT_MAKE_TAG('p','r','e','p'), 0, NULL, &prep)) prep = 0;
++            if (!fpgm && !prep) ret = 1;
++        }
++        face->generic.data = (void *)ret;
++    }
++    return (UINT_PTR)face->generic.data == 1;
++}
++
++/* Sets the size and loads the glyph for get_glyph_bbox() / get_glyph_bitmap(); the returned glyph has every
++ * transform applied. With 'natural' set (NEUTRON_DW_FIT...) and a transform that only scales, the scale goes into
++ * the size, so the glyph is fitted at the size it has on the device: a whole size and the font's full fitting for
++ * the GDI modes, the fractional size and fitting in y only for the NATURAL modes. The fraction of the position
++ * (sixths of a pixel in x, fifths in y) shifts the outline. */
++static FT_Size load_glyph_for_bitmap(FT_Face face, unsigned int glyph_index, unsigned int simulations, float emsize,
++        const MATRIX_2X2 *matrix, unsigned int natural, FT_Glyph *glyph)
+ {
+-    pthread_mutex_lock(&freetype_lock);
+-    struct get_glyph_bbox_params *params = args;
+-    FT_Face face = FaceFromObject(params->object);
+-    FT_Glyph glyph = NULL;
+-    FT_BBox bbox = { 0 };
++    BOOL gdi = natural == NEUTRON_DW_FIT_GDI;
++    float bold_size = emsize;
+     BOOL needs_transform;
++    FT_Int32 load_flags;
+     FT_Matrix m;
+     FT_Size size;
+ 
+-    SetRectEmpty(params->bbox);
++    *glyph = NULL;
+ 
+-    if (!(size = freetype_set_face_size(face, params->emsize)))
+-        { pthread_mutex_unlock(&freetype_lock); return STATUS_UNSUCCESSFUL; }
++    if (natural && FT_IS_SCALABLE(face) && matrix->m12 == 0.0f && matrix->m21 == 0.0f
++            && matrix->m11 > 0.0f && matrix->m22 > 0.0f)
++    {
++        BOOL scaled = matrix->m11 != 1.0f || matrix->m22 != 1.0f || emsize != (float)(FT_UInt)emsize;
++        float size_x = emsize * matrix->m11, size_y = emsize * matrix->m22;
+ 
+-    needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(params->simulations, &params->m, &m);
++        if (gdi)
++        {
++            size_x = (FT_UInt)(size_x + 0.5f);
++            size_y = (FT_UInt)(size_y + 0.5f);
++            if (size_x < 1.0f) size_x = 1.0f;
++            if (size_y < 1.0f) size_y = 1.0f;
++        }
+ 
+-    if (pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
++        if (pFT_New_Size(face, &size)) return NULL;
++        pFT_Activate_Size(size);
++        if (gdi ? pFT_Set_Pixel_Sizes(face, size_x, size_y)
++                : pFT_Set_Char_Size(face, size_x * 64.0f + 0.5f, size_y * 64.0f + 0.5f, 72, 72))
++        {
++            pFT_Done_Size(size);
++            return NULL;
++        }
++        bold_size = size_x;
++        needs_transform = get_glyph_transform(simulations, &identity_2x2, &m);
++        if (gdi)
++            load_flags = needs_transform ? FT_LOAD_NO_BITMAP : 0;
++        else
++        {
++            load_flags = (needs_transform || scaled) ? FT_LOAD_NO_BITMAP : 0;
++            if (face_has_no_instructions(face)) load_flags |= FT_LOAD_TARGET_LIGHT;
++        }
++    }
++    else
++    {
++        if (!(size = freetype_set_face_size(face, emsize))) return NULL;
++        needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(simulations, matrix, &m);
++        load_flags = needs_transform ? FT_LOAD_NO_BITMAP : 0;
++    }
++
++    if (pFT_Load_Glyph(face, glyph_index, load_flags))
+     {
+-        WARN("Failed to load glyph %u.\n", params->glyph);
+         pFT_Done_Size(size);
+-        { pthread_mutex_unlock(&freetype_lock); return STATUS_UNSUCCESSFUL; }
++        return NULL;
+     }
+ 
+-    pFT_Get_Glyph(face->glyph, &glyph);
++    pFT_Get_Glyph(face->glyph, glyph);
+     if (needs_transform)
+     {
+-        if (params->simulations & DWRITE_FONT_SIMULATIONS_BOLD)
+-            embolden_glyph(glyph, params->emsize);
++        if (simulations & DWRITE_FONT_SIMULATIONS_BOLD)
++            embolden_glyph(*glyph, bold_size);
+ 
+         /* Includes oblique and user transform. */
+-        pFT_Glyph_Transform(glyph, &m, NULL);
++        pFT_Glyph_Transform(*glyph, &m, NULL);
++    }
++
++    if (natural && !gdi && (natural & 0x3f) && (*glyph)->format == FT_GLYPH_FORMAT_OUTLINE)
++    {
++        /* 26.6: sixths of a pixel to the right, fifths of a pixel down */
++        FT_Pos dx = ((natural & 7) * 64 + 3) / 6, dy = (((natural >> 3) & 7) * 64 + 2) / 5;
++        pFT_Outline_Translate(&((FT_OutlineGlyph)*glyph)->outline, dx, -dy);
++    }
++
++    return size;
++}
++
++static NTSTATUS get_glyph_bbox(void *args)
++{
++    pthread_mutex_lock(&freetype_lock);
++    struct get_glyph_bbox_params *params = args;
++    FT_Face face = FaceFromObject(params->object);
++    FT_Glyph glyph = NULL;
++    FT_BBox bbox = { 0 };
++    FT_Size size;
++
++    SetRectEmpty(params->bbox);
++
++    if (!(size = load_glyph_for_bitmap(face, params->glyph, params->simulations, params->emsize, &params->m,
++            params->natural, &glyph)))
++    {
++        WARN("Failed to load glyph %u.\n", params->glyph);
++        { pthread_mutex_unlock(&freetype_lock); return STATUS_UNSUCCESSFUL; }
+     }
+ 
+     pFT_Glyph_Get_CBox(glyph, FT_GLYPH_BBOX_PIXELS, &bbox);
+@@ -712,40 +805,22 @@
+     pthread_mutex_lock(&freetype_lock);
+     struct get_glyph_bitmap_params *params = args;
+     FT_Face face = FaceFromObject(params->object);
+-    BOOL needs_transform;
+     BOOL ret = FALSE;
+     FT_Glyph glyph;
+     FT_Size size;
+-    FT_Matrix m;
+ 
+     *params->is_1bpp = 0;
+ 
+-    if (!(size = freetype_set_face_size(face, params->emsize)))
++    if (!(size = load_glyph_for_bitmap(face, params->glyph, params->simulations, params->emsize, &params->m,
++            params->natural, &glyph)))
+         { pthread_mutex_unlock(&freetype_lock); return STATUS_UNSUCCESSFUL; }
+ 
+-    needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(params->simulations, &params->m, &m);
+-
+-    if (!pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
+-    {
+-        pFT_Get_Glyph(face->glyph, &glyph);
+-
+-        if (needs_transform)
+-        {
+-            if (params->simulations & DWRITE_FONT_SIMULATIONS_BOLD)
+-                embolden_glyph(glyph, params->emsize);
+-
+-            /* Includes oblique and user transform. */
+-            pFT_Glyph_Transform(glyph, &m, NULL);
+-        }
+-
+-        if (params->mode == DWRITE_RENDERING_MODE1_ALIASED)
+-            ret = freetype_get_aliased_glyph_bitmap(params, glyph);
+-        else
+-            ret = freetype_get_aa_glyph_bitmap(params, glyph);
+-
+-        pFT_Done_Glyph(glyph);
+-    }
++    if (params->mode == DWRITE_RENDERING_MODE1_ALIASED)
++        ret = freetype_get_aliased_glyph_bitmap(params, glyph);
++    else
++        ret = freetype_get_aa_glyph_bitmap(params, glyph);
+ 
++    pFT_Done_Glyph(glyph);
+     pFT_Done_Size(size);
+ 
+     { pthread_mutex_unlock(&freetype_lock); return ret; }
+@@ -994,6 +1069,7 @@
+         float emsize;
+         MATRIX_2X2 m;
+         PTR32 bbox;
++        ULONG natural;
+     } const *params32 = args;
+     struct get_glyph_bbox_params params =
+     {
+@@ -1003,6 +1079,7 @@
+         params32->emsize,
+         params32->m,
+         ULongToPtr(params32->bbox),
++        params32->natural,
+     };
+ 
+     return get_glyph_bbox(&params);
+@@ -1022,6 +1099,7 @@
+         int pitch;
+         PTR32 bitmap;
+         PTR32 is_1bpp;
++        ULONG natural;
+     } const *params32 = args;
+     struct get_glyph_bitmap_params params =
+     {
+@@ -1035,6 +1113,7 @@
+         params32->pitch,
+         ULongToPtr(params32->bitmap),
+         ULongToPtr(params32->is_1bpp),
++        params32->natural,
+     };
+ 
+     return get_glyph_bitmap(&params);
+--- a/dlls/dwrite/unixlib.h
++++ b/dlls/dwrite/unixlib.h
+@@ -69,6 +69,7 @@
+     float emsize;
+     MATRIX_2X2 m;
+     RECT *bbox;
++    unsigned int natural; /* NEUTRON dw-natural-fit: 0, NEUTRON_DW_FIT_GDI, or NEUTRON_DW_FIT | x sixths | y fifths << 3 */
+ };
+ 
+ struct get_glyph_bitmap_params
+@@ -83,8 +84,15 @@
+     int pitch;
+     BYTE *bitmap;
+     unsigned int *is_1bpp;
++    unsigned int natural; /* NEUTRON dw-natural-fit: 0, NEUTRON_DW_FIT_GDI, or NEUTRON_DW_FIT | x sixths | y fifths << 3 */
+ };
+ 
++/* NEUTRON dw-natural-fit: how a glyph of a glyph run analysis is fitted and placed (7 bits, part of the cache key).
++ * NEUTRON_DW_FIT: fit at em size x transform scale; bits 0-2 = x position in sixths of a pixel, bits 3-5 = y position
++ * in fifths of a pixel (NATURAL modes). NEUTRON_DW_FIT_GDI: fit at the whole device size (GDI modes), no fractions. */
++#define NEUTRON_DW_FIT     0x40
++#define NEUTRON_DW_FIT_GDI 0x7f
++
+ struct get_design_glyph_metrics_params
+ {
+     UINT64 object;
