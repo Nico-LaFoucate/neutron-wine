@@ -1,19 +1,47 @@
-ntdll: on the first critical-section timeout, log every thread's stack (hang report)
+ntdll: hang report once per (section, owner) pair, not once per process (log every thread's stack)
 
 A critical section wait that times out logs "wait timed out in thread X, blocked by Y": THAT a
 process is stuck, never WHERE. Neutron#27 (Lightroom Classic greyed out, four workers blocked by a
 fifth) and Neutron#19 (preview build stuck) left nothing to act on.
 
-On the first timeout in a process (after 5 s), log one line per thread: its name, where it is
-executing, and the return addresses on its stack as module+offset, with the lock's OWNER and the
-WAITER marked. Each thread is suspended only to copy its registers and the top of its stack; while
-one is suspended this makes system calls only (no heap, loader or PEB lock). Frames come from a
-stack scan for return addresses after call instructions, so a stale address can appear.
-Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_HANG_REPORT=0.
+On a timeout (the first after 5 s, then every 60 s), log one line per thread: its name, where it
+is executing, and the return addresses on its stack as module+offset, with the lock's OWNER and
+the WAITER marked. Each thread is suspended only to copy its registers and the top of its stack;
+while one is suspended this makes system calls only (no heap, loader or PEB lock). Frames come
+from a stack scan for return addresses after call instructions, so a stale address can appear.
+
+v2 (Neutron#57): v1 reported once per PROCESS. After Effects 26.5 spends that one report at
+startup on a harmless wait: a worker waits on a static AfterFXLib lock (RVA 0x20F98A0) that the
+main thread holds from startup, and the wait repeats every 60 s while AE works normally. So a real
+After Effects freeze could never be reported (the reporter's logs and every lab log show it).
+v2 reports once per (section, owner thread) pair: the 60 s retries of the same stuck wait print
+nothing new; a new lock, or the same lock held by another thread, reports. When the main thread
+itself gets stuck on another lock, or a thread blocks on another lock the main thread holds, that
+is a new pair and it reports. At most 4 reports per process; the next 12 new pairs get one line
+each ("not reported, 4 reports already in this process"), then nothing. Fixed 16-entry table, no
+allocation on the wait path. One reporter at a time: waits that time out together queue (50 ms
+sleeps, give up after 60 s and retry at their next timeout). The module range cache is emptied at
+the start of each report (v1 relied on running once). Report line formats are unchanged.
+
+Not covered: a second thread waiting on the SAME section with the SAME owner does not report
+again (in AE that is the startup lock, held for good by design); a stall that is not a critical
+section wait (event, mutex, SRW lock, message wait) does not report at all, as in v1.
+
+Windows: no such report exists; diagnostic logging only, no wait result changes.
+
+Lab (hangrearm, 11-22, runtime 11.10-224hr = 224 + this ntdll.dll 64+32; test exe hangt.c, n=2
+per arm, identical): one lock held for good, one waiter, 135 s: 1 report, 3 timeouts (224: same).
+Four new pairs over 80 s (worker/worker, worker/worker, worker waits on main, main waits on
+worker) plus a 2nd waiter on the first pair: 4 reports, the 2nd waiter none (224: 1 report).
+20 / 64 pairs at once: 4 reports + 12 lines, all in the first timeout wave, nothing at the 65 s
+retries; 32-bit same. Contention under 5 s: 0 timeouts, 0 reports. NEUTRON_HANG_REPORT=0: 0
+reports. After Effects 26.5 on 224hr: the startup report once, then the 60 s retries print no
+new report.
+Kill switch NEUTRON_HANG_REPORT=0.
 
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c
-@@ -292,6 +292,262 @@
+@@ -292,6 +292,307 @@
  }
  
  
@@ -24,7 +52,7 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 + * Y". That says THAT a process is stuck, never WHERE: Neutron#27 (Lightroom Classic greyed out,
 + * four workers blocked by a fifth) and Neutron#19 (preview build stuck) left nothing to act on.
 + *
-+ * On the FIRST timeout in a process this writes one line per thread: its name, where it is
++ * On a timeout this writes one line per thread: its name, where it is
 + * executing, and the return addresses found on its stack, as module+offset -- the lock's owner
 + * and the waiter marked. Each thread is suspended only for as long as it takes to copy its
 + * registers and the top of its stack, then resumed; the analysis runs afterwards. While a thread
@@ -35,15 +63,32 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 + * executable image), not an unwind: a scan needs no unwind tables and no loader lock. It can list
 + * a stale return address now and then; the first frames are the reliable ones.
 + *
-+ * Once per process. Costs nothing until a wait has already timed out.
++ * Once per (section, owner) pair: a wait that times out again and again on the same lock held by
++ * the same thread is the same stall, so its 60 s retries print nothing new. A different pair -- a
++ * new lock, or the same lock now held by another thread -- is a new stall and reports again. An
++ * app can spend a report at startup on a lock that one thread holds for good (After Effects 26.5:
++ * a worker waits on an AfterFXLib lock the main thread holds from startup, Neutron#57); a freeze
++ * later still reports, because the thread that freezes waits on some other pair. At most
++ * NEUTRON_HANG_MAX_REPORTS reports per process; each further new pair gets one line, up to
++ * NEUTRON_HANG_MAX_PAIRS pairs, then nothing. Fixed tables, no allocation on this path.
++ * Costs nothing until a wait has already timed out.
 + * Kill switch NEUTRON_HANG_REPORT=0.
 + * ========================================================================================= */
 +
 +#define NEUTRON_HANG_MAX_FRAMES 14
 +#define NEUTRON_HANG_SCAN_BYTES (32 * 1024)
 +
++#define NEUTRON_HANG_MAX_REPORTS 4
++#define NEUTRON_HANG_MAX_PAIRS 16
++
 +static int neutron_hang_gate = -1;
-+static LONG neutron_hang_done;
++
++/* The (section, owner) pairs already seen, reported or past the cap. Guarded by
++ * neutron_hang_busy, which also keeps the range cache and the reports one at a time. */
++struct neutron_hang_pair { RTL_CRITICAL_SECTION *crit; ULONG owner; };
++static struct neutron_hang_pair neutron_hang_pairs[NEUTRON_HANG_MAX_PAIRS];
++static unsigned int neutron_hang_npairs, neutron_hang_reports;
++static LONG neutron_hang_busy;
 +
 +static void neutron_hang_resolve_gate( RTL_CRITICAL_SECTION *crit )
 +{
@@ -68,7 +113,8 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 +}
 +
 +/* Executable image ranges and non-image ranges already looked up, so the scan of a 32 KB stack
-+ * costs a handful of system calls, not thousands. Static: only the one reporting thread uses it. */
++ * costs a handful of system calls, not thousands. Static: only the one reporting thread uses it
++ * (neutron_hang_busy); emptied at the start of each report, as modules may have come and gone. */
 +struct neutron_hang_range { ULONG_PTR start, end, base; char name[40]; BOOL image; };
 +static struct neutron_hang_range neutron_hang_ranges[256];
 +static unsigned int neutron_hang_nranges, neutron_hang_next;
@@ -139,7 +185,7 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 +    return snprintf( out, room, " %p", (void *)addr );
 +}
 +
-+static void neutron_hang_thread( HANDLE pid, HANDLE tid, RTL_CRITICAL_SECTION *crit, void *scan,
++static void neutron_hang_thread( HANDLE pid, HANDLE tid, ULONG owner, void *scan,
 +                                 ULONG_PTR waiter_sp, ULONG_PTR waiter_pc )
 +{
 +    OBJECT_ATTRIBUTES attr;
@@ -210,7 +256,7 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 +
 +    len = snprintf( line, sizeof(line), "neutron-hang: tid %04lx%s%s \"%s\" at",
 +                    HandleToULong( tid ),
-+                    HandleToULong( crit->OwningThread ) == HandleToULong( tid ) ? " OWNER" : "",
++                    owner == HandleToULong( tid ) ? " OWNER" : "",
 +                    self ? " WAITER" : "", tname );
 +    if (pc) len += neutron_hang_format( line + len, sizeof(line) - len, pc );
 +    else len += snprintf( line + len, sizeof(line) - len, " ?" );
@@ -239,9 +285,34 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 +    HANDLE pid = ULongToHandle( GetCurrentProcessId() );
 +    ULONG offset = 0, i;
 +
++    /* One snapshot of the owner: the pair is keyed on it and the report marks it. */
++    ULONG owner = HandleToULong( crit->OwningThread );
++
 +    if (neutron_hang_gate < 0) neutron_hang_resolve_gate( crit );
 +    if (neutron_hang_gate == 0) return;
-+    if (InterlockedCompareExchange( &neutron_hang_done, 1, 0 )) return;
++    /* One thread in here at a time. Waits that time out together (a pool behind one stuck lock)
++     * queue here, a system call per 50 ms; after 60 s a thread gives up, leaves its pair
++     * unrecorded and tries again at its next timeout. A report never waits for this. */
++    for (i = 0; InterlockedCompareExchange( &neutron_hang_busy, 1, 0 ); i++)
++    {
++        LARGE_INTEGER delay = {.QuadPart = -50 * (LONGLONG)10000};
++        if (i == 1200) return;
++        NtDelayExecution( FALSE, &delay );
++    }
++    for (i = 0; i < neutron_hang_npairs; i++)
++        if (neutron_hang_pairs[i].crit == crit && neutron_hang_pairs[i].owner == owner) goto unlock;
++    if (neutron_hang_npairs == NEUTRON_HANG_MAX_PAIRS) goto unlock;
++    neutron_hang_pairs[neutron_hang_npairs].crit = crit;
++    neutron_hang_pairs[neutron_hang_npairs].owner = owner;
++    neutron_hang_npairs++;
++    if (neutron_hang_reports == NEUTRON_HANG_MAX_REPORTS)
++    {
++        ERR( "neutron-hang: section %p %s: thread %04lx waited, owner %04lx; not reported, %u reports already in this process\n",
++             crit, debugstr_a( crit_section_get_name( crit ) ), GetCurrentThreadId(), owner, neutron_hang_reports );
++        goto unlock;
++    }
++    neutron_hang_reports++;
++    neutron_hang_nranges = neutron_hang_next = 0;
 +
 +    if (NtAllocateVirtualMemory( NtCurrentProcess(), &buf, 0, &size, MEM_COMMIT, PAGE_READWRITE ) ||
 +        NtAllocateVirtualMemory( NtCurrentProcess(), &scan, 0, &scan_size, MEM_COMMIT, PAGE_READWRITE ) ||
@@ -261,9 +332,9 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 +
 +    ERR( "neutron-hang: section %p %s: thread %04lx waited, owner %04lx; %lu threads follow (NEUTRON_HANG_REPORT=0 turns this off)\n",
 +         crit, debugstr_a( crit_section_get_name( crit ) ), GetCurrentThreadId(),
-+         HandleToULong( crit->OwningThread ), (unsigned long)proc->dwThreadCount );
++         owner, (unsigned long)proc->dwThreadCount );
 +    for (i = 0; i < proc->dwThreadCount; i++)
-+        neutron_hang_thread( pid, proc->ti[i].ClientId.UniqueThread, crit, scan, waiter_sp, waiter_pc );
++        neutron_hang_thread( pid, proc->ti[i].ClientId.UniqueThread, owner, scan, waiter_sp, waiter_pc );
 +    ERR( "neutron-hang: end of report\n" );
 +
 +done:
@@ -271,12 +342,14 @@ Once per process; costs nothing until a wait has timed out. Kill switch NEUTRON_
 +    if (buf) NtFreeVirtualMemory( NtCurrentProcess(), &buf, &size, MEM_RELEASE );
 +    size = 0;
 +    if (scan) NtFreeVirtualMemory( NtCurrentProcess(), &scan, &size, MEM_RELEASE );
++unlock:
++    InterlockedExchange( &neutron_hang_busy, 0 );
 +}
 +
  /******************************************************************************
   *      RtlpWaitForCriticalSection   (NTDLL.@)
   */
-@@ -318,6 +574,7 @@
+@@ -318,6 +619,7 @@
  
          ERR( "section %p %s wait timed out in thread %04lx, blocked by %04lx, retrying (%u sec)\n",
               crit, debugstr_a(crit_section_get_name(crit)), GetCurrentThreadId(), HandleToULong(crit->OwningThread), timeout );
