@@ -1,0 +1,158 @@
+winewayland: follow-atomic -- no frame between a follow's move and its WM_DPICHANGED resize
+
+His words (11-28, 230d): "The file dialog scales properly on the 100% monitor now, but the file dialog window itself
+flickers when moving via drag between screens. Seems to be because of the edge snapping, but I could be wrong".
+
+Mechanism (MEASURED, lab desk with his layout: 3840x2160 @1.75 + 1920x1080 @1 at 2195,94, his KWin snap settings =
+KWin defaults; KWin geometry watcher + +timestamp/+waylanddrv logs):
+When KWin moves a window to the other output, follow-output-normal moves it in Win32 to that monitor with
+SWP_NOSIZE and win32u sends WM_DPICHANGED; the file dialog applies the suggested rect. Between the two, the window
+was committed at its OLD pixel size and the NEW scale: the Open dialog (1097x617 logical) showed for a frame as
+627x353 logical (1097x617 px @1.75) or 1920x1080 logical (1920x1080 px @1). KWin re-fits a window that changes size
+under an interactive move around the grab point, so the frame jumped and its center crossed back over the boundary;
+KWin's output for the window (center rule) and the preferred scale flipped back, the follow ran again with the
+reverse transient, and so on for as long as the pointer stayed within ~1/2 window of the boundary: his 10:28 AM log
+106 WM_DPICHANGED in one drag, lab B1/B2 n=2 the same strict 168<->96 alternation. A fast drag showed one such frame
+per crossing (the jump without the loop).
+Not KWin snapping: with Border/WindowSnapZone 0 on the nested KWin the loop is the same (lab N1).
+
+Windows: during an interactive move a per-monitor-v2 window gets ONE WM_DPICHANGED when the larger part of it crosses
+to the other monitor; the application applies the suggested rect before the desktop is composed again; no frame shows
+the old size at the new dpi, nothing oscillates.
+
+Fix: while the follow's move and the WM_DPICHANGED it causes run (synchronously, inside the SetWindowPos), the
+toplevel is not reconfigured or committed (wayland_surface_reconfigure / wayland_surface_can_reconfigure answer
+FALSE, so the flush waits with its bounds dirty); the compositor sees the window once, at the new scale and the new
+size. The hold is capped at 1 s. Log line "neutron-follow-atomic: hwnd=... moved and resized for the new dpi before
+its next commit: RECT". Kill switch NEUTRON_FOLLOW_ATOMIC=0.
+
+Not covered: an application that resizes LATER (posts its own resize after WM_DPICHANGED) still shows its old size at
+the new dpi until it does -- as on Windows. Maximized/fullscreen follows are unchanged (they never straddle).
+
+Lab evidence (desk fdflick, his layout, top panel 32 on mon 1, PS 2027 lab copy, Open dialog dragged slow ~240 px/s and fast,
+both ways; KWin geometry watcher; counts = the dialog's WM_DPICHANGED over 4 drags / KWin width changes in the
+returning slow drag):
+  230d  B1 22 / 29, B2 20 / 26 (strict 168<->96 alternation, KWin output V0/V1 alternating) -- base rate n=2
+  230d  N1 (Border/WindowSnapZone 0) 22 / 29 -- snapping is not the cause
+  230e  E1 4 / 0, E2 4 / 0 (one per crossing, width 1097 logical constant in every move) -- n=2
+  230e + NEUTRON_FOLLOW_ATOMIC=0  K1 20 / 26 -- back
+  Photoshop / Illustrator main windows dragged (un-maximized) to the 100% screen: 230e M2/I1 vs 230d M3/I0 the same
+  single WM_DPICHANGED, work-area constraint and final geometry; Illustrator on 230d showed one 1247-logical transient
+  frame, 230e none.
+Base: built winewayland.so (x86_64-unix + i386-unix) from the unmodified 230 tree, stripped == 230d's.
+Applies to the 230 line (dry-run -F0 on b230); does NOT apply to 231.1 (window.c differs there: port separately).
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -490,6 +490,7 @@
+     uint32_t neutron_first_output;
+     uint32_t neutron_followed_output;   /* NEUTRON follow-once: the output follow-output-normal last settled on */
+     DWORD neutron_follow_time;          /* NEUTRON app-move: tick of the last follow-output-normal move (the user's) */
++    DWORD neutron_follow_hold;          /* NEUTRON follow-atomic: tick while a follow's move + WM_DPICHANGED run (no commit) */
+     DWORD neutron_app_move_time;        /* NEUTRON app-move: tick of the last app move handled (rate limit) */
+     DWORD neutron_app_move_n;           /* NEUTRON app-move: app moves handled in the last 10 s */
+     /* NEUTRON owned-sendback (wayland_surface.c): an owned toplevel's place as the compositor last showed it while
+@@ -623,6 +624,15 @@
+ 
+ /* NEUTRON session-strict: every commit of a wayland_surface's own wl_surface goes through here, so the session code
+  * knows whether the wl_surface has ever been committed (see neutron_session_restore_toplevel in wayland.c). */
++/* NEUTRON follow-atomic: see neutron_follow_output_normal (window.c). A toplevel whose follow-output move and the
++ * application's WM_DPICHANGED resize are in progress shows nothing in between; capped at 1 s so a stuck flag cannot
++ * freeze a window. */
++static inline BOOL neutron_follow_held(const struct wayland_surface *surface)
++{
++    return surface->neutron_follow_hold && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
++           NtGetTickCount() - surface->neutron_follow_hold < 1000;
++}
++
+ static inline void neutron_surface_commit(struct wayland_surface *surface)
+ {
+     surface->neutron_wl_committed = TRUE;
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -3585,6 +3585,12 @@
+      * (the work-area crop, or none). */
+     const RECT *content = NULL;
+ 
++    if (neutron_follow_held(surface))   /* NEUTRON follow-atomic */
++    {
++        TRACE("hwnd=%p follow in progress: not reconfigured\n", surface->hwnd);
++        return FALSE;
++    }
++
+     win_width = surface->window.rect.right - surface->window.rect.left;
+     win_height = surface->window.rect.bottom - surface->window.rect.top;
+ 
+@@ -3672,6 +3678,8 @@
+     win_height = surface->window.rect.bottom - surface->window.rect.top;
+     wayland_surface_coords_from_window(surface, win_width, win_height, &width, &height);
+ 
++    if (neutron_follow_held(surface)) return FALSE;   /* NEUTRON follow-atomic: the flush waits, bounds stay dirty */
++
+     switch (surface->role)
+     {
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -3136,6 +3136,34 @@
+ }
+ 
+ static __thread BOOL neutron_in_follow;   /* follow-once: never re-entered from the messages its own move sends */
++
++/* NEUTRON follow-atomic (11-28, his "the file dialog window itself flickers when moving via drag between screens").
++ * MEASURED (lab fdflick A1, his layout, 230d): dragging the Open dialog across the 175%/100% boundary, the follow below
++ * moves the window to the other monitor with SWP_NOSIZE and win32u then sends WM_DPICHANGED, whose handler resizes
++ * it to the suggested rect. Between the two, the window was committed once at its OLD pixel size and the NEW scale:
++ * 1920x1080 px at 1.75 = 1097x617 logical instead of 1920x1080, every crossing. KWin redraws a window that changes
++ * size under an interactive move around the grab point, so the frame jumped by up to ~140 px and shrank to 57% for a
++ * frame -- and the compositor's preferred scale for the surface, taken from that jumped geometry, flipped back to the
++ * old output: follow again, the reverse transient, and so on, 52 WM_DPICHANGED in 2.6 s while the pointer stayed
++ * near the boundary (his 10:28 AM log: 106 in one drag). On Windows the window is moved by the move loop and gets ONE
++ * WM_DPICHANGED when the larger part of it crosses; the application applies the suggested rect before the desktop is
++ * composed again, so no frame ever shows the old size at the new dpi. Do the same: while the follow's move and the
++ * WM_DPICHANGED it causes run, the toplevel is not reconfigured or committed (its flush waits with its bounds dirty);
++ * the compositor sees the window once, at the new scale and the new size. Kill switch NEUTRON_FOLLOW_ATOMIC=0. */
++static BOOL neutron_follow_atomic_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_FOLLOW_ATOMIC", TRUE);
++    return on;
++}
++
++static void neutron_follow_hold_set(HWND hwnd, BOOL hold)
++{
++    struct wayland_win_data *data;
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface) data->wayland_surface->neutron_follow_hold = hold ? (NtGetTickCount() | 1) : 0;
++    wayland_win_data_release(data);
++}
+ static __thread BOOL neutron_follow_force;   /* NEUTRON app-move fallback: follow even onto an output followed before */
+ 
+ static uint32_t neutron_followed_output(HWND hwnd, BOOL set, uint32_t id)
+@@ -3373,12 +3401,26 @@
+         }
+     }
+     neutron_in_follow = TRUE;
++    if (neutron_follow_atomic_on()) neutron_follow_hold_set(hwnd, TRUE);   /* NEUTRON follow-atomic */
+     neutron_driver_setpos(hwnd, new_rect, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                           SWP_NOSENDCHANGING);   /* NEUTRON pm-move-after: moved, then WM_DPICHANGED */
+     context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+     neutron_follow_constrain(hwnd, out_mon, &out_mi.rcWork);
+     neutron_follow_owned(hwnd, &win, r, out_mon, &out_mi.rcWork);
+     NtUserSetThreadDpiAwarenessContext(context);
++    if (neutron_follow_atomic_on())
++    {
++        RECT done = {0};
++        struct wayland_win_data *fd;
++        neutron_follow_hold_set(hwnd, FALSE);
++        if ((fd = wayland_win_data_get(hwnd)))
++        {
++            done = fd->rects.window;
++            wayland_win_data_release(fd);
++        }
++        ERR("neutron-follow-atomic: hwnd=%p moved and resized for the new dpi before its next commit: %s\n", hwnd,
++            wine_dbgstr_rect(&done));
++    }
+     neutron_in_follow = FALSE;
+ }
+ 
