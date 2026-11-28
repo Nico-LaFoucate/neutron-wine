@@ -1,0 +1,130 @@
+dcomp: hold a module reference for the threads dcomp.dll starts (pin for the lifetime threads, ref + FreeLibraryAndExitThread for reapers)
+
+What he saw (lab c4d, 11-27): every quit of Maxon Cinema 4D 2026, Team Render Client and Team Render Server (installed by After
+Effects) crashed, 6 of 6 on runtimes 230 and 231; winedbg --auto then hung in 3 of 6 and kept wineserver/services alive.
+
+Mechanism (c4d3 +seh,+loaddll, SOLID): at quit the app's main thread unloads its gui.module, and the loader unloads our builtin
+dcomp.dll with it. dcomp's presentations (blit) thread -- started once by presentations_init, for(;;) { ...; Sleep(16); } --
+wakes in unmapped code (fault at dcomp+0x7CD8); the dispatcher calls Maxon's crash handler, already unloaded too, and the nested
+fault starts winedbg. dcomp started three kinds of threads (presentations_proc and the opt-in freeze watch, both until process
+exit; one swapchain_reaper_proc per retired swap chain) and held no reference on itself.
+
+Windows: a DLL that runs its own threads keeps itself loaded while they run. Documented pattern: the thread takes a reference with
+GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) and drops it with FreeLibraryAndExitThread ("allows threads that are
+executing within a DLL to safely free the DLL in which they are executing and terminate themselves"); a thread that never ends
+pins the module (GET_MODULE_HANDLE_EX_FLAG_PIN: "the module stays loaded until the process is terminated, no matter how many times
+FreeLibrary is called"). Windows' own dcomp.dll composes in DWM, so nothing of it runs on after an unload (INFERRED).
+
+Fix: presentations_init pins dcomp before it starts the process-lifetime threads; release_swapchain_async gives each reaper its
+own reference, which the reaper drops with FreeLibraryAndExitThread after its release (FreeLibrary right away if CreateThread
+fails). An app's FreeLibrary of dcomp is then the no-op it is for any pinned DLL; process exit is unchanged.
+
+Not covered: other builtins that run their own threads are not changed here (wintab32's tablet pump thread has the same shape,
+see the dcpin notes). The kill switch keeps the old behavior.
+
+Lab (dcpin, 11-27, runtimes 11.10-230d = 230c + this dcomp, 11.10-231.1d = 231.1 + this dcomp; nested 2-output desk, 168 dpi):
+- C4D 2026 License Manager -> Quit, 230d: n=2 (+1 on a second desk layout) gone in ~2 s, no fault, 0 processes left at +30 s;
+  log "pinned dcomp.dll" in both C4D processes.
+- Team Render Client, window closed (X), 230d: n=2 clean, 0 left.
+- C4D 2026 on 231.1d: n=1 clean, 0 left.
+- Kill switch NEUTRON_DCOMP_THREAD_REF=0 on 230d (same prefix): "Unhandled page fault on execute access to 6FFFF7FA1DE0" (=
+  c4d's crash), winedbg + wineserver + services still alive at +90 s. n=1.
+- Photoshop 2026 on 230d (new document, strokes, 2 min idle, Ctrl+Q Don't Save): normal UI, 3 reapers queued/3 released
+  through FreeLibraryAndExitThread, quit clean, no fault. n=1.
+Base before the edit: built dcomp x86_64+i386 == the shipped 230c/231.1 modules (PE stamps zeroed).
+
+Kill switch: NEUTRON_DCOMP_THREAD_REF=0 (no pin, no reaper reference).
+
+--- a/dlls/dcomp/device.c	2026-11-27 19:00:55.381022251 -0500
++++ b/dlls/dcomp/device.c	2026-11-27 19:00:55.383022320 -0500
+@@ -378,16 +378,45 @@
+  * reaper idles (0%% CPU); the render thread, the blit thread and the process
+  * survive. Worst case is one parked thread + one leaked presenter per
+  * workspace switch, instead of GPU-process death. */
++/* NEUTRON dcomp-thread-ref (2026-11-27): this DLL starts its own threads -- the presentations (blit) thread and the
++ * opt-in freeze watch, both of which run until the process exits, and a one-shot reaper per retired swap chain --
++ * but held no reference on itself. An app that loads dcomp.dll through one of its own modules and unloads that
++ * module before exiting unmaps dcomp under its running threads: Maxon Cinema 4D 2026 (and Team Render Client/Server)
++ * unloads gui.module.xdl64 at quit, the loader unloads our builtin dcomp.dll with it, the blit thread wakes from
++ * Sleep in unmapped code (fault at dcomp+0x7CD8), the exception reaches Maxon's crash handler -- already unloaded
++ * too -- and winedbg --auto starts, sometimes hanging and keeping wineserver alive (6/6 quits on 230/231).
++ * Windows' documented rule for a DLL that runs its own threads: each thread holds a reference on the module
++ * (GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) and drops it on its way out with
++ * FreeLibraryAndExitThread; a thread that lives until process exit pins the module instead
++ * (GET_MODULE_HANDLE_EX_FLAG_PIN: "the module stays loaded until the process is terminated"). We do exactly that:
++ * presentations_init pins dcomp before it starts the process-lifetime threads, and every reaper thread holds its own
++ * reference until FreeLibraryAndExitThread. FreeLibrary of dcomp by the app is then the ordinary no-op it is for any
++ * pinned DLL. Kill switch NEUTRON_DCOMP_THREAD_REF=0 (no pin, no reaper reference: the old behavior). */
++static BOOL neutron_dcomp_thread_ref(void)
++{
++    static int gate = -1;
++
++    if (gate < 0)
++    {
++        char b[8];
++        gate = (GetEnvironmentVariableA("NEUTRON_DCOMP_THREAD_REF", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        ERR("neutron-gateresolved: NEUTRON_DCOMP_THREAD_REF = %d\n", gate);
++    }
++    return gate;
++}
++
+ struct swapchain_reaper_item
+ {
+     IDXGISwapChain *swapchain;
+     ID3D11Texture2D *staging;
++    HMODULE module; /* NEUTRON dcomp-thread-ref: this thread's reference on dcomp.dll, or NULL */
+ };
+ 
+ static DWORD WINAPI swapchain_reaper_proc(void *arg)
+ {
+     struct swapchain_reaper_item *item = arg;
+     ULONGLONG t0 = GetTickCount64();
++    HMODULE module = item->module;
+ 
+     if (item->staging) ID3D11Texture2D_Release(item->staging);
+     if (item->swapchain) IDXGISwapChain_Release(item->swapchain);
+@@ -399,6 +428,8 @@
+     ERR("neutron-reap: released swapchain=%p staging=%p in %llu ms\n",
+         item->swapchain, item->staging, GetTickCount64() - t0);
+     free(item);
++    /* NEUTRON dcomp-thread-ref: drop this thread's module reference only once no dcomp code runs on it */
++    if (module) FreeLibraryAndExitThread(module, 0);
+     return 0;
+ }
+ 
+@@ -413,6 +444,9 @@
+     {
+         item->swapchain = swapchain;
+         item->staging = staging;
++        if (neutron_dcomp_thread_ref() &&
++            !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)swapchain_reaper_proc, &item->module))
++            item->module = NULL;
+         if ((thread = CreateThread(NULL, 0, swapchain_reaper_proc, item, 0, NULL)))
+         {
+             ERR("neutron-reap: queued async release of retired swapchain=%p staging=%p\n",
+@@ -420,6 +454,7 @@
+             CloseHandle(thread);
+             return;
+         }
++        if (item->module) FreeLibrary(item->module);
+         free(item);
+     }
+     /* Allocation/thread failure: fall back to the old synchronous release. */
+@@ -1830,6 +1865,17 @@
+ 
+     InitializeCriticalSection(&presentations_cs);
+     InitializeCriticalSection(&blit_cs);
++    /* NEUTRON dcomp-thread-ref: the threads started here run until the process exits -> pin the module first */
++    if (neutron_dcomp_thread_ref())
++    {
++        HMODULE self;
++
++        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                               (const WCHAR *)presentations_proc, &self))
++            ERR("neutron-dcomp-thread-ref: pinned dcomp.dll %p for its presentations thread\n", self);
++        else
++            ERR("neutron-dcomp-thread-ref: pin failed, error %lu\n", GetLastError());
++    }
+     presentations_thread = CreateThread(NULL, 0, presentations_proc, NULL, 0, NULL);
+     if (GetEnvironmentVariableA("NEUTRON_DCOMP_FREEZE_WATCH", b, sizeof(b)) && b[0] == '1')
+         CloseHandle(CreateThread(NULL, 0, freeze_watch_proc, NULL, 0, NULL));
