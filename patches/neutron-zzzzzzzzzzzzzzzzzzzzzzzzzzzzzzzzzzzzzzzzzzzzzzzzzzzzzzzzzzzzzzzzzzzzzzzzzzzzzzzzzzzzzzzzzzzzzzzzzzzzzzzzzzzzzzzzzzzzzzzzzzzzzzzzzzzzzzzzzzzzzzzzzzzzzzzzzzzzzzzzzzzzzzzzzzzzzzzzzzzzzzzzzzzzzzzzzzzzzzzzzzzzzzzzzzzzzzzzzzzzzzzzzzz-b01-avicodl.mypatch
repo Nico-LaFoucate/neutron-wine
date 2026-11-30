@@ -1,0 +1,386 @@
+From: Neutron lab (agent vmix3) 2026-11-30
+Subject: qcap: IAMVfwCompressDialogs on the AVI Compressor (a codec's own settings dialog and state)
+
+What he asked: "Fix it" -- vMix 29 recording. Applies on top of qcap-avico-begin.mypatch (agent vavi2).
+What a user saw: the settings (gear) button next to "Codec" in vMix's Recording Setup, AVI page, does nothing.
+Mechanism (SOLID, trace team/vmix3/logs/g1.log): the button builds a graph, adds the codec's AVI Compressor unconnected and asks it for
+IAMVfwCompressDialogs {d8d715a3-6e5e-11d0-b3f0-00aa003761c5}; Wine answered E_NOINTERFACE (the interface was only forward-declared in
+axextend.idl), vMix then tries IAMVideoCompression and gives up silently.
+Windows: the AVI Compressor implements IAMVfwCompressDialogs: ShowDialog sends the wrapped Video for Windows driver ICM_CONFIGURE / ICM_ABOUT
+(or their query forms), GetState / SetState are ICM_GETSTATE / ICM_SETSTATE, SendDriverMessage is ICSendMessage.
+Change: include/axextend.idl declares the VfwCompressDialog_* values and the interface; dlls/qcap/avico.c implements it on the filter
+with the driver handle the filter already keeps for its lifetime (so a setting made through it is the one the next run compresses with).
+Config and SetState answer VFW_E_NOT_STOPPED while the filter is paused or running.
+Not covered / honest limits:
+- The vMix Video Codec itself has NO settings dialog (vMixVideoCodec_x64.dll imports only KERNEL32): with this patch vMix calls
+  ShowDialog(Config), the driver answers ICERR_UNSUPPORTED, we return E_FAIL, vMix writes "Codec_Properties ... 0x80004005" to its log
+  and still shows nothing. So for that codec the button stays without effect, INFERRED the same on Windows (same driver). The HRESULT
+  Windows returns for an unsupported ICM_CONFIGURE, and the VFW_E_NOT_STOPPED / E_INVALIDARG cases, come from the documented contract,
+  not from a Windows probe. vMix lists only three codecs (MJPEG Encoder DMO, vMix Video Codec, YUV 4:2:2), so in vMix 29 this path
+  only ever meets the vMix codec; the patch is Windows parity for every DirectShow program that offers VfW codec settings.
+- IAMVideoCompression (on the output pin on Windows) is still missing. ICM_ABOUT / ICM_CONFIGURE get the caller's window as is.
+Lab evidence (runtime 11.10-236v3 = 236va + qcap.dll): a lab stand-in codec registered as vidc.VMX1 (team/vmix3/t/labc/labcodec.c: a
+message-box settings dialog that raises a "level", every compressed frame carries the level) in a copy of his vMix:
+ fix n=2 (V2, V3): gear -> the codec's dialog opens, owned by Recording Setup; OK; gear again shows the raised level; the next 10 s
+ take has 300 / 301 video frames, all at level 2. NEUTRON_AVICO_DIALOGS=0 on the same build (K1, n=1): no dialog, 302 frames at level 1.
+ Wine qcap tests: avico 286 tests 0 failures (21 new checks; the base build fails only the 2 new interface checks); avimux, capturegraph,
+ filewriter, qcap, smartteefilter 0 failures = base.
+Kill switch: NEUTRON_AVICO_DIALOGS=0 (the interface is not offered).
+
+--- a/include/axextend.idl
++++ b/include/axextend.idl
+@@ -1399,6 +1399,28 @@
+     HRESULT OverrideFrameSize([in] long number, [in] long size);
+ }
+ 
++enum
++{
++    VfwCompressDialog_Config      = 0x01,
++    VfwCompressDialog_About       = 0x02,
++    VfwCompressDialog_QueryConfig = 0x04,
++    VfwCompressDialog_QueryAbout  = 0x08,
++};
++
++[
++    local,
++    object,
++    uuid(d8d715a3-6e5e-11d0-b3f0-00aa003761c5),
++    pointer_default(unique)
++]
++interface IAMVfwCompressDialogs : IUnknown
++{
++    HRESULT ShowDialog([in] int dialog, [in] HWND hwnd);
++    HRESULT GetState([out, size_is(*size)] void *state, [in, out] int *size);
++    HRESULT SetState([in, size_is(size)] void *state, [in] int size);
++    HRESULT SendDriverMessage([in] int msg, [in] long param1, [in] long param2);
++}
++
+ [
+     local,
+     object,
+--- a/dlls/qcap/avico.c
++++ b/dlls/qcap/avico.c
+@@ -25,6 +25,7 @@
+ typedef struct {
+     struct strmbase_filter filter;
+     IPersistPropertyBag IPersistPropertyBag_iface;
++    IAMVfwCompressDialogs IAMVfwCompressDialogs_iface; /* neutron-avico-dialogs */
+ 
+     struct strmbase_sink sink;
+     struct strmbase_source source;
+@@ -126,12 +127,24 @@
+     free(filter);
+ }
+ 
++/* neutron-avico-dialogs: the Windows AVI Compressor exposes IAMVfwCompressDialogs, the door to the wrapped
++ * Video for Windows codec's own Configure / About dialogs (ICM_CONFIGURE / ICM_ABOUT) and to its state block
++ * (ICM_GETSTATE / ICM_SETSTATE). vMix's "codec settings" button queries it on a fresh, unconnected filter;
++ * without it the button did nothing. NEUTRON_AVICO_DIALOGS=0 hides the interface again. */
++static BOOL avico_dialogs_enabled(void)
++{
++    char value[8];
++    return !(GetEnvironmentVariableA("NEUTRON_AVICO_DIALOGS", value, sizeof(value)) && value[0] == '0');
++}
++
+ static HRESULT avi_compressor_query_interface(struct strmbase_filter *iface, REFIID iid, void **out)
+ {
+     AVICompressor *filter = impl_from_strmbase_filter(iface);
+ 
+     if (IsEqualGUID(iid, &IID_IPersistPropertyBag))
+         *out = &filter->IPersistPropertyBag_iface;
++    else if (IsEqualGUID(iid, &IID_IAMVfwCompressDialogs) && avico_dialogs_enabled())
++        *out = &filter->IAMVfwCompressDialogs_iface;
+     else
+         return E_NOINTERFACE;
+ 
+@@ -301,6 +314,155 @@
+     AVICompressorPropertyBag_Save
+ };
+ 
++static AVICompressor *impl_from_IAMVfwCompressDialogs(IAMVfwCompressDialogs *iface)
++{
++    return CONTAINING_RECORD(iface, AVICompressor, IAMVfwCompressDialogs_iface);
++}
++
++static HRESULT WINAPI vfw_dialogs_QueryInterface(IAMVfwCompressDialogs *iface, REFIID iid, void **out)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    return IUnknown_QueryInterface(filter->filter.outer_unk, iid, out);
++}
++
++static ULONG WINAPI vfw_dialogs_AddRef(IAMVfwCompressDialogs *iface)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    return IUnknown_AddRef(filter->filter.outer_unk);
++}
++
++static ULONG WINAPI vfw_dialogs_Release(IAMVfwCompressDialogs *iface)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    return IUnknown_Release(filter->filter.outer_unk);
++}
++
++static BOOL avico_is_stopped(AVICompressor *filter)
++{
++    BOOL stopped;
++
++    EnterCriticalSection(&filter->filter.filter_cs);
++    stopped = filter->filter.state == State_Stopped;
++    LeaveCriticalSection(&filter->filter.filter_cs);
++    return stopped;
++}
++
++static HRESULT WINAPI vfw_dialogs_ShowDialog(IAMVfwCompressDialogs *iface, int dialog, HWND hwnd)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    LRESULT res;
++    HRESULT hr;
++
++    TRACE("neutron-avico-dialogs: filter %p, dialog %#x, hwnd %p.\n", filter, dialog, hwnd);
++
++    if (dialog != VfwCompressDialog_Config && dialog != VfwCompressDialog_About
++            && dialog != VfwCompressDialog_QueryConfig && dialog != VfwCompressDialog_QueryAbout)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = ensure_driver(filter)))
++        return hr;
++
++    switch (dialog)
++    {
++        case VfwCompressDialog_QueryConfig:
++            return ICQueryConfigure(filter->hic) ? S_OK : S_FALSE;
++
++        case VfwCompressDialog_QueryAbout:
++            return ICQueryAbout(filter->hic) ? S_OK : S_FALSE;
++
++        case VfwCompressDialog_About:
++            res = ICAbout(filter->hic, hwnd);
++            return res == ICERR_OK ? S_OK : E_FAIL;
++
++        default:
++            /* The driver's settings must not change under a running compression sequence. */
++            if (!avico_is_stopped(filter))
++                return VFW_E_NOT_STOPPED;
++            res = ICConfigure(filter->hic, hwnd);
++            TRACE("neutron-avico-dialogs: ICM_CONFIGURE returned %Id.\n", res);
++            return res == ICERR_OK ? S_OK : E_FAIL;
++    }
++}
++
++static HRESULT WINAPI vfw_dialogs_GetState(IAMVfwCompressDialogs *iface, void *state, int *size)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    LRESULT res;
++    HRESULT hr;
++
++    TRACE("neutron-avico-dialogs: filter %p, state %p, size %p.\n", filter, state, size);
++
++    if (!size)
++        return E_POINTER;
++
++    if (FAILED(hr = ensure_driver(filter)))
++        return hr;
++
++    if (!state)
++    {
++        *size = ICGetStateSize(filter->hic);
++        return S_OK;
++    }
++
++    if (*size <= 0)
++        return E_INVALIDARG;
++
++    res = ICGetState(filter->hic, state, *size);
++    TRACE("neutron-avico-dialogs: ICM_GETSTATE(%d bytes) returned %Id.\n", *size, res);
++    /* ICM_GETSTATE answers ICERR_OK or, with some drivers, the number of bytes it wrote. */
++    return res >= 0 ? S_OK : E_FAIL;
++}
++
++static HRESULT WINAPI vfw_dialogs_SetState(IAMVfwCompressDialogs *iface, void *state, int size)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    LRESULT res;
++    HRESULT hr;
++
++    TRACE("neutron-avico-dialogs: filter %p, state %p, size %d.\n", filter, state, size);
++
++    if (!avico_is_stopped(filter))
++        return VFW_E_NOT_STOPPED;
++
++    if (!state)
++        return E_POINTER;
++    if (size <= 0)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = ensure_driver(filter)))
++        return hr;
++
++    /* ICM_SETSTATE answers the number of bytes the driver used, 0 when it refused the block. */
++    res = ICSetState(filter->hic, state, size);
++    TRACE("neutron-avico-dialogs: ICM_SETSTATE(%d bytes) returned %Id.\n", size, res);
++    return res ? S_OK : E_FAIL;
++}
++
++static HRESULT WINAPI vfw_dialogs_SendDriverMessage(IAMVfwCompressDialogs *iface, int msg, LONG param1, LONG param2)
++{
++    AVICompressor *filter = impl_from_IAMVfwCompressDialogs(iface);
++    HRESULT hr;
++
++    TRACE("neutron-avico-dialogs: filter %p, msg %#x, param1 %#lx, param2 %#lx.\n", filter, msg, param1, param2);
++
++    if (FAILED(hr = ensure_driver(filter)))
++        return hr;
++
++    /* The caller gets the driver's own answer, as on Windows. */
++    return ICSendMessage(filter->hic, msg, param1, param2);
++}
++
++static const IAMVfwCompressDialogsVtbl vfw_dialogs_vtbl =
++{
++    vfw_dialogs_QueryInterface,
++    vfw_dialogs_AddRef,
++    vfw_dialogs_Release,
++    vfw_dialogs_ShowDialog,
++    vfw_dialogs_GetState,
++    vfw_dialogs_SetState,
++    vfw_dialogs_SendDriverMessage,
++};
++
+ static HRESULT sink_query_accept(struct strmbase_pin *base, const AM_MEDIA_TYPE *pmt)
+ {
+     AVICompressor *This = impl_from_strmbase_pin(base);
+@@ -522,6 +684,7 @@
+ 
+     strmbase_filter_init(&object->filter, outer, &CLSID_AVICo, &filter_ops);
+     object->IPersistPropertyBag_iface.lpVtbl = &PersistPropertyBagVtbl;
++    object->IAMVfwCompressDialogs_iface.lpVtbl = &vfw_dialogs_vtbl;
+ 
+     strmbase_sink_init(&object->sink, &object->filter, L"In", &sink_ops, NULL);
+     wcscpy(object->sink.pin.name, L"Input");
+--- a/dlls/qcap/tests/avico.c
++++ b/dlls/qcap/tests/avico.c
+@@ -55,6 +55,7 @@
+     check_interface(filter, &IID_IMediaFilter, TRUE);
+     check_interface(filter, &IID_IPersist, TRUE);
+     check_interface(filter, &IID_IPersistPropertyBag, TRUE);
++    check_interface(filter, &IID_IAMVfwCompressDialogs, TRUE);
+     check_interface(filter, &IID_IUnknown, TRUE);
+ 
+     check_interface(filter, &IID_IAMFilterMiscFlags, FALSE);
+@@ -389,6 +390,10 @@
+     IPin_Release(pin);
+ }
+ 
++static DWORD driver_state[2] = {1, 2};
++static unsigned int driver_config_calls;
++static HWND driver_config_hwnd;
++
+ static LRESULT CALLBACK driver_proc(DWORD_PTR id, HDRVR driver, UINT msg,
+         LPARAM lparam1, LPARAM lparam2)
+ {
+@@ -418,6 +423,29 @@
+         BITMAPINFO *in = (BITMAPINFO *)lparam1;
+         return in->bmiHeader.biBitCount == 16 ? ICERR_OK : ICERR_BADFORMAT;
+     }
++    case ICM_CONFIGURE:
++        if (lparam1 == -1)
++            return ICERR_OK;
++        driver_config_hwnd = (HWND)lparam1;
++        driver_config_calls++;
++        driver_state[0]++;
++        return ICERR_OK;
++    case ICM_ABOUT:
++        return ICERR_UNSUPPORTED;
++    case ICM_GETSTATE:
++        if (!lparam1)
++            return sizeof(driver_state);
++        if (lparam2 < sizeof(driver_state))
++            return ICERR_BADSIZE;
++        memcpy((void *)lparam1, driver_state, sizeof(driver_state));
++        return ICERR_OK;
++    case ICM_SETSTATE:
++        if (!lparam1 || lparam2 != sizeof(driver_state))
++            return 0;
++        memcpy(driver_state, (void *)lparam1, sizeof(driver_state));
++        return sizeof(driver_state);
++    case ICM_USER + 0x10:
++        return lparam1 + lparam2;
+     }
+ 
+     return 0;
+@@ -699,6 +727,67 @@
+     ok(state == State_Stopped, "Got state %u.\n", state);
+ }
+ 
++static void test_vfw_dialogs(IBaseFilter *filter)
++{
++    IAMVfwCompressDialogs *dialogs;
++    DWORD state[2];
++    HRESULT hr;
++    int size;
++
++    hr = IBaseFilter_QueryInterface(filter, &IID_IAMVfwCompressDialogs, (void **)&dialogs);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    if (hr != S_OK)
++        return;
++
++    hr = IAMVfwCompressDialogs_ShowDialog(dialogs, 0, NULL);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    hr = IAMVfwCompressDialogs_ShowDialog(dialogs, VfwCompressDialog_Config | VfwCompressDialog_About, NULL);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++
++    hr = IAMVfwCompressDialogs_ShowDialog(dialogs, VfwCompressDialog_QueryConfig, NULL);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = IAMVfwCompressDialogs_ShowDialog(dialogs, VfwCompressDialog_QueryAbout, NULL);
++    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
++    ok(!driver_config_calls, "Got %u configure calls.\n", driver_config_calls);
++
++    hr = IAMVfwCompressDialogs_ShowDialog(dialogs, VfwCompressDialog_Config, (HWND)0xdeadbeef);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(driver_config_calls == 1, "Got %u configure calls.\n", driver_config_calls);
++    ok(driver_config_hwnd == (HWND)0xdeadbeef, "Got window %p.\n", driver_config_hwnd);
++
++    hr = IAMVfwCompressDialogs_GetState(dialogs, NULL, NULL);
++    ok(hr == E_POINTER, "Got hr %#lx.\n", hr);
++    size = 0;
++    hr = IAMVfwCompressDialogs_GetState(dialogs, NULL, &size);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(size == sizeof(state), "Got size %d.\n", size);
++    memset(state, 0xcc, sizeof(state));
++    hr = IAMVfwCompressDialogs_GetState(dialogs, state, &size);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(state[0] == 2 && state[1] == 2, "Got state %lu, %lu.\n", state[0], state[1]);
++
++    state[0] = 7;
++    state[1] = 9;
++    hr = IAMVfwCompressDialogs_SetState(dialogs, state, sizeof(state));
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(driver_state[0] == 7 && driver_state[1] == 9, "Got state %lu, %lu.\n", driver_state[0], driver_state[1]);
++    hr = IAMVfwCompressDialogs_SetState(dialogs, state, sizeof(state) - 1);
++    ok(hr == E_FAIL, "Got hr %#lx.\n", hr);
++
++    hr = IAMVfwCompressDialogs_SendDriverMessage(dialogs, ICM_USER + 0x10, 3, 4);
++    ok(hr == 7, "Got hr %#lx.\n", hr);
++
++    hr = IBaseFilter_Pause(filter);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = IAMVfwCompressDialogs_ShowDialog(dialogs, VfwCompressDialog_Config, NULL);
++    ok(hr == VFW_E_NOT_STOPPED, "Got hr %#lx.\n", hr);
++    ok(driver_config_calls == 1, "Got %u configure calls.\n", driver_config_calls);
++    hr = IBaseFilter_Stop(filter);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    IAMVfwCompressDialogs_Release(dialogs);
++}
++
+ START_TEST(avico)
+ {
+     static const WCHAR test_display_name[] =
+@@ -740,6 +829,7 @@
+             test_media_types(filter);
+             test_enum_media_types(filter);
+             test_unconnected_filter_state(filter);
++            test_vfw_dialogs(filter);
+ 
+             ref = IBaseFilter_Release(filter);
+             ok(!ref, "Got outstanding refcount %ld.\n", ref);
