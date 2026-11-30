@@ -312,6 +312,9 @@ nvcuda            LGPL-2.1            licenses/nvcuda/
 nvenc             LGPL-2.1            licenses/nvenc/         (nvcuvid, nvencodeapi64)
 wine-nvoptix      LGPL-2.1 and MIT    licenses/wine-nvoptix/  (nvoptix)
 ucrtbase shim     LGPL-2.1-or-later   part of neutron-wine (external/ucrtshim)
+amfrt64           LGPL-2.1-or-later   part of neutron-wine (external/amfrt64), licenses/amfrt64/
+libmfx64-gen      LGPL-2.1-or-later   part of neutron-wine (external/libmfx64-gen), licenses/libmfx64-gen/
+                                      (built against Intel's oneVPL API headers, MIT; no Intel code included)
 Selawik 1.01      SIL OFL 1.1         licenses/selawik/       (share/wine/fonts/selawk*.ttf)
 Exact upstream commits, and which of these carry Neutron patches: share/neutron/natives.json.
 The complete source of this release is attached to it as $NAME-source.tar.xz.

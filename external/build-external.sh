@@ -12,6 +12,7 @@
 #   lib/wine/nvidia-libs/x86_64-unix/{nvcuda,nvcuvid,nvencodeapi64,nvoptix}.dll   (ELF winelib)
 #   lib/wine/neutron/x86_64-windows/ucrtbase.dll
 #   lib/wine/neutron/x86_64-unix/amfrt64.dll   (ELF winelib: AMD AMF on Mesa Vulkan Video)
+#   lib/wine/neutron/x86_64-unix/libmfx64-gen.dll   (ELF winelib: Intel Quick Sync / oneVPL on VA-API)
 #   share/neutron/natives.json   what `neutron prefix provision` stages: file, prefix dir,
 #                                DLL override, project, commit, sha256
 #   licenses/<project>/          each project's license files, submodules included
@@ -49,7 +50,7 @@ done < "$HERE/sources.conf"
 
 # Rebuild only when something that feeds the build changed.
 KEY="$( { cat "$HERE/sources.conf" "$REPO/build/WINE_BASE"
-          find "$HERE/patches" "$HERE/ucrtshim" "$HERE/amfrt64" -type f -print0 | sort -z | xargs -0 sha256sum
+          find "$HERE/patches" "$HERE/ucrtshim" "$HERE/amfrt64" "$HERE/libmfx64-gen" -type f -print0 | sort -z | xargs -0 sha256sum
           sha256sum "$0"; } | sha256sum | cut -c1-16 )"
 OUT="$WORK/out-$KEY"
 B="$WORK/build"
@@ -149,6 +150,17 @@ else
         || { tail -30 "$B/amfrt64.build.log" >&2; die "amfrt64: build failed (log: $B/amfrt64.build.log)"; }
     take amfrt64 amfrt64.dll.so "$L/neutron/x86_64-unix"
 
+    # libmfx64-gen (ours): Intel's oneVPL (Quick Sync) runtime for the dispatcher applications ship (libvpl.dll:
+    # DaVinci Resolve, OBS, HandBrake), encoding through VA-API with amfrt64's vaenc.c built for Intel.
+    # Needs the oneVPL API headers (vpl/mfxstructures.h: libvpl / libvpl-devel / libvpl-dev) and libva's.
+    echo "  building libmfx64-gen"
+    meson setup "$B/libmfx64-gen" "$HERE/libmfx64-gen" --cross-file "$HERE/amfrt64/build-wine64.txt" \
+        --buildtype release -Damfrt64_dir="$HERE/amfrt64" \
+        > "$B/libmfx64-gen.setup.log" 2>&1 || { tail -30 "$B/libmfx64-gen.setup.log" >&2; die "libmfx64-gen: meson setup failed"; }
+    ninja -C "$B/libmfx64-gen" > "$B/libmfx64-gen.build.log" 2>&1 \
+        || { tail -30 "$B/libmfx64-gen.build.log" >&2; die "libmfx64-gen: build failed (log: $B/libmfx64-gen.build.log)"; }
+    take libmfx64-gen libmfx64-gen.dll.so "$L/neutron/x86_64-unix"
+
     # Licenses: every LICENSE/COPYING/NOTICE file in each source tree, submodules included.
     declare -A PROJ=( [dxvk]=dxvk [dxvk-dxgi]=dxvk [dxvk-stock]=dxvk [vkd3d-proton]=vkd3d-proton [vkd3d-x86]=vkd3d-proton
                       [nvcuda]=nvcuda [nvenc]=nvenc [wine-nvoptix]=wine-nvoptix [dxvk-nvapi]=dxvk-nvapi )
@@ -167,6 +179,9 @@ else
     mkdir -p "$OUT/licenses/amfrt64"
     printf 'amfrt64 is part of neutron-wine (external/amfrt64): LGPL-2.1-or-later, see\nlicenses/wine/COPYING.LIB.\n' \
         > "$OUT/licenses/amfrt64/README"
+    mkdir -p "$OUT/licenses/libmfx64-gen"
+    printf 'libmfx64-gen is part of neutron-wine (external/libmfx64-gen): LGPL-2.1-or-later, see\nlicenses/wine/COPYING.LIB.\nIt is built against the oneVPL API headers (MIT, Intel Corporation); none of Intel'"'"'s code is included.\n' \
+        > "$OUT/licenses/libmfx64-gen/README"
 
     # --- gates + natives.json (fail the build, never warn) ----------------------
     SRCJSON="$(for n in "${NAMES[@]}"; do
@@ -208,6 +223,11 @@ rows.append(("nvidia-libs/x86_64-unix/nvcuda.dll", "nvcuda", "nvcuda64", "native
              "system32/DriverStore/FileRepository/nv_dispi.inf_amd64"))
 rows.append(("neutron/x86_64-windows/ucrtbase.dll", "ucrtshim", "*ucrtbase", "native,builtin", "system32"))
 rows.append(("neutron/x86_64-unix/amfrt64.dll", "amfrt64", "amfrt64", "native", "system32"))
+# Intel's oneVPL runtime where Intel's dispatcher (libvpl.dll, shipped by applications) looks for it: the driver
+# package folder win32u writes as the Intel adapter's "DriverStorePathForVPL" (none without an Intel adapter, so
+# the staged file is never looked at on other GPUs).
+rows.append(("neutron/x86_64-unix/libmfx64-gen.dll", "libmfx64-gen", "libmfx64-gen", "native",
+             "system32/DriverStore/FileRepository/iigd_dch.inf_amd64"))
 
 # Our changes must be in the patched DLLs, and nowhere else.
 must = {
@@ -247,8 +267,11 @@ must = {
     "nvapi/i386-windows/nvapi.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],
     # ours (external/amfrt64): the AMD-only load gate's dev override, and the real backend's GPU message.
     "neutron/x86_64-unix/amfrt64.dll": [b"NEUTRON_AMF_ANY_GPU", b"AMD hardware encoding needs an AMD graphics card"],
+    # ours (external/libmfx64-gen): the kill switch marker and the Intel build of the VA-API backend.
+    "neutron/x86_64-unix/libmfx64-gen.dll": [b"NEUTRON_INTEL_VPL libmfx64-gen", b"NEUTRON_VPL_ANY_GPU"],
 }
-never = [b"neutron-rtlog", b"NEUTRON_VKENC_TEST_STUB"]   # the stub backend is test-only
+never = [b"neutron-rtlog", b"NEUTRON_VKENC_TEST_STUB",   # the stub backends are test-only
+         b"TEST-ONLY libmfx64-gen stub"]
 # dxgi must behave like the validated 2026-07-23 build plus the 11.10-121 background color: the bridge
 # hooks above, Get/SetBackgroundColor implemented (so the stubs' "BackgroundColor: Not implemented"
 # strings are gone; the implementation logs nothing), and nothing else.

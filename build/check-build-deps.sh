@@ -15,6 +15,8 @@ NEED=(
   rust rust-src rust-bindgen nodejs npm
   # Tauri's tray/indicator chain (Collider's BUILD.md)
   libayatana-appindicator libayatana-indicator ayatana-ido webkit2gtk-4.1 librsvg openssl
+  # API headers for our encoder runtimes: libva (external/amfrt64, external/libmfx64-gen), oneVPL (libmfx64-gen)
+  libva libvpl
   # 32-bit audio for the i386 half of the runtime (only packages still in the repos)
   lib32-libpulse
 )

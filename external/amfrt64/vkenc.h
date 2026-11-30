@@ -43,6 +43,9 @@ typedef enum vkenc_rc
 {
     VKENC_RC_CBR = 1,
     VKENC_RC_VBR = 2,   /* peak-constrained VBR: target_bitrate average, peak_bitrate maximum */
+    /* Constant quality, VA-API backend only (libmfx64-gen; amfrt64 never asks): */
+    VKENC_RC_ICQ = 3,   /* the driver's quality-based rate control at `quality`, constant QP where it has none */
+    VKENC_RC_CQP = 4,   /* every frame at QP `quality` */
 } vkenc_rc;
 
 typedef struct vkenc_caps
@@ -57,6 +60,8 @@ typedef struct vkenc_caps
     int      supports_10bit;     /* HEVC Main10 from P010 */
     int      supports_cbr;
     int      supports_vbr;
+    int      supports_icq;       /* VA-API backend only */
+    int      supports_cqp;       /* VA-API backend only */
     char     reason[256];        /* when !available: why, in one plain sentence, for logs and doctor */
 } vkenc_caps;
 
@@ -82,6 +87,7 @@ typedef struct vkenc_params
     int          transfer_characteristics;
     int          matrix_coefficients;
     int          full_range;
+    uint32_t     quality;     /* VKENC_RC_ICQ / VKENC_RC_CQP: 1 (best) .. 51 */
 } vkenc_params;
 
 typedef struct vkenc vkenc;

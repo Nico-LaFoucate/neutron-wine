@@ -62,6 +62,7 @@ int  vaenc_create(const vkenc_params *params, struct vaenc **out, char *err, siz
 int  vaenc_submit(struct vaenc *enc, const uint8_t *data, uint32_t pitch, int force_idr);
 int  vaenc_receive(struct vaenc *enc, uint8_t **buf, size_t *len, int *is_idr);
 int  vaenc_drain(struct vaenc *enc);
+int  vaenc_sequence_header(struct vaenc *enc, const uint8_t **buf, size_t *len);
 void vaenc_destroy(struct vaenc *enc);
 
 /* TEST ONLY (vkenc-test --vaapi-headers): writes, as one Annex-B file, the packed parameter sets and

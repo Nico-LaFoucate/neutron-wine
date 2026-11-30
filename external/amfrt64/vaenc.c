@@ -68,6 +68,19 @@
 
 #define H264_LOG2_MAX_FRAME_NUM 8
 #define HEVC_LOG2_MAX_POC_LSB   12
+/* The GPU vendor this build encodes on. amfrt64 (AMD's AMF runtime) is the default; libmfx64-gen (Intel's oneVPL
+ * runtime, external/libmfx64-gen) compiles this file with -DVAENC_VENDOR_ID=0x8086. */
+#ifndef VAENC_VENDOR_ID
+#define VAENC_VENDOR_ID         0x1002
+#endif
+#if VAENC_VENDOR_ID == 0x8086
+#define VAENC_VENDOR_NAME       "Intel"
+#define VAENC_ANY_GPU_ENV       "NEUTRON_VPL_ANY_GPU"
+#else
+#define VAENC_VENDOR_NAME       "AMD"
+#define VAENC_ANY_GPU_ENV       "NEUTRON_AMF_ANY_GPU"
+#endif
+
 #define H264_INIT_QP            26  /* FFmpeg's QPs outside CQP mode; rate control overrides them */
 #define HEVC_INIT_QP            30
 
@@ -246,7 +259,7 @@ static uint32_t read_hex(const char *path)
 static int node_compare(const void *a, const void *b)
 {
     const struct va_node *x = a, *y = b;
-    int amd_x = x->vendor_id == 0x1002, amd_y = y->vendor_id == 0x1002;
+    int amd_x = x->vendor_id == VAENC_VENDOR_ID, amd_y = y->vendor_id == VAENC_VENDOR_ID;
 
     if (amd_x != amd_y) return amd_y - amd_x;
     return (x->minor > y->minor) - (x->minor < y->minor);
@@ -255,7 +268,7 @@ static int node_compare(const void *a, const void *b)
 /* Render nodes to try: AMD only, or every GPU (AMD first) with NEUTRON_AMF_ANY_GPU=1. */
 static unsigned int find_nodes(struct va_node *nodes, unsigned int max)
 {
-    int any = env_flag("NEUTRON_AMF_ANY_GPU");
+    int any = env_flag(VAENC_ANY_GPU_ENV);
     unsigned int count = 0, minor;
     struct dirent *de;
     DIR *dir;
@@ -273,7 +286,7 @@ static unsigned int find_nodes(struct va_node *nodes, unsigned int max)
         snprintf(path, sizeof(path), "/sys/class/drm/%s/device/device", de->d_name);
         node->device_id = read_hex(path);
         TRACE("%s: PCI %04x:%04x", de->d_name, node->vendor_id, node->device_id);
-        if (node->vendor_id != 0x1002 && !any) continue;
+        if (node->vendor_id != VAENC_VENDOR_ID && !any) continue;
         snprintf(node->path, sizeof(node->path), "/dev/dri/renderD%u", minor);
         node->minor = minor;
         count++;
@@ -499,7 +512,7 @@ static void probe_device(const struct va_device *dev, vkenc_codec codec, struct 
     if (rt == VA_ATTRIB_NOT_SUPPORTED || !(rt & VA_RT_FORMAT_YUV420))
         set_reason(probe->clause, sizeof(probe->clause), "VA-API's %s encoder takes no 4:2:0 frames",
                    codec_name(codec));
-    else if (rc == VA_ATTRIB_NOT_SUPPORTED || !(rc & (VA_RC_CBR | VA_RC_VBR)))
+    else if (rc == VA_ATTRIB_NOT_SUPPORTED || !(rc & (VA_RC_CBR | VA_RC_VBR | VA_RC_ICQ | VA_RC_CQP)))
         set_reason(probe->clause, sizeof(probe->clause), "VA-API's %s encoder has no bit rate control",
                    codec_name(codec));
     else if (refs != VA_ATTRIB_NOT_SUPPORTED && !(refs & 0xffff))
@@ -523,6 +536,8 @@ static void probe_device(const struct va_device *dev, vkenc_codec codec, struct 
     caps->max_bitrate = 0;   /* VA-API does not say */
     caps->supports_cbr = !!(rc & VA_RC_CBR);
     caps->supports_vbr = !!(rc & VA_RC_VBR);
+    caps->supports_icq = !!(rc & VA_RC_ICQ);
+    caps->supports_cqp = !!(rc & VA_RC_CQP);
     if (codec == VKENC_CODEC_HEVC && has_profile(profiles, count, VAProfileHEVCMain10)
             && find_entrypoint(dev, VAProfileHEVCMain10, &ep))
     {
@@ -611,8 +626,8 @@ static void probe_all(void)
         else
         {
             probe->problem = ENC_PROBLEM_NO_GPU;
-            set_reason(probe->clause, sizeof(probe->clause), env_flag("NEUTRON_AMF_ANY_GPU")
-                       ? "VA-API found no GPU" : "VA-API found no AMD GPU");
+            set_reason(probe->clause, sizeof(probe->clause), env_flag(VAENC_ANY_GPU_ENV)
+                       ? "VA-API found no GPU" : "VA-API found no " VAENC_VENDOR_NAME " GPU");
         }
     }
 
@@ -743,7 +758,9 @@ struct vaenc
     VASurfaceID recon[VAENC_RECON];
     int have_config, have_context, have_recon;
     uint32_t packed;              /* packed headers sent: VA_ENC_PACKED_HEADER_SEQUENCE / _SLICE */
-    uint32_t rc_mode;             /* VA_RC_CBR or VA_RC_VBR */
+    uint32_t rc_mode;             /* VA_RC_CBR or VA_RC_VBR; VA_RC_ICQ or VA_RC_CQP for VKENC_RC_ICQ / _CQP */
+    uint32_t quality;             /* VA_RC_ICQ: the quality factor; VA_RC_CQP: the QP of every frame */
+    int h264_init_qp, hevc_init_qp;   /* pic_init_qp: the fixed ones, or `quality` with VA_RC_CQP */
     int quality_level;            /* 0: none sent */
     int async;                    /* vaSyncBuffer works: several frames in flight */
     struct va_seq seq;
@@ -983,7 +1000,7 @@ static void write_h264_pps(struct nal_buffer *out, const struct vaenc *enc)
     put_ue(&b, 0);                                  /* num_ref_idx_l1_default_active_minus1 */
     put_bits(&b, 0, 1);                             /* weighted_pred_flag */
     put_bits(&b, 0, 2);                             /* weighted_bipred_idc */
-    put_se(&b, H264_INIT_QP - 26);                  /* pic_init_qp_minus26 */
+    put_se(&b, enc->h264_init_qp - 26);             /* pic_init_qp_minus26 */
     put_se(&b, 0);                                  /* pic_init_qs_minus26 */
     put_se(&b, 0);                                  /* chroma_qp_index_offset */
     put_bits(&b, 0, 1);                             /* deblocking_filter_control_present_flag */
@@ -1203,7 +1220,7 @@ static void write_hevc_pps(struct nal_buffer *out, const struct vaenc *enc)
     put_bits(&b, 0, 1);                             /* cabac_init_present_flag */
     put_ue(&b, 0);                                  /* num_ref_idx_l0_default_active_minus1 */
     put_ue(&b, 0);                                  /* num_ref_idx_l1_default_active_minus1 */
-    put_se(&b, HEVC_INIT_QP - 26);                  /* init_qp_minus26 */
+    put_se(&b, enc->hevc_init_qp - 26);             /* init_qp_minus26 */
     put_bits(&b, 0, 1);                             /* constrained_intra_pred_flag */
     put_bits(&b, s->transform_skip, 1);
     put_bits(&b, s->cu_qp_delta, 1);
@@ -1466,6 +1483,13 @@ static void setup_common(struct vaenc *enc, const vkenc_params *params)
     if (enc->target_bitrate > 0xffffffffu) enc->target_bitrate = 0xffffffffu;
     enc->peak_bitrate = params->peak_bitrate > enc->target_bitrate ? params->peak_bitrate : enc->target_bitrate;
     if (enc->peak_bitrate > 0xffffffffu) enc->peak_bitrate = 0xffffffffu;
+    enc->h264_init_qp = H264_INIT_QP;
+    enc->hevc_init_qp = HEVC_INIT_QP;
+}
+
+static int quality_mode(const struct vaenc *enc)
+{
+    return enc->rc_mode == VA_RC_ICQ || enc->rc_mode == VA_RC_CQP;
 }
 
 /* ---- VA parameter buffers ------------------------------------------------------------------- */
@@ -1534,18 +1558,29 @@ static void add_global_params(struct vaenc *enc, struct va_buffers *list)
     uint32_t num = enc->fps_num, den = enc->fps_den, g = gcd32(num, den);
     uint64_t rate = enc->rc_mode == VA_RC_VBR ? enc->peak_bitrate : enc->target_bitrate;
 
-    rc.bits_per_second = rate;
-    rc.target_percentage = enc->rc_mode == VA_RC_VBR ? (uint32_t)(enc->target_bitrate * 100 / rate) : 100;
-    if (!rc.target_percentage) rc.target_percentage = 1;
-    rc.window_size = 1000;
-    /* Bit stuffing keeps CBR at its rate (Adobe asks for filler data with CBR); Mesa reads the flag. */
-    rc.rc_flags.bits.disable_bit_stuffing = enc->rc_mode != VA_RC_CBR;
-    rc.rc_flags.bits.mb_rate_control = 2;   /* FFmpeg's default: no block-level rate control */
-    add_misc(enc, list, VAEncMiscParameterTypeRateControl, &rc, sizeof(rc));
+    if (enc->rc_mode == VA_RC_ICQ)
+    {
+        /* Constant quality (oneVPL's ICQ, Resolve's default for Quick Sync): no rate, no HRD; as FFmpeg sends it. */
+        rc.ICQ_quality_factor = enc->quality;
+        rc.window_size = 1000;
+        rc.rc_flags.bits.disable_bit_stuffing = 1;
+        add_misc(enc, list, VAEncMiscParameterTypeRateControl, &rc, sizeof(rc));
+    }
+    else if (enc->rc_mode != VA_RC_CQP)     /* constant QP has no rate control parameters at all */
+    {
+        rc.bits_per_second = rate;
+        rc.target_percentage = enc->rc_mode == VA_RC_VBR ? (uint32_t)(enc->target_bitrate * 100 / rate) : 100;
+        if (!rc.target_percentage) rc.target_percentage = 1;
+        rc.window_size = 1000;
+        /* Bit stuffing keeps CBR at its rate (Adobe asks for filler data with CBR); Mesa reads the flag. */
+        rc.rc_flags.bits.disable_bit_stuffing = enc->rc_mode != VA_RC_CBR;
+        rc.rc_flags.bits.mb_rate_control = 2;   /* FFmpeg's default: no block-level rate control */
+        add_misc(enc, list, VAEncMiscParameterTypeRateControl, &rc, sizeof(rc));
 
-    hrd.buffer_size = rate;                 /* one second, as FFmpeg without rc_buffer_size */
-    hrd.initial_buffer_fullness = rate * 3 / 4;
-    add_misc(enc, list, VAEncMiscParameterTypeHRD, &hrd, sizeof(hrd));
+        hrd.buffer_size = rate;                 /* one second, as FFmpeg without rc_buffer_size */
+        hrd.initial_buffer_fullness = rate * 3 / 4;
+        add_misc(enc, list, VAEncMiscParameterTypeHRD, &hrd, sizeof(hrd));
+    }
 
     num /= g;
     den /= g;
@@ -1582,7 +1617,7 @@ static void add_h264_params(struct vaenc *enc, struct va_buffers *list, const st
         seq.intra_period = enc->idr_period;
         seq.intra_idr_period = enc->idr_period;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->rc_mode == VA_RC_VBR ? enc->peak_bitrate : enc->target_bitrate;
+        seq.bits_per_second = quality_mode(enc) ? 0 : level_rate(enc);
         seq.max_num_ref_frames = 1;
         seq.picture_width_in_mbs = enc->coded_width / 16;
         seq.picture_height_in_mbs = enc->coded_height / 16;
@@ -1631,7 +1666,7 @@ static void add_h264_params(struct vaenc *enc, struct va_buffers *list, const st
     }
     pic.coded_buf = slot->coded;
     pic.frame_num = f->gop_frame;
-    pic.pic_init_qp = H264_INIT_QP;
+    pic.pic_init_qp = enc->h264_init_qp;
     pic.pic_fields.bits.idr_pic_flag = f->idr;
     pic.pic_fields.bits.reference_pic_flag = 1;
     pic.pic_fields.bits.entropy_coding_mode_flag = s->cabac;
@@ -1689,7 +1724,7 @@ static void add_hevc_params(struct vaenc *enc, struct va_buffers *list, const st
         seq.intra_period = enc->idr_period;
         seq.intra_idr_period = enc->idr_period;
         seq.ip_period = 1;
-        seq.bits_per_second = enc->rc_mode == VA_RC_VBR ? enc->peak_bitrate : enc->target_bitrate;
+        seq.bits_per_second = quality_mode(enc) ? 0 : level_rate(enc);
         seq.pic_width_in_luma_samples = enc->coded_width;
         seq.pic_height_in_luma_samples = enc->coded_height;
         seq.seq_fields.bits.chroma_format_idc = 1;
@@ -1740,7 +1775,7 @@ static void add_hevc_params(struct vaenc *enc, struct va_buffers *list, const st
     }
     pic.coded_buf = slot->coded;
     pic.collocated_ref_pic_index = 0xff;            /* no temporal MV prediction */
-    pic.pic_init_qp = HEVC_INIT_QP;
+    pic.pic_init_qp = enc->hevc_init_qp;
     pic.diff_cu_qp_delta_depth = s->diff_cu_qp_delta_depth;
     pic.nal_unit_type = f->idr ? 19 : 1;            /* IDR_W_RADL / TRAIL_R */
     pic.pic_fields.bits.idr_pic_flag = f->idr;
@@ -1991,12 +2026,26 @@ int vaenc_create(const vkenc_params *params, struct vaenc **out, char *err, size
 
     rc = get_attrib(&enc->dev, enc->profile, enc->entrypoint, VAConfigAttribRateControl);
     if (rc == VA_ATTRIB_NOT_SUPPORTED) rc = 0;
-    if (params->rc == VKENC_RC_VBR && (rc & VA_RC_VBR)) enc->rc_mode = VA_RC_VBR;
+    if (params->rc == VKENC_RC_ICQ || params->rc == VKENC_RC_CQP)
+    {
+        /* Constant quality: the driver's ICQ when it has one, else constant QP with the quality as the QP (both
+         * run 1..51, lower is better; FFmpeg's VA-API encoders choose the same way for -global_quality). */
+        enc->quality = params->quality < 1 ? 1 : params->quality > 51 ? 51 : params->quality;
+        if (params->rc == VKENC_RC_ICQ && (rc & VA_RC_ICQ)) enc->rc_mode = VA_RC_ICQ;
+        else if (rc & VA_RC_CQP)
+        {
+            enc->rc_mode = VA_RC_CQP;
+            enc->h264_init_qp = enc->hevc_init_qp = enc->quality;
+            if (params->rc == VKENC_RC_ICQ) INFO("the driver has no ICQ; using constant QP %u", enc->quality);
+        }
+        else FAIL("VA-API's %s encoder has no constant-quality mode.", codec_name(params->codec));
+    }
+    else if (params->rc == VKENC_RC_VBR && (rc & VA_RC_VBR)) enc->rc_mode = VA_RC_VBR;
     else if (rc & VA_RC_CBR) enc->rc_mode = VA_RC_CBR;
     else if (rc & VA_RC_VBR) enc->rc_mode = VA_RC_VBR;   /* CBR asked: VBR with peak = target */
     else FAIL("VA-API's %s encoder has no bit rate control.", codec_name(params->codec));
     if (params->rc == VKENC_RC_VBR && enc->rc_mode != VA_RC_VBR) INFO("the driver has no VBR; using CBR");
-    if (params->rc != VKENC_RC_VBR && enc->rc_mode != VA_RC_CBR)
+    if (params->rc != VKENC_RC_VBR && !quality_mode(enc) && enc->rc_mode != VA_RC_CBR)
     {
         INFO("the driver has no CBR; using VBR");
         enc->peak_bitrate = enc->target_bitrate;
@@ -2120,7 +2169,8 @@ int vaenc_create(const vkenc_params *params, struct vaenc **out, char *err, size
 
     INFO("%s profile %d %ux%u (coded %ux%u) %u/%u fps, %s %llu/%llu bit/s, IDR every %u, packed headers %#x, "
          "%s, %u in flight, on %s (%s)", codec_name(params->codec), enc->profile, enc->width, enc->height,
-         enc->coded_width, enc->coded_height, enc->fps_num, enc->fps_den, enc->rc_mode == VA_RC_VBR ? "VBR" : "CBR",
+         enc->coded_width, enc->coded_height, enc->fps_num, enc->fps_den,
+         enc->rc_mode == VA_RC_VBR ? "VBR" : enc->rc_mode == VA_RC_ICQ ? "ICQ" : enc->rc_mode == VA_RC_CQP ? "CQP" : "CBR",
          (unsigned long long)enc->target_bitrate, (unsigned long long)enc->peak_bitrate, enc->idr_period,
          enc->packed, enc->async ? "vaSyncBuffer" : "vaSyncSurface", enc->slot_count, enc->dev.name,
          enc->dev.node.path);
@@ -2532,6 +2582,19 @@ int vaenc_receive(struct vaenc *enc, uint8_t **buf, size_t *len, int *is_idr)
     return 1;
 }
 
+/* The parameter sets this encoder writes (Annex-B, four-byte start codes: SPS PPS, or VPS SPS PPS), for callers
+ * that need them before the first frame (oneVPL's mfxExtCodingOptionSPSPPS / VPS at GetVideoParam). Returns 0 when
+ * the driver takes them as packed headers (the stream then carries exactly these), 1 when the driver writes its
+ * own (these describe the same stream but may differ in bytes), negative when there are none. The buffer belongs
+ * to the encoder. */
+int vaenc_sequence_header(struct vaenc *enc, const uint8_t **buf, size_t *len)
+{
+    if (!enc || !buf || !len || !enc->own_headers) return -1;
+    *buf = enc->own_headers;
+    *len = enc->own_headers_size;
+    return (enc->packed & VA_ENC_PACKED_HEADER_SEQUENCE) ? 0 : 1;
+}
+
 int vaenc_drain(struct vaenc *enc)
 {
     struct timespec deadline;
@@ -2565,7 +2628,8 @@ int vaenc_dump_packed_headers(const vkenc_params *params, unsigned int frames, c
     if (!params || !path || (params->codec != VKENC_CODEC_H264 && params->codec != VKENC_CODEC_HEVC)) return -1;
     if (!(enc = calloc(1, sizeof(*enc)))) return -1;
     setup_common(enc, params);
-    enc->rc_mode = params->rc == VKENC_RC_VBR ? VA_RC_VBR : VA_RC_CBR;
+    enc->rc_mode = params->rc == VKENC_RC_VBR ? VA_RC_VBR : params->rc == VKENC_RC_CQP ? VA_RC_CQP : VA_RC_CBR;
+    if (params->rc == VKENC_RC_CQP) enc->h264_init_qp = enc->hevc_init_qp = enc->quality = params->quality;
     if (params->codec == VKENC_CODEC_HEVC)
     {
         enc->coded_width = align_up(enc->width, 16);
