@@ -1,0 +1,1063 @@
+From: Neutron lab (agent vmixrec) 2026-11-29
+Subject: mfreadwrite + winegstreamer: the sink writer encodes, drains and finalizes; the MPEG-4 sink asks for samples (MP4 recording)
+
+What he asked: "Fix it" -- vMix 29 cannot record under our runtime.
+What a user saw (once MFStartup let vMix through): vMix "records" for 10 s, the .mp4 is 111 bytes ("moov atom not found").
+How vMix 29 records MP4 (SOLID, trace vmixrec x1): MFCreateSinkWriterFromURL(file.mp4, attributes with
+MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS=1 when "Use Hardware Encoder" is ticked); stream 0 = H264 3840x2160 29.97 8 Mbit/s with
+input type NV12 (the sink writer has to encode); stream 1 = AAC 48 kHz stereo with input type AAC (vMix encodes AAC itself; the
+type carries NO MF_MT_USER_DATA); BeginWriting; WriteSample per frame; Finalize.
+Mechanisms, all SOLID (each reproduced with the lab test t/sinkw.exe, which makes the same calls):
+ 1. mfreadwrite sink_writer_encode_sample: "FIXME: call the encoder" -- input went to the sink unencoded.
+ 2. sink_writer_Finalize: E_NOTIMPL stub.
+ 3. An asynchronous (hardware) encoder MFT stays locked (MF_TRANSFORM_ASYNC_UNLOCK never set): SetOutputType fails, the writer
+    silently falls back to the software encoder.
+ 4. winegstreamer MPEG-4 media sink never queues MEStreamSinkRequestSample -- the sink writer delivers a sample only per request,
+    so nothing reached the muxer; PlaceMarker E_NOTIMPL; BeginFinalize leaked its async result (and with it the caller).
+ 5. AAC type without MF_MT_USER_DATA: "Codec data is not set", the stream became MPEG-1 audio (mpegaudioparse), the muxer refused.
+ 6. mf_media_type_to_wg_format_audio_mpeg4 dropped the HEAACWAVEINFO tail the unix side (wg_format_to_caps_audio_mpeg4) expects
+    in front of the AudioSpecificConfig -> no codec_data in the caps -> empty audio track ("mdhd time scale 0").
+ 7. mp4mux is a GstAggregator: it blocks the thread pushing into one pad until the other pads have data; the media sink pushes
+    all streams from one thread -> deadlock with video + audio.
+Windows: vMix's own report is the known-good (MP4 recording works there, hardware encoder on or off); Windows' sink writer
+documentation: it loads the encoder for an input type that differs from the stream type, uses hardware (asynchronous) MFTs when
+MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS is set, throttles WriteSample, Finalize completes the file, and a media sink passed to
+MFCreateSinkWriterFromMediaSink is NOT shut down by the writer. Every Windows media sink requests samples and answers markers.
+Not measured on Windows (INFERRED from vMix working there): the MPEG-4 sink accepting an AAC type without user data.
+Change (structure mirrors Windows'):
+ - writer.c: converter -> encoder -> stream queue; synchronous MFTs (ProcessInput / ProcessOutput, stream change, drain) and
+   asynchronous MFTs (unlock, METransformNeedInput / HaveOutput / DrainComplete through the MFT's event generator); WriteSample
+   throttles on an asynchronous encoder's backlog (4 samples); Finalize drains each stream, waits for the sink to take every
+   sample, places end-of-segment markers, runs IMFFinalizableMediaSink Begin/EndFinalize, shuts down a sink the writer created
+   itself, calls IMFSinkWriterCallback::OnFinalize when a callback is set. Every wait is capped at 30 s.
+ - media_sink.c: MEStreamSinkRequestSample at start and after each processed sample; PlaceMarker answers MEStreamSinkMarker in
+   order through the sink's queue; the finalize result is released.
+ - mfplat.c: AAC without user data -> AudioSpecificConfig (AAC-LC) from rate + channels; the wave-info tail is kept.
+ - wg_muxer.c: one unbounded queue (own streaming thread) per stream in front of the muxer.
+ - writer.c, converter + encoder chain (input the encoder does not take, e.g. RGB32): the encoder's input type was never set
+   (MF_E_TRANSFORM_TYPE_NOT_SET on every sample once the writer really encodes); it is set now.
+ - mfplat main.c: IMFByteStream::Close of a file stream closes the file (was a stub): after Finalize the file can be opened
+   without sharing, which Wine's own mfreadwrite test checks and Windows passes. The three todo_wine marks of that test go.
+What stays imperfect: with a callback set, Finalize still runs on the caller's thread (Windows returns at once and reports through
+OnFinalize); MF_SINK_WRITER_DISABLE_THROTTLING is not read; statistics are not extended; a converter in front
+of an ASYNCHRONOUS encoder (hardware encoder + RGB input) is wired but was not run in the lab (NV12, what vMix feeds, goes
+straight to the encoder).
+Kill switch: NEUTRON_MF_SINK_WRITER=0 (all five files: the old behavior).
+
+--- a/dlls/mfreadwrite/writer.c
++++ b/dlls/mfreadwrite/writer.c
+@@ -35,8 +35,29 @@
+ {
+     SINK_WRITER_STATE_INITIAL = 0,
+     SINK_WRITER_STATE_WRITING,
++    SINK_WRITER_STATE_FINALIZED,
+ };
+ 
++/* neutron-sink-writer: the sink writer runs its converter / encoder (synchronous and asynchronous MFTs) and
++ * Finalize() drains them, waits for the media sink and finalizes it, as on Windows.
++ * NEUTRON_MF_SINK_WRITER=0 restores the old behavior (input samples go to the sink unencoded, Finalize is E_NOTIMPL). */
++static BOOL sink_writer_encoding_enabled(void)
++{
++    static LONG enabled = -1;
++    if (enabled < 0)
++    {
++        char value[8];
++        LONG on = !(GetEnvironmentVariableA("NEUTRON_MF_SINK_WRITER", value, sizeof(value)) && value[0] == '0');
++        InterlockedCompareExchange(&enabled, on, -1);
++    }
++    return enabled;
++}
++
++/* How many input samples may wait for an asynchronous encoder before WriteSample() blocks (throttling). */
++#define SINK_WRITER_MAX_ENCODER_BACKLOG 4
++/* Upper bound for each wait in Finalize() / throttling, a safety net against a stuck encoder or sink. */
++#define SINK_WRITER_WAIT_MS 30000
++
+ struct marker_context
+ {
+     IUnknown IUnknown_iface;
+@@ -61,12 +82,21 @@
+     IMFTransform *converter, *encoder;
+     MF_SINK_WRITER_STATISTICS stats;
+     struct list queue; /* struct pending_item. */
++
++    /* neutron-sink-writer: asynchronous (hardware) encoder state. */
++    IMFMediaEventGenerator *encoder_events;
++    struct list encoder_input; /* struct pending_item, samples waiting for METransformNeedInput. */
++    unsigned int encoder_input_count;
++    unsigned int encoder_need_input;
++    BOOL encoder_draining, encoder_drained;
+ };
+ 
+ struct sink_writer
+ {
+     IMFSinkWriterEx IMFSinkWriterEx_iface;
+     IMFAsyncCallback events_callback;
++    IMFAsyncCallback encoder_callback;
++    IMFAsyncCallback finalize_callback;
+     LONG refcount;
+ 
+     struct
+@@ -87,6 +117,10 @@
+     IMFSinkWriterCallback *callback;
+ 
+     CRITICAL_SECTION cs;
++    CONDITION_VARIABLE cv;
++    HRESULT finalize_status;
++    BOOL finalize_done;
++    BOOL owns_sink; /* created from a URL or byte stream: Finalize() shuts the sink down. */
+ };
+ 
+ static struct sink_writer *impl_from_IMFSinkWriterEx(IMFSinkWriterEx *iface)
+@@ -166,8 +200,23 @@
+ 
+     return S_OK;
+ }
++static void sink_writer_release_pending_item(struct pending_item *item);
++
+ static void stream_release_transforms(struct stream *stream)
+ {
++    struct pending_item *item, *next;
++
++    if (stream->encoder_events)
++        IMFMediaEventGenerator_Release(stream->encoder_events);
++    stream->encoder_events = NULL;
++    if (stream->encoder_input.next)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE(item, next, &stream->encoder_input, struct pending_item, entry)
++            sink_writer_release_pending_item(item);
++    }
++    stream->encoder_input_count = stream->encoder_need_input = 0;
++    stream->encoder_draining = stream->encoder_drained = FALSE;
++
+     if (stream->converter)
+         IMFTransform_Release(stream->converter);
+     stream->converter = NULL;
+@@ -243,8 +292,18 @@
+         IMFMediaType *input_type, IMFMediaType *output_type, BOOL use_encoder)
+ {
+     IMFMediaType *output_current_type;
++    IMFAttributes *transform_attributes;
++    UINT32 async = 0;
+     HRESULT hr;
+ 
++    /* neutron-sink-writer: an asynchronous MFT refuses every call until the caller unlocks it. */
++    if (sink_writer_encoding_enabled() && SUCCEEDED(IMFTransform_GetAttributes(transform, &transform_attributes)))
++    {
++        if (SUCCEEDED(IMFAttributes_GetUINT32(transform_attributes, &MF_TRANSFORM_ASYNC, &async)) && async)
++            IMFAttributes_SetUINT32(transform_attributes, &MF_TRANSFORM_ASYNC_UNLOCK, 1);
++        IMFAttributes_Release(transform_attributes);
++    }
++
+     /* Set the output type on transform. */
+     if (FAILED(hr = IMFTransform_SetOutputType(transform, 0, output_type, 0))
+             || FAILED(hr = IMFTransform_GetOutputCurrentType(transform, 0, &output_current_type)))
+@@ -263,6 +322,9 @@
+     {
+         TRACE("Created encoder %p.\n", transform);
+         stream->encoder = transform;
++        if (async && FAILED(IMFTransform_QueryInterface(transform, &IID_IMFMediaEventGenerator,
++                (void **)&stream->encoder_events)))
++            stream->encoder_events = NULL;
+     }
+     else
+     {
+@@ -296,6 +358,14 @@
+         /* Failed to use a single encoder, try using an encoder and a converter. */
+         if (use_encoder && SUCCEEDED(hr = IMFTransform_GetInputAvailableType(transform, 0, 0, &encoder_input_type)))
+         {
++            /* neutron-sink-writer: the encoder needs its input type too, or it refuses every sample
++             * (MF_E_TRANSFORM_TYPE_NOT_SET). */
++            if (sink_writer_encoding_enabled() && FAILED(hr = IMFTransform_SetInputType(transform, 0, encoder_input_type, 0)))
++            {
++                IMFMediaType_Release(encoder_input_type);
++                IMFTransform_Release(transform);
++                continue;
++            }
+             /* Create the converter with a recursive call. */
+             hr = stream_create_transforms(stream, input_type, encoder_input_type, FALSE, attributes);
+             IMFMediaType_Release(encoder_input_type);
+@@ -303,6 +373,20 @@
+             {
+                 /* Converter is already set in the recursive call, set encoder here. */
+                 stream->encoder = transform;
++                if (sink_writer_encoding_enabled())
++                {
++                    IMFAttributes *transform_attributes;
++                    UINT32 async = 0;
++
++                    if (SUCCEEDED(IMFTransform_GetAttributes(transform, &transform_attributes)))
++                    {
++                        IMFAttributes_GetUINT32(transform_attributes, &MF_TRANSFORM_ASYNC, &async);
++                        IMFAttributes_Release(transform_attributes);
++                    }
++                    if (async && FAILED(IMFTransform_QueryInterface(transform, &IID_IMFMediaEventGenerator,
++                            (void **)&stream->encoder_events)))
++                        stream->encoder_events = NULL;
++                }
+                 TRACE("Created encoder %p.", transform);
+                 break;
+             }
+@@ -427,6 +511,7 @@
+     IMFStreamSink_AddRef(stream_sink);
+     stream->stats.cb = sizeof(stream->stats);
+     list_init(&stream->queue);
++    list_init(&stream->encoder_input);
+ 
+     writer->streams.next_id = max(writer->streams.next_id, id);
+ 
+@@ -562,6 +647,13 @@
+                 IMFTransform_ProcessMessage(stream->converter, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+             if (stream->encoder)
+                 IMFTransform_ProcessMessage(stream->encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
++            if (stream->encoder && sink_writer_encoding_enabled())
++            {
++                if (stream->encoder_events && FAILED(IMFMediaEventGenerator_BeginGetEvent(stream->encoder_events,
++                        &writer->encoder_callback, (IUnknown *)stream->encoder_events)))
++                    WARN("Failed to subscribe to encoder events for stream %u.\n", i);
++                IMFTransform_ProcessMessage(stream->encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
++            }
+         }
+ 
+         if (SUCCEEDED(hr))
+@@ -712,12 +804,10 @@
+     return hr;
+ }
+ 
+-static HRESULT sink_writer_encode_sample(struct sink_writer *writer, struct stream *stream, IMFSample *sample)
++static HRESULT sink_writer_queue_sample(struct sink_writer *writer, struct stream *stream, IMFSample *sample)
+ {
+     struct pending_item *item;
+ 
+-    /* FIXME: call the encoder, queue its output */
+-
+     if (!(item = calloc(1, sizeof(*item))))
+         return E_OUTOFMEMORY;
+ 
+@@ -728,6 +818,194 @@
+     return S_OK;
+ }
+ 
++/* neutron-sink-writer: deliver as many queued samples as the stream sink has asked for. */
++static void sink_writer_deliver(struct sink_writer *writer, struct stream *stream)
++{
++    struct pending_item *item;
++    HRESULT hr;
++
++    while (stream->stats.dwNumOutstandingSinkSampleRequests && !list_empty(&stream->queue))
++    {
++        item = LIST_ENTRY(list_head(&stream->queue), struct pending_item, entry);
++        if (!item->sample) break;
++        if (FAILED(hr = sink_writer_process_sample(writer, stream)))
++        {
++            WARN("Failed to deliver a sample, hr %#lx.\n", hr);
++            if (writer->status == S_OK) writer->status = hr;
++            break;
++        }
++    }
++    WakeAllConditionVariable(&writer->cv);
++}
++
++static HRESULT sink_writer_push_transform(struct sink_writer *writer, struct stream *stream, IMFTransform *transform,
++        IMFSample *sample);
++
++static HRESULT sink_writer_output_sample(struct sink_writer *writer, struct stream *stream, IMFTransform *transform,
++        IMFSample *sample)
++{
++    if (transform == stream->converter && stream->encoder)
++        return sink_writer_push_transform(writer, stream, stream->encoder, sample);
++    return sink_writer_queue_sample(writer, stream, sample);
++}
++
++/* Take one output sample from a transform. S_FALSE when it has none. */
++static HRESULT sink_writer_pull_transform_once(struct sink_writer *writer, struct stream *stream, IMFTransform *transform)
++{
++    MFT_OUTPUT_DATA_BUFFER output = {0};
++    MFT_OUTPUT_STREAM_INFO info = {0};
++    IMFMediaType *type;
++    IMFMediaBuffer *buffer;
++    unsigned int retries = 0;
++    DWORD status;
++    HRESULT hr;
++
++    for (;;)
++    {
++        memset(&output, 0, sizeof(output));
++        if (FAILED(hr = IMFTransform_GetOutputStreamInfo(transform, 0, &info)))
++            return hr;
++        if (!(info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)))
++        {
++            if (FAILED(hr = MFCreateSample(&output.pSample)))
++                return hr;
++            if (FAILED(hr = MFCreateAlignedMemoryBuffer(max(info.cbSize, 1), info.cbAlignment ? info.cbAlignment - 1 : 0,
++                    &buffer)))
++            {
++                IMFSample_Release(output.pSample);
++                return hr;
++            }
++            IMFSample_AddBuffer(output.pSample, buffer);
++            IMFMediaBuffer_Release(buffer);
++        }
++
++        hr = IMFTransform_ProcessOutput(transform, 0, 1, &output, &status);
++        if (output.pEvents)
++            IMFCollection_Release(output.pEvents);
++
++        if (hr == MF_E_TRANSFORM_STREAM_CHANGE && retries++ < 4)
++        {
++            if (output.pSample)
++                IMFSample_Release(output.pSample);
++            if (FAILED(hr = IMFTransform_GetOutputAvailableType(transform, 0, 0, &type)))
++                return hr;
++            hr = IMFTransform_SetOutputType(transform, 0, type, 0);
++            IMFMediaType_Release(type);
++            if (FAILED(hr))
++                return hr;
++            continue;
++        }
++        break;
++    }
++
++    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
++    {
++        if (output.pSample)
++            IMFSample_Release(output.pSample);
++        return S_FALSE;
++    }
++    if (SUCCEEDED(hr) && output.pSample)
++        hr = sink_writer_output_sample(writer, stream, transform, output.pSample);
++    if (output.pSample)
++        IMFSample_Release(output.pSample);
++
++    return FAILED(hr) ? hr : S_OK;
++}
++
++static HRESULT sink_writer_pull_transform(struct sink_writer *writer, struct stream *stream, IMFTransform *transform)
++{
++    HRESULT hr;
++
++    while ((hr = sink_writer_pull_transform_once(writer, stream, transform)) == S_OK)
++        ;
++
++    return FAILED(hr) ? hr : S_OK;
++}
++
++/* Give queued input to an asynchronous encoder, one sample per METransformNeedInput. */
++static void sink_writer_feed_async_encoder(struct sink_writer *writer, struct stream *stream)
++{
++    struct pending_item *item;
++    HRESULT hr;
++
++    while (stream->encoder_need_input && !list_empty(&stream->encoder_input))
++    {
++        item = LIST_ENTRY(list_head(&stream->encoder_input), struct pending_item, entry);
++        stream->encoder_need_input--;
++        stream->encoder_input_count--;
++        if (FAILED(hr = IMFTransform_ProcessInput(stream->encoder, 0, item->sample, 0)))
++        {
++            WARN("Asynchronous encoder refused a sample, hr %#lx.\n", hr);
++            if (writer->status == S_OK) writer->status = hr;
++        }
++        sink_writer_release_pending_item(item);
++    }
++
++    if (stream->encoder_draining && !stream->encoder_drained && list_empty(&stream->encoder_input)
++            && stream->encoder_draining != 2)
++    {
++        stream->encoder_draining = 2;
++        IMFTransform_ProcessMessage(stream->encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
++        if (FAILED(hr = IMFTransform_ProcessMessage(stream->encoder, MFT_MESSAGE_COMMAND_DRAIN, 0)))
++        {
++            WARN("Failed to drain the encoder, hr %#lx.\n", hr);
++            stream->encoder_drained = TRUE;
++        }
++    }
++    WakeAllConditionVariable(&writer->cv);
++}
++
++static HRESULT sink_writer_push_transform(struct sink_writer *writer, struct stream *stream, IMFTransform *transform,
++        IMFSample *sample)
++{
++    struct pending_item *item;
++    HRESULT hr;
++
++    if (transform == stream->encoder && stream->encoder_events)
++    {
++        if (!(item = calloc(1, sizeof(*item))))
++            return E_OUTOFMEMORY;
++        item->sample = sample;
++        IMFSample_AddRef(item->sample);
++        list_add_tail(&stream->encoder_input, &item->entry);
++        stream->encoder_input_count++;
++        sink_writer_feed_async_encoder(writer, stream);
++        return S_OK;
++    }
++
++    if ((hr = IMFTransform_ProcessInput(transform, 0, sample, 0)) == MF_E_NOTACCEPTING)
++    {
++        if (FAILED(hr = sink_writer_pull_transform(writer, stream, transform)))
++            return hr;
++        hr = IMFTransform_ProcessInput(transform, 0, sample, 0);
++    }
++    if (FAILED(hr))
++        return hr;
++
++    return sink_writer_pull_transform(writer, stream, transform);
++}
++
++static HRESULT sink_writer_encode_sample(struct sink_writer *writer, struct stream *stream, IMFSample *sample)
++{
++    HRESULT hr;
++
++    if (!sink_writer_encoding_enabled() || (!stream->converter && !stream->encoder))
++        return sink_writer_queue_sample(writer, stream, sample);
++
++    hr = sink_writer_push_transform(writer, stream, stream->converter ? stream->converter : stream->encoder, sample);
++
++    /* Throttling: do not let input pile up in front of an asynchronous encoder. */
++    if (SUCCEEDED(hr) && stream->encoder_events)
++    {
++        DWORD start = GetTickCount();
++        while (stream->encoder_input_count > SINK_WRITER_MAX_ENCODER_BACKLOG && writer->status == S_OK
++                && GetTickCount() - start < SINK_WRITER_WAIT_MS)
++            SleepConditionVariableCS(&writer->cv, &writer->cs, 100);
++    }
++
++    return hr;
++}
++
+ static HRESULT sink_writer_write_sample(struct sink_writer *writer, struct stream *stream, IMFSample *sample)
+ {
+     LONGLONG timestamp;
+@@ -746,7 +1024,9 @@
+ 
+     if (FAILED(hr = sink_writer_encode_sample(writer, stream, sample))) return hr;
+ 
+-    if (stream->stats.dwNumOutstandingSinkSampleRequests)
++    if (sink_writer_encoding_enabled())
++        sink_writer_deliver(writer, stream);
++    else if (stream->stats.dwNumOutstandingSinkSampleRequests)
+         hr = sink_writer_process_sample(writer, stream);
+ 
+     return hr;
+@@ -896,11 +1176,122 @@
+     return hr;
+ }
+ 
++static BOOL sink_writer_queues_empty(struct sink_writer *writer)
++{
++    unsigned int i;
++
++    for (i = 0; i < writer->streams.count; ++i)
++    {
++        if (!list_empty(&writer->streams.items[i].queue))
++            return FALSE;
++    }
++    return TRUE;
++}
++
+ static HRESULT WINAPI sink_writer_Finalize(IMFSinkWriterEx *iface)
+ {
+-    FIXME("%p.\n", iface);
++    struct sink_writer *writer = impl_from_IMFSinkWriterEx(iface);
++    IMFFinalizableMediaSink *finalizable;
++    HRESULT hr = S_OK;
++    unsigned int i;
++    DWORD start;
+ 
+-    return E_NOTIMPL;
++    if (!sink_writer_encoding_enabled())
++    {
++        FIXME("%p.\n", iface);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p.\n", iface);
++
++    EnterCriticalSection(&writer->cs);
++
++    if (writer->state != SINK_WRITER_STATE_WRITING)
++    {
++        LeaveCriticalSection(&writer->cs);
++        return MF_E_INVALIDREQUEST;
++    }
++
++    /* Drain the transforms; their remaining output goes to the stream queues. */
++    for (i = 0; i < writer->streams.count; ++i)
++    {
++        struct stream *stream = &writer->streams.items[i];
++
++        if (stream->converter)
++        {
++            IMFTransform_ProcessMessage(stream->converter, MFT_MESSAGE_COMMAND_DRAIN, 0);
++            if (FAILED(hr = sink_writer_pull_transform(writer, stream, stream->converter)))
++                WARN("Failed to drain the converter of stream %u, hr %#lx.\n", i, hr);
++        }
++        if (stream->encoder && stream->encoder_events)
++        {
++            stream->encoder_draining = TRUE;
++            sink_writer_feed_async_encoder(writer, stream);
++            start = GetTickCount();
++            while (!stream->encoder_drained && writer->status == S_OK && GetTickCount() - start < SINK_WRITER_WAIT_MS)
++                SleepConditionVariableCS(&writer->cv, &writer->cs, 100);
++            if (!stream->encoder_drained)
++                WARN("The encoder of stream %u did not finish draining.\n", i);
++        }
++        else if (stream->encoder)
++        {
++            IMFTransform_ProcessMessage(stream->encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
++            IMFTransform_ProcessMessage(stream->encoder, MFT_MESSAGE_COMMAND_DRAIN, 0);
++            if (FAILED(hr = sink_writer_pull_transform(writer, stream, stream->encoder)))
++                WARN("Failed to drain the encoder of stream %u, hr %#lx.\n", i, hr);
++        }
++        sink_writer_deliver(writer, stream);
++    }
++
++    /* Wait until the media sink has taken every queued sample. */
++    start = GetTickCount();
++    while (!sink_writer_queues_empty(writer) && writer->status == S_OK && GetTickCount() - start < SINK_WRITER_WAIT_MS)
++        SleepConditionVariableCS(&writer->cv, &writer->cs, 100);
++    if (!sink_writer_queues_empty(writer))
++        WARN("The media sink did not take all samples.\n");
++
++    for (i = 0; i < writer->streams.count; ++i)
++        sink_writer_place_marker(writer, &writer->streams.items[i], MFSTREAMSINK_MARKER_ENDOFSEGMENT, 0, NULL);
++
++    writer->state = SINK_WRITER_STATE_FINALIZED;
++    hr = writer->status;
++
++    if (SUCCEEDED(IMFMediaSink_QueryInterface(writer->sink, &IID_IMFFinalizableMediaSink, (void **)&finalizable)))
++    {
++        HRESULT finalize_hr;
++
++        writer->finalize_done = FALSE;
++        writer->finalize_status = S_OK;
++        if (SUCCEEDED(finalize_hr = IMFFinalizableMediaSink_BeginFinalize(finalizable, &writer->finalize_callback,
++                (IUnknown *)finalizable)))
++        {
++            start = GetTickCount();
++            while (!writer->finalize_done && GetTickCount() - start < SINK_WRITER_WAIT_MS)
++                SleepConditionVariableCS(&writer->cv, &writer->cs, 100);
++            finalize_hr = writer->finalize_done ? writer->finalize_status : MF_E_SINK_NO_SAMPLES_PROCESSED;
++        }
++        if (SUCCEEDED(hr))
++            hr = finalize_hr;
++        IMFFinalizableMediaSink_Release(finalizable);
++    }
++
++    if (writer->clock)
++        IMFPresentationClock_Stop(writer->clock);
++
++    LeaveCriticalSection(&writer->cs);
++
++    /* The file is complete now; a sink the writer made itself lets go of its byte stream and its event queues
++     * (a media sink the caller passed in stays the caller's to shut down, as documented for
++     * MFCreateSinkWriterFromMediaSink). */
++    if (writer->owns_sink)
++        IMFMediaSink_Shutdown(writer->sink);
++
++    if (writer->callback)
++        IMFSinkWriterCallback_OnFinalize(writer->callback, hr);
++
++    TRACE("%p finalized, hr %#lx.\n", iface, hr);
++
++    return hr;
+ }
+ 
+ static HRESULT sink_writer_get_service(void *object, REFGUID service, REFIID riid, void **ret)
+@@ -1146,7 +1537,10 @@
+                 stream->stats.llLastSinkSampleRequest = timestamp;
+                 stream->stats.dwNumOutstandingSinkSampleRequests++;
+ 
+-                sink_writer_process_sample(writer, stream);
++                if (sink_writer_encoding_enabled())
++                    sink_writer_deliver(writer, stream);
++                else
++                    sink_writer_process_sample(writer, stream);
+ 
+                 break;
+ 
+@@ -1185,6 +1579,144 @@
+     sink_writer_events_callback_Invoke,
+ };
+ 
++static struct sink_writer *impl_from_encoder_callback_IMFAsyncCallback(IMFAsyncCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct sink_writer, encoder_callback);
++}
++
++static ULONG WINAPI sink_writer_encoder_callback_AddRef(IMFAsyncCallback *iface)
++{
++    struct sink_writer *writer = impl_from_encoder_callback_IMFAsyncCallback(iface);
++    return IMFSinkWriterEx_AddRef(&writer->IMFSinkWriterEx_iface);
++}
++
++static ULONG WINAPI sink_writer_encoder_callback_Release(IMFAsyncCallback *iface)
++{
++    struct sink_writer *writer = impl_from_encoder_callback_IMFAsyncCallback(iface);
++    return IMFSinkWriterEx_Release(&writer->IMFSinkWriterEx_iface);
++}
++
++/* neutron-sink-writer: events of an asynchronous (hardware) encoder MFT. */
++static HRESULT WINAPI sink_writer_encoder_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
++{
++    struct sink_writer *writer = impl_from_encoder_callback_IMFAsyncCallback(iface);
++    IMFMediaEventGenerator *events;
++    struct stream *stream = NULL;
++    MediaEventType event_type;
++    IMFMediaEvent *event;
++    BOOL again = TRUE;
++    unsigned int i;
++    HRESULT hr;
++
++    events = (IMFMediaEventGenerator *)IMFAsyncResult_GetStateNoAddRef(result);
++
++    if (FAILED(hr = IMFMediaEventGenerator_EndGetEvent(events, result, &event)))
++        return hr;
++    IMFMediaEvent_GetType(event, &event_type);
++    IMFMediaEvent_Release(event);
++
++    EnterCriticalSection(&writer->cs);
++
++    for (i = 0; i < writer->streams.count; ++i)
++    {
++        if (writer->streams.items[i].encoder_events == events)
++            stream = &writer->streams.items[i];
++    }
++
++    if (stream)
++    {
++        switch (event_type)
++        {
++            case METransformNeedInput:
++                stream->encoder_need_input++;
++                sink_writer_feed_async_encoder(writer, stream);
++                break;
++
++            case METransformHaveOutput:
++                if (FAILED(hr = sink_writer_pull_transform_once(writer, stream, stream->encoder)))
++                {
++                    WARN("Failed to get the encoder output, hr %#lx.\n", hr);
++                    if (writer->status == S_OK) writer->status = hr;
++                }
++                sink_writer_deliver(writer, stream);
++                break;
++
++            case METransformDrainComplete:
++                stream->encoder_drained = TRUE;
++                again = FALSE;
++                WakeAllConditionVariable(&writer->cv);
++                break;
++
++            default:
++                ;
++        }
++    }
++    else
++        again = FALSE;
++
++    if (writer->state == SINK_WRITER_STATE_FINALIZED)
++        again = FALSE;
++
++    LeaveCriticalSection(&writer->cs);
++
++    if (again)
++        IMFMediaEventGenerator_BeginGetEvent(events, iface, (IUnknown *)events);
++
++    return S_OK;
++}
++
++static const IMFAsyncCallbackVtbl sink_writer_encoder_callback_vtbl =
++{
++    sink_writer_callback_QueryInterface,
++    sink_writer_encoder_callback_AddRef,
++    sink_writer_encoder_callback_Release,
++    sink_writer_callback_GetParameters,
++    sink_writer_encoder_callback_Invoke,
++};
++
++static struct sink_writer *impl_from_finalize_callback_IMFAsyncCallback(IMFAsyncCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct sink_writer, finalize_callback);
++}
++
++static ULONG WINAPI sink_writer_finalize_callback_AddRef(IMFAsyncCallback *iface)
++{
++    struct sink_writer *writer = impl_from_finalize_callback_IMFAsyncCallback(iface);
++    return IMFSinkWriterEx_AddRef(&writer->IMFSinkWriterEx_iface);
++}
++
++static ULONG WINAPI sink_writer_finalize_callback_Release(IMFAsyncCallback *iface)
++{
++    struct sink_writer *writer = impl_from_finalize_callback_IMFAsyncCallback(iface);
++    return IMFSinkWriterEx_Release(&writer->IMFSinkWriterEx_iface);
++}
++
++static HRESULT WINAPI sink_writer_finalize_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
++{
++    struct sink_writer *writer = impl_from_finalize_callback_IMFAsyncCallback(iface);
++    IMFFinalizableMediaSink *finalizable = (IMFFinalizableMediaSink *)IMFAsyncResult_GetStateNoAddRef(result);
++    HRESULT hr;
++
++    hr = IMFFinalizableMediaSink_EndFinalize(finalizable, result);
++
++    EnterCriticalSection(&writer->cs);
++    writer->finalize_status = hr;
++    writer->finalize_done = TRUE;
++    WakeAllConditionVariable(&writer->cv);
++    LeaveCriticalSection(&writer->cs);
++
++    return S_OK;
++}
++
++static const IMFAsyncCallbackVtbl sink_writer_finalize_callback_vtbl =
++{
++    sink_writer_callback_QueryInterface,
++    sink_writer_finalize_callback_AddRef,
++    sink_writer_finalize_callback_Release,
++    sink_writer_callback_GetParameters,
++    sink_writer_finalize_callback_Invoke,
++};
++
+ static HRESULT sink_writer_initialize_existing_streams(struct sink_writer *writer, IMFMediaSink *sink)
+ {
+     IMFStreamSink *stream_sink;
+@@ -1221,6 +1753,9 @@
+ 
+     object->IMFSinkWriterEx_iface.lpVtbl = &sink_writer_vtbl;
+     object->events_callback.lpVtbl = &sink_writer_events_callback_vtbl;
++    object->encoder_callback.lpVtbl = &sink_writer_encoder_callback_vtbl;
++    object->finalize_callback.lpVtbl = &sink_writer_finalize_callback_vtbl;
++    InitializeConditionVariable(&object->cv);
+     object->refcount = 1;
+     object->sink = sink;
+     IMFMediaSink_AddRef(sink);
+@@ -1371,6 +1906,16 @@
+     }
+ 
+     hr = create_sink_writer_from_sink(sink, attributes, riid, out);
++    if (SUCCEEDED(hr))
++    {
++        IMFSinkWriterEx *writer_ex;
++
++        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out, &IID_IMFSinkWriterEx, (void **)&writer_ex)))
++        {
++            impl_from_IMFSinkWriterEx(writer_ex)->owns_sink = TRUE;
++            IMFSinkWriterEx_Release(writer_ex);
++        }
++    }
+     IMFMediaSink_Release(sink);
+ 
+     return hr;
+--- a/dlls/mfreadwrite/tests/mfplat.c
++++ b/dlls/mfreadwrite/tests/mfplat.c
+@@ -1977,15 +1977,12 @@
+ 
+     /* Finalize. */
+     hr = IMFSinkWriter_Finalize(writer);
+-    todo_wine
+     ok(hr == S_OK, "Finalize returned %#lx.\n", hr);
+     hr = IMFSinkWriter_Finalize(writer);
+-    todo_wine
+     ok(hr == MF_E_INVALIDREQUEST, "Finalize returned %#lx.\n", hr);
+ 
+     /* Check the output file. */
+     file = CreateFileW(temp_file, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+-    todo_wine
+     ok(file != INVALID_HANDLE_VALUE, "CreateFileW failed.\n");
+     if (file != INVALID_HANDLE_VALUE)
+     {
+--- a/dlls/winegstreamer/media_sink.c
++++ b/dlls/winegstreamer/media_sink.c
+@@ -33,8 +33,24 @@
+     ASYNC_PAUSE,
+     ASYNC_PROCESS,
+     ASYNC_FINALIZE,
++    ASYNC_MARKER,
+ };
+ 
++/* neutron-sink-writer: the MPEG-4 / MP3 / AC-3 sink asks for samples (MEStreamSinkRequestSample) and answers markers
++ * (MEStreamSinkMarker), as every Windows media sink does; a sink writer waits for both.
++ * NEUTRON_MF_SINK_WRITER=0 restores the old behavior (no requests, PlaceMarker E_NOTIMPL). */
++static BOOL media_sink_requests_enabled(void)
++{
++    static LONG enabled = -1;
++    if (enabled < 0)
++    {
++        char value[8];
++        LONG on = !(GetEnvironmentVariableA("NEUTRON_MF_SINK_WRITER", value, sizeof(value)) && value[0] == '0');
++        InterlockedCompareExchange(&enabled, on, -1);
++    }
++    return enabled;
++}
++
+ struct async_command
+ {
+     IUnknown IUnknown_iface;
+@@ -53,6 +69,11 @@
+         {
+             IMFAsyncResult *result;
+         } finalize;
++        struct
++        {
++            UINT32 stream_id;
++            PROPVARIANT context;
++        } marker;
+     } u;
+ };
+ 
+@@ -164,6 +185,8 @@
+             IMFSample_Release(command->u.process.sample);
+         else if (command->op == ASYNC_FINALIZE && command->u.finalize.result)
+             IMFAsyncResult_Release(command->u.finalize.result);
++        else if (command->op == ASYNC_MARKER)
++            PropVariantClear(&command->u.marker.context);
+         free(command);
+     }
+ 
+@@ -364,6 +387,36 @@
+ static HRESULT WINAPI stream_sink_PlaceMarker(IMFStreamSink *iface, MFSTREAMSINK_MARKER_TYPE marker_type,
+         const PROPVARIANT *marker_value, const PROPVARIANT *context_value)
+ {
++    struct stream_sink *stream_sink = impl_from_IMFStreamSink(iface);
++    struct media_sink *media_sink = impl_from_IMFFinalizableMediaSink(stream_sink->media_sink);
++    struct async_command *command;
++    HRESULT hr;
++
++    if (media_sink_requests_enabled())
++    {
++        TRACE("iface %p, marker_type %d, marker_value %p, context_value %p.\n",
++                iface, marker_type, marker_value, context_value);
++
++        EnterCriticalSection(&media_sink->cs);
++
++        if (media_sink->state == STATE_SHUTDOWN)
++            hr = MF_E_SHUTDOWN;
++        else if (SUCCEEDED(hr = async_command_create(ASYNC_MARKER, &command)))
++        {
++            /* The marker is answered after the samples placed before it, through the same queue. */
++            command->u.marker.stream_id = stream_sink->id;
++            PropVariantInit(&command->u.marker.context);
++            if (context_value)
++                PropVariantCopy(&command->u.marker.context, context_value);
++            hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD,
++                    &media_sink->async_callback, &command->IUnknown_iface);
++            IUnknown_Release(&command->IUnknown_iface);
++        }
++
++        LeaveCriticalSection(&media_sink->cs);
++        return hr;
++    }
++
+     FIXME("iface %p, marker_type %d, marker_value %p, context_value %p stub!\n",
+             iface, marker_type, marker_value, context_value);
+ 
+@@ -601,7 +654,11 @@
+ 
+     media_sink->state = STATE_STARTED;
+ 
+-    return media_sink_queue_stream_event(media_sink, MEStreamSinkStarted);
++    if (FAILED(hr = media_sink_queue_stream_event(media_sink, MEStreamSinkStarted)))
++        return hr;
++    if (!media_sink_requests_enabled())
++        return hr;
++    return media_sink_queue_stream_event(media_sink, MEStreamSinkRequestSample);
+ }
+ 
+ static HRESULT media_sink_stop(struct media_sink *media_sink)
+@@ -651,6 +708,15 @@
+     hr = wg_muxer_push_sample(muxer, wg_sample, stream_id);
+     wg_sample_release(wg_sample);
+ 
++    if (media_sink_requests_enabled())
++    {
++        struct stream_sink *stream_sink;
++
++        /* One sample taken, ask for the next one of this stream. */
++        if ((stream_sink = media_sink_get_stream_sink_by_id(media_sink, stream_id)))
++            IMFMediaEventQueue_QueueEventParamVar(stream_sink->event_queue, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
++    }
++
+     return hr;
+ }
+ 
+@@ -674,6 +740,10 @@
+         return hr;
+     }
+     IMFAsyncResult_AddRef((command->u.finalize.result = result));
++    /* neutron-sink-writer: the command holds its own reference; ours leaked the result and, through its callback,
++     * the caller (a sink writer and its encoder). */
++    if (media_sink_requests_enabled())
++        IMFAsyncResult_Release(result);
+ 
+     hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD,
+             &media_sink->async_callback, &command->IUnknown_iface);
+@@ -1262,6 +1332,16 @@
+             if (FAILED(hr = media_sink_finalize(media_sink, command->u.finalize.result)))
+                 WARN("Failed to finalize, hr %#lx.\n", hr);
+             break;
++        case ASYNC_MARKER:
++        {
++            struct stream_sink *stream_sink;
++
++            hr = S_OK;
++            if ((stream_sink = media_sink_get_stream_sink_by_id(media_sink, command->u.marker.stream_id)))
++                hr = IMFMediaEventQueue_QueueEventParamVar(stream_sink->event_queue, MEStreamSinkMarker, &GUID_NULL,
++                        S_OK, &command->u.marker.context);
++            break;
++        }
+         default:
+             WARN("Unsupported op %u.\n", command->op);
+             break;
+--- a/dlls/winegstreamer/mfplat.c
++++ b/dlls/winegstreamer/mfplat.c
+@@ -596,8 +596,42 @@
+     if (FAILED(IMFMediaType_GetBlob(type, &MF_MT_USER_DATA, (BYTE *)(&wfx->wfInfo.wfx + 1),
+             wfx->wfInfo.wfx.cbSize, &codec_data_size)))
+     {
+-        FIXME("Codec data is not set.\n");
+-        return;
++        /* neutron-sink-writer: an AAC type without MF_MT_USER_DATA (what a recorder hands the MPEG-4 sink when it
++         * encodes AAC itself) still describes the stream: derive the HEAACWAVEINFO tail and the two byte
++         * AudioSpecificConfig (AAC-LC) from the sample rate and the channel count.
++         * NEUTRON_MF_SINK_WRITER=0 restores the old behavior (the type is not recognized). */
++        static const UINT32 rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
++        UINT32 rate = 0, channels = 0, payload = 0, i;
++        BYTE *data = (BYTE *)(&wfx->wfInfo.wfx + 1);
++        char value[8];
++
++        if ((GetEnvironmentVariableA("NEUTRON_MF_SINK_WRITER", value, sizeof(value)) && value[0] == '0')
++                || FAILED(IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate))
++                || FAILED(IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, &channels))
++                || !channels || channels > 7)
++        {
++            FIXME("Codec data is not set.\n");
++            return;
++        }
++        for (i = 0; i < ARRAY_SIZE(rates) && rates[i] != rate; ++i)
++            ;
++        if (i == ARRAY_SIZE(rates))
++        {
++            FIXME("Codec data is not set, unsupported rate %u.\n", rate);
++            return;
++        }
++        IMFMediaType_GetUINT32(type, &MF_MT_AAC_PAYLOAD_TYPE, &payload);
++        codec_data_size = 0;
++        if (!IsEqualGUID(subtype, &MFAudioFormat_RAW_AAC))
++        {
++            memset(data, 0, sizeof(HEAACWAVEINFO) - sizeof(WAVEFORMATEX));
++            data[0] = payload;  /* wPayloadType */
++            data[2] = 0xfe;     /* wAudioProfileLevelIndication: unknown */
++            codec_data_size = sizeof(HEAACWAVEINFO) - sizeof(WAVEFORMATEX);
++        }
++        data[codec_data_size++] = (2 << 3) | (i >> 1);
++        data[codec_data_size++] = ((i & 1) << 7) | (channels << 3);
++        TRACE("neutron-sink-writer: AAC type without user data, rate %u, channels %u.\n", rate, channels);
+     }
+ 
+     raw_aac = IsEqualGUID(subtype, &MFAudioFormat_RAW_AAC);
+@@ -608,10 +642,30 @@
+         FIXME("Codec data needs %u bytes.\n", codec_data_size);
+         return;
+     }
+-    if (raw_aac)
+-        memcpy(format->u.audio.codec_data, (BYTE *)(&wfx->wfInfo.wfx + 1), codec_data_size);
+-    else
+-        memcpy(format->u.audio.codec_data, wfx->pbAudioSpecificConfig, codec_data_size);
++    {
++        /* neutron-sink-writer: the unix side (wg_format_to_caps_audio_mpeg4) expects the HEAACWAVEINFO tail in front
++         * of the AudioSpecificConfig, as wg_format_from_caps_audio_mpeg4 stores it; without it the muxer never sees
++         * the codec data. NEUTRON_MF_SINK_WRITER=0 restores the old layout (AudioSpecificConfig only). */
++        static const UINT32 waveinfo_size = sizeof(HEAACWAVEINFO) - sizeof(WAVEFORMATEX);
++        char value[8];
++
++        if (!(GetEnvironmentVariableA("NEUTRON_MF_SINK_WRITER", value, sizeof(value)) && value[0] == '0')
++                && codec_data_size + waveinfo_size <= sizeof(format->u.audio.codec_data))
++        {
++            if (raw_aac)
++            {
++                memset(format->u.audio.codec_data, 0, waveinfo_size);
++                memcpy(format->u.audio.codec_data + waveinfo_size, (BYTE *)(&wfx->wfInfo.wfx + 1), codec_data_size);
++            }
++            else
++                memcpy(format->u.audio.codec_data, (BYTE *)(&wfx->wfInfo.wfx + 1), codec_data_size + waveinfo_size);
++            codec_data_size += waveinfo_size;
++        }
++        else if (raw_aac)
++            memcpy(format->u.audio.codec_data, (BYTE *)(&wfx->wfInfo.wfx + 1), codec_data_size);
++        else
++            memcpy(format->u.audio.codec_data, wfx->pbAudioSpecificConfig, codec_data_size);
++    }
+ 
+     format->major_type = WG_MAJOR_TYPE_AUDIO_MPEG4;
+ 
+--- a/dlls/winegstreamer/wg_muxer.c
++++ b/dlls/winegstreamer/wg_muxer.c
+@@ -424,9 +424,32 @@
+     /* Link each stream to muxer element. */
+     LIST_FOR_EACH_ENTRY(stream, &muxer->streams, struct wg_muxer_stream, entry)
+     {
+-        bool link_ok = stream->parser ?
+-                gst_element_link(stream->parser, muxer->muxer) :
+-                link_src_to_element(stream->my_src, muxer->muxer);
++        const char *gate = getenv("NEUTRON_MF_SINK_WRITER");
++        GstElement *queue = NULL;
++        bool link_ok;
++
++        /* neutron-sink-writer: a muxer with several streams holds back the thread that pushes into one pad until
++         * the other pads have data (GstAggregator). The media sink pushes every stream from one thread, so each
++         * stream gets its own unbounded queue (and streaming thread) in front of the muxer; a push never waits
++         * for another stream. NEUTRON_MF_SINK_WRITER=0 links the streams directly, as before. */
++        if (!(gate && gate[0] == '0') && (queue = gst_element_factory_make("queue", NULL)))
++        {
++            GstCaps *caps = stream->parser ? stream->parser_src_caps : stream->my_src_caps;
++
++            g_object_set(queue, "max-size-buffers", 0, "max-size-bytes", 0, "max-size-time", (guint64)0, NULL);
++            if (!gst_bin_add(GST_BIN(muxer->container), queue))
++            {
++                gst_object_unref(queue);
++                return status;
++            }
++            link_ok = (stream->parser ? gst_element_link(stream->parser, queue) : link_src_to_element(stream->my_src, queue))
++                    && gst_element_link_filtered(queue, muxer->muxer, caps);
++            GST_INFO("neutron-sink-writer: stream %u goes through %"GST_PTR_FORMAT", linked %d.", stream->id, queue, link_ok);
++        }
++        else
++            link_ok = stream->parser ?
++                    gst_element_link(stream->parser, muxer->muxer) :
++                    link_src_to_element(stream->my_src, muxer->muxer);
+ 
+         if (!link_ok)
+             return status;
+--- a/dlls/mfplat/main.c
++++ b/dlls/mfplat/main.c
+@@ -4429,9 +4440,27 @@
+ 
+ static HRESULT WINAPI bytestream_file_Close(IMFByteStream *iface)
+ {
+-    FIXME("%p\n", iface);
++    struct bytestream *stream = impl_from_IMFByteStream(iface);
++    char value[8];
+ 
+-    return E_NOTIMPL;
++    /* neutron-sink-writer: Close() closes the file (Wine's own mfreadwrite test opens the written file with no
++     * sharing right after IMFSinkWriter::Finalize, which works on Windows); later reads and writes fail.
++     * NEUTRON_MF_SINK_WRITER=0 restores the stub. */
++    if (GetEnvironmentVariableA("NEUTRON_MF_SINK_WRITER", value, sizeof(value)) && value[0] == '0')
++    {
++        FIXME("%p\n", iface);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p.\n", iface);
++
++    EnterCriticalSection(&stream->cs);
++    if (stream->hfile)
++        CloseHandle(stream->hfile);
++    stream->hfile = NULL;
++    LeaveCriticalSection(&stream->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI bytestream_SetCurrentPosition(IMFByteStream *iface, QWORD position)
