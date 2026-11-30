@@ -1,0 +1,270 @@
+From: Neutron lab (agent vavi2) 2026-11-30
+Subject: qcap: the File Writer's input pin has IStream, and the file stays open while a stream reference is held
+
+What he asked: "Fix it" -- vMix 29 recording.
+What a user saw (once the AVI Mux connects, patch qcap-avimux): StartRecording makes a 0-byte .avi, the recording never starts and
+vMix does not close any more.
+Mechanism (SOLID, trace team/vavi/logs/t6.log): Wine's AVI Mux writes the file through IStream of the pin it is connected to
+(avi_mux_init_stream: IMemInputPin_QueryInterface(IID_IStream)); Wine's File Writer pin had only IMemInputPin -> the mux's Pause
+returned E_NOINTERFACE (0x80004002), "MediaControl_Run Failed to pause". The two Wine filters could not work together at all.
+Windows: the File Writer filter's input pin exposes IStream (Microsoft's File Writer Filter page lists it for the input pin) and the
+AVI Mux uses it for the index and headers; test added (dlls/qcap/tests/filewriter.c, check_interface(pin, IID_IStream)).
+Change (dlls/qcap/filewriter.c): IStream on the pin (Write, Seek, SetSize, Stat, Commit; Read is refused; the rest E_NOTIMPL).
+The graph stops the writer before the multiplexer, which writes its headers when it stops: the writer's cleanup leaves the file open
+while a stream reference is held and the last IStream::Release closes it.
+Not covered: what Windows' IStream answers for Read / CopyTo / Clone / LockRegion was not measured; IFileSinkFilter2 modes untouched.
+Lab evidence: see qcap-avimux.mypatch (fix n=5 takes; every one needs this patch). Kill arm n=1 (k4, same build):
+ NEUTRON_FILEWRITER_ISTREAM=0 -> 0-byte .avi, recording flag never True, vMix still alive 75 s after Alt+F4 (torn down).
+ Wine qcap tests: filewriter 216 tests 0 failures (base: 1 failure = the new IStream check).
+Kill switch: NEUTRON_FILEWRITER_ISTREAM=0 (no IStream on the pin).
+
+--- a/dlls/qcap/filewriter.c
++++ b/dlls/qcap/filewriter.c
+@@ -34,6 +34,15 @@
+     HANDLE file;
+ 
+     BOOL eos;
++
++    /* neutron-filewriter-istream: the input pin has IStream, as the Windows File Writer's has; it is how a
++     * multiplexer upstream (the AVI Mux) positions and writes the file, including the headers it can only write
++     * once the stream has ended. The graph stops this filter before the multiplexer, so the file stays open
++     * for as long as a reference to the stream is held and is closed with the last one.
++     * NEUTRON_FILEWRITER_ISTREAM=0: no IStream on the pin (the old behaviour). */
++    IStream IStream_iface;
++    LONG stream_refs;
++    BOOL close_pending;
+ };
+ 
+ static inline struct file_writer *impl_from_strmbase_pin(struct strmbase_pin *iface)
+@@ -41,12 +50,182 @@
+     return CONTAINING_RECORD(iface, struct file_writer, sink.pin);
+ }
+ 
++static inline struct file_writer *impl_from_IStream(IStream *iface)
++{
++    return CONTAINING_RECORD(iface, struct file_writer, IStream_iface);
++}
++
++static HRESULT WINAPI stream_QueryInterface(IStream *iface, REFIID iid, void **out)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++    return IPin_QueryInterface(&filter->sink.pin.IPin_iface, iid, out);
++}
++
++static ULONG WINAPI stream_AddRef(IStream *iface)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++    InterlockedIncrement(&filter->stream_refs);
++    return IPin_AddRef(&filter->sink.pin.IPin_iface);
++}
++
++static ULONG WINAPI stream_Release(IStream *iface)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++
++    EnterCriticalSection(&filter->filter.filter_cs);
++    if (!InterlockedDecrement(&filter->stream_refs) && filter->close_pending)
++    {
++        TRACE("neutron-filewriter-istream: closing the file with the last stream reference.\n");
++        CloseHandle(filter->file);
++        filter->file = INVALID_HANDLE_VALUE;
++        filter->close_pending = FALSE;
++    }
++    LeaveCriticalSection(&filter->filter.filter_cs);
++    return IPin_Release(&filter->sink.pin.IPin_iface);
++}
++
++static HRESULT WINAPI stream_Read(IStream *iface, void *data, ULONG size, ULONG *ret_size)
++{
++    TRACE("iface %p, data %p, size %lu, ret_size %p.\n", iface, data, size, ret_size);
++    return STG_E_ACCESSDENIED;
++}
++
++static HRESULT WINAPI stream_Write(IStream *iface, const void *data, ULONG size, ULONG *ret_size)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++    DWORD written = 0;
++
++    if (!filter->file || filter->file == INVALID_HANDLE_VALUE)
++        return VFW_E_WRONG_STATE;
++
++    if (!WriteFile(filter->file, data, size, &written, NULL))
++    {
++        ERR("Failed to write file, error %lu.\n", GetLastError());
++        return HRESULT_FROM_WIN32(GetLastError());
++    }
++    if (ret_size)
++        *ret_size = written;
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_Seek(IStream *iface, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *ret_pos)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++    LARGE_INTEGER pos;
++
++    if (!filter->file || filter->file == INVALID_HANDLE_VALUE)
++        return VFW_E_WRONG_STATE;
++    if (origin > STREAM_SEEK_END)
++        return STG_E_INVALIDFUNCTION;
++
++    if (!SetFilePointerEx(filter->file, move, &pos, origin))
++        return HRESULT_FROM_WIN32(GetLastError());
++    if (ret_pos)
++        ret_pos->QuadPart = pos.QuadPart;
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_SetSize(IStream *iface, ULARGE_INTEGER size)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++    LARGE_INTEGER pos, old;
++    HRESULT hr = S_OK;
++
++    if (!filter->file || filter->file == INVALID_HANDLE_VALUE)
++        return VFW_E_WRONG_STATE;
++
++    pos.QuadPart = 0;
++    if (!SetFilePointerEx(filter->file, pos, &old, FILE_CURRENT))
++        return HRESULT_FROM_WIN32(GetLastError());
++    pos.QuadPart = size.QuadPart;
++    if (!SetFilePointerEx(filter->file, pos, NULL, FILE_BEGIN) || !SetEndOfFile(filter->file))
++        hr = HRESULT_FROM_WIN32(GetLastError());
++    SetFilePointerEx(filter->file, old, NULL, FILE_BEGIN);
++    return hr;
++}
++
++static HRESULT WINAPI stream_CopyTo(IStream *iface, IStream *dest, ULARGE_INTEGER size,
++        ULARGE_INTEGER *read_size, ULARGE_INTEGER *write_size)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI stream_Commit(IStream *iface, DWORD flags)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++
++    if (!filter->file || filter->file == INVALID_HANDLE_VALUE)
++        return VFW_E_WRONG_STATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_Revert(IStream *iface)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI stream_LockRegion(IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type)
++{
++    return STG_E_INVALIDFUNCTION;
++}
++
++static HRESULT WINAPI stream_UnlockRegion(IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type)
++{
++    return STG_E_INVALIDFUNCTION;
++}
++
++static HRESULT WINAPI stream_Stat(IStream *iface, STATSTG *stat, DWORD flags)
++{
++    struct file_writer *filter = impl_from_IStream(iface);
++    LARGE_INTEGER size;
++
++    if (!stat)
++        return E_POINTER;
++    if (!filter->file || filter->file == INVALID_HANDLE_VALUE)
++        return VFW_E_WRONG_STATE;
++
++    memset(stat, 0, sizeof(*stat));
++    stat->type = STGTY_STREAM;
++    if (GetFileSizeEx(filter->file, &size))
++        stat->cbSize.QuadPart = size.QuadPart;
++    stat->grfMode = STGM_WRITE;
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_Clone(IStream *iface, IStream **out)
++{
++    return E_NOTIMPL;
++}
++
++static const IStreamVtbl stream_vtbl =
++{
++    stream_QueryInterface,
++    stream_AddRef,
++    stream_Release,
++    stream_Read,
++    stream_Write,
++    stream_Seek,
++    stream_SetSize,
++    stream_CopyTo,
++    stream_Commit,
++    stream_Revert,
++    stream_LockRegion,
++    stream_UnlockRegion,
++    stream_Stat,
++    stream_Clone,
++};
++
+ static HRESULT file_writer_sink_query_interface(struct strmbase_pin *iface, REFIID iid, void **out)
+ {
+     struct file_writer *filter = impl_from_strmbase_pin(iface);
+ 
++    char value[8];
++
+     if (IsEqualGUID(iid, &IID_IMemInputPin))
+         *out = &filter->sink.IMemInputPin_iface;
++    else if ((IsEqualGUID(iid, &IID_IStream) || IsEqualGUID(iid, &IID_ISequentialStream))
++            && !(GetEnvironmentVariableA("NEUTRON_FILEWRITER_ISTREAM", value, sizeof(value)) && value[0] == '0'))
++        *out = &filter->IStream_iface;
+     else
+         return E_NOINTERFACE;
+ 
+@@ -173,6 +352,12 @@
+     struct file_writer *filter = impl_from_strmbase_filter(iface);
+     HANDLE file;
+ 
++    if (filter->close_pending)
++    {
++        CloseHandle(filter->file);
++        filter->close_pending = FALSE;
++    }
++
+     if ((file = CreateFileW(filter->filename, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+             NULL, CREATE_ALWAYS, 0, NULL)) == INVALID_HANDLE_VALUE)
+     {
+@@ -197,7 +382,16 @@
+ {
+     struct file_writer *filter = impl_from_strmbase_filter(iface);
+ 
++    /* neutron-filewriter-istream: called with the filter lock held */
++    if (filter->stream_refs)
++    {
++        TRACE("neutron-filewriter-istream: %ld stream reference(s), the file stays open.\n", filter->stream_refs);
++        filter->close_pending = TRUE;
++        return S_OK;
++    }
++
+     CloseHandle(filter->file);
++    filter->file = INVALID_HANDLE_VALUE;
+     return S_OK;
+ }
+ 
+@@ -325,6 +519,7 @@
+     object->IAMFilterMiscFlags_iface.lpVtbl = &misc_flags_vtbl;
+ 
+     strmbase_sink_init(&object->sink, &object->filter, L"in", &sink_ops, NULL);
++    object->IStream_iface.lpVtbl = &stream_vtbl;
+ 
+     TRACE("Created file writer %p.\n", object);
+     *out = &object->filter.IUnknown_inner;
+--- a/dlls/qcap/tests/filewriter.c
++++ b/dlls/qcap/tests/filewriter.c
+@@ -103,6 +103,8 @@
+ 
+     check_interface(pin, &IID_IMemInputPin, TRUE);
+     check_interface(pin, &IID_IPin, TRUE);
++    /* neutron-filewriter-istream: the pin of the Windows File Writer has IStream (the AVI Mux writes through it). */
++    check_interface(pin, &IID_IStream, TRUE);
+     todo_wine check_interface(pin, &IID_IQualityControl, TRUE);
+     check_interface(pin, &IID_IUnknown, TRUE);
+ 

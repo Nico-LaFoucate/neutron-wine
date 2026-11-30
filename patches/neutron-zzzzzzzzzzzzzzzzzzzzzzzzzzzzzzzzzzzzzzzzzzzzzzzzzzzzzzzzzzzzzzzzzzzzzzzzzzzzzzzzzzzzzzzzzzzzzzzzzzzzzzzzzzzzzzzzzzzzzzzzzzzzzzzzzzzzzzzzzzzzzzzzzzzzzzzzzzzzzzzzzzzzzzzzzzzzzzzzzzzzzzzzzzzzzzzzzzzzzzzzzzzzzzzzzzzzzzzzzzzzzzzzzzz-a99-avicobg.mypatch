@@ -1,0 +1,114 @@
+From: Neutron lab (agent vavi2) 2026-11-30
+Subject: qcap: the AVI Compressor begins the compression sequence before the first frame
+
+What he asked: "Fix it" -- vMix 29 recording.
+What a user saw (once the graph runs, patches qcap-avimux + qcap-filewriter-istream): a 10 s AVI take is 2 MB and does not play
+(ffmpeg: "Invalid data found when processing input", 0 frames).
+Mechanism (SOLID, trace team/vavi/logs/t7.log, +msvideo): the filter sent ICM_COMPRESS for every frame without ever sending
+ICM_COMPRESS_BEGIN; the vMix Video Codec (vidc.VMX1, vMixVideoCodec_x64.dll) answered each frame ICERR_OK with a 5-byte chunk
+(SetActualDataLength 5). Quality 0 and a NULL chunk-id pointer were passed.
+Windows: the Video for Windows contract (ICCompressBegin before ICCompress, ICCompressEnd after; ICSeqCompressFrameStart does
+FRAMES_INFO + BEGIN); his report is the known-good.
+Change (dlls/qcap/avico.c): init_stream reads the driver's default quality, sends ICM_COMPRESS_FRAMES_INFO (rate, quality, key rate 1)
+and ICM_COMPRESS_BEGIN (a refusal fails the Pause); ICCompress gets that quality and a chunk-id pointer.
+Not covered: IAMVfwCompressDialogs / IAMVideoCompression on the filter (vMix asks for IAMVfwCompressDialogs and goes on without it;
+Wine's headers do not declare the interface) -- the codec runs with its default settings and the settings (gear) button
+next to the Codec list in Recording Setup does nothing (run h1, n=1; what it opens on Windows is not measured); the output type's subtype stays
+MEDIASUBTYPE_PCM (old Wine quirk, the mux does not read it); temporal compressors still get no previous frame.
+Lab evidence: see qcap-avimux.mypatch (fix n=5 takes decode clean, 16 MB/s). Without it, same build: k5 NEUTRON_AVICO_BEGIN=0 -> 2068502-byte
+file, 302 five-byte video chunks, full decode rc 183, 0 frames (n=1; t7 and t8 before the change were the same, n=3 in all).
+ Wine qcap tests: avico 263 tests, 0 failures (= base).
+Kill switch: NEUTRON_AVICO_BEGIN=0 (no begin message, quality 0).
+
+--- a/dlls/qcap/avico.c
++++ b/dlls/qcap/avico.c
+@@ -38,6 +38,10 @@
+     DWORD max_frame_size;
+ 
+     DWORD frame_cnt;
++
++    /* neutron-avico-begin */
++    BOOL begun;
++    DWORD quality;
+ } AVICompressor;
+ 
+ static inline AVICompressor *impl_from_strmbase_filter(struct strmbase_filter *filter)
+@@ -138,6 +142,7 @@
+ static HRESULT avi_compressor_init_stream(struct strmbase_filter *iface)
+ {
+     AVICompressor *filter = impl_from_strmbase_filter(iface);
++    char value[8];
+     HRESULT hr;
+ 
+     if (filter->source.pAllocator && FAILED(hr = IMemAllocator_Commit(filter->source.pAllocator)))
+@@ -148,6 +153,44 @@
+ 
+     filter->frame_cnt = 0;
+ 
++    /* neutron-avico-begin: a Video for Windows compressor has to be told that a sequence starts
++     * (ICM_COMPRESS_BEGIN, after the frame rate in ICM_COMPRESS_FRAMES_INFO) before the first ICM_COMPRESS and
++     * that it ended (ICM_COMPRESS_END); frames are compressed at the driver's default quality unless one was
++     * set. Without the begin message the vMix Video Codec answered every frame with a 5-byte chunk.
++     * NEUTRON_AVICO_BEGIN=0 restores the old behaviour (no begin, quality 0). */
++    filter->begun = FALSE;
++    filter->quality = 0;
++    if (filter->hic && filter->videoinfo && filter->sink.pin.peer
++            && !(GetEnvironmentVariableA("NEUTRON_AVICO_BEGIN", value, sizeof(value)) && value[0] == '0'))
++    {
++        VIDEOINFOHEADER *src_videoinfo = (VIDEOINFOHEADER *)filter->sink.pin.mt.pbFormat;
++        ICCOMPRESSFRAMES frames = {0};
++        DWORD quality = 0;
++        LRESULT res;
++
++        if (ICSendMessage(filter->hic, ICM_GETDEFAULTQUALITY, (DWORD_PTR)&quality, sizeof(quality)) == ICERR_OK)
++            filter->quality = quality;
++
++        frames.lpbiOutput = &filter->videoinfo->bmiHeader;
++        frames.lpbiInput = &src_videoinfo->bmiHeader;
++        frames.lQuality = filter->quality;
++        frames.lKeyRate = 1;
++        if (src_videoinfo->AvgTimePerFrame)
++        {
++            frames.dwRate = 10000000;
++            frames.dwScale = src_videoinfo->AvgTimePerFrame;
++        }
++        ICSendMessage(filter->hic, ICM_COMPRESS_FRAMES_INFO, (DWORD_PTR)&frames, sizeof(frames));
++
++        if ((res = ICCompressBegin(filter->hic, &src_videoinfo->bmiHeader, &filter->videoinfo->bmiHeader)) != ICERR_OK)
++        {
++            ERR("ICCompressBegin failed, error %Id.\n", res);
++            return E_FAIL;
++        }
++        filter->begun = TRUE;
++        TRACE("neutron-avico-begin: sequence begun, quality %lu.\n", filter->quality);
++    }
++
+     return S_OK;
+ }
+ 
+@@ -156,6 +199,7 @@
+     AVICompressor *filter = impl_from_strmbase_filter(iface);
+ 
+     ICCompressEnd(filter->hic);
++    filter->begun = FALSE;
+     return S_OK;
+ }
+ 
+@@ -305,7 +349,7 @@
+     IMediaSample *out_sample;
+     AM_MEDIA_TYPE *mt;
+     IMediaSample2 *sample2;
+-    DWORD comp_flags = 0;
++    DWORD comp_flags = 0, ckid = 0;
+     BOOL is_preroll;
+     BOOL sync_point;
+     BYTE *ptr, *buf;
+@@ -369,7 +413,7 @@
+     src_videoinfo = (VIDEOINFOHEADER *)This->sink.pin.mt.pbFormat;
+     This->videoinfo->bmiHeader.biSizeImage = This->max_frame_size;
+     res = ICCompress(This->hic, sync_point ? ICCOMPRESS_KEYFRAME : 0, &This->videoinfo->bmiHeader, buf,
+-            &src_videoinfo->bmiHeader, ptr, 0, &comp_flags, This->frame_cnt, 0, 0, NULL, NULL);
++            &src_videoinfo->bmiHeader, ptr, &ckid, &comp_flags, This->frame_cnt, 0, This->quality, NULL, NULL);
+     if(res != ICERR_OK) {
+         ERR("Failed to compress frame, error %Id.\n", res);
+         IMediaSample_Release(out_sample);

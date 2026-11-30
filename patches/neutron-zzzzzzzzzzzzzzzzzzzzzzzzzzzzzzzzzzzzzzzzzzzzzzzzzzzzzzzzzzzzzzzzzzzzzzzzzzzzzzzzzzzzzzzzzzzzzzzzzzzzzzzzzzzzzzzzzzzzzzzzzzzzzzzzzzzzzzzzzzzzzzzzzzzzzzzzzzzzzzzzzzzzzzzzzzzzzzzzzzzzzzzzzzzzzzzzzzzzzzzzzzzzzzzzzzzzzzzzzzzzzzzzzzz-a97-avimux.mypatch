@@ -1,0 +1,1053 @@
+From: Neutron lab (agents vavi, vavi2) 2026-11-30
+Subject: qcap: AVI Mux works in a recording graph (allocator kept across its own reconnect, audio streams, all interleaving modes, OpenDML past 1 GB)
+
+What he asked: "Fix it" -- vMix 29 recording.
+What a user saw: vMix 29, Recording Setup, AVI page (Codec "vMix Video Codec", File Format AVI) -> OK: "vMix Error ... Attempted to read or
+write protected memory" (AccessViolationException in DirectShowLib.IGraphBuilder.ConnectDirect); the setup window stays open, no recording.
+Mechanism (SOLID, traces team/vavi/logs/t3..t6.log, +quartz,+seh; each gap was hit as soon as the one before was closed):
+ 1. vMix connects compressor -> AVI Mux "Input 01", then AVI Mux "AVI Out" -> File Writer. Wine's mux then reconnects its connected
+    inputs itself (AviMuxOut_AttemptConnection -> IFilterGraph::Reconnect). strmbase's sink_Disconnect releases the pin's allocator, and
+    the mux input pin got its allocator only once, when the pin was created: the next AviMuxIn_MemInputPin_GetAllocator did
+    IMemAllocator_AddRef(NULL) -> c0000005 (rcx=0) inside ConnectDirect = the dialog. Each connect also added one more input pin.
+ 2. vMix connects PCM audio (48 kHz, stereo, 16 bit) to the next mux input: avi_mux_sink_connect knew only video ("format not supported",
+    E_NOTIMPL) -> vMix "Error: 0x80040217".
+ 3. vMix calls IConfigInterleaving::put_Mode(INTERLEAVE_NONE_BUFFERED), IConfigAviMux::SetOutputCompatibilityIndex(FALSE) and
+    SetMasterStream(1): the last two were E_NOTIMPL stubs (vMix "Error: 0x80004001") and the mux refused to start in any mode but
+    INTERLEAVE_FULL (init_stream E_NOTIMPL).
+ 4. With two streams, two upstream threads wrote file position, indexes and queues unserialized; every file offset was a 32-bit int in
+    one RIFF chunk (a 3840x2160 vMix Video Codec take is 16 MB/s on colour bars: 1 GB after about a minute); stream length and indexes
+    were not reset when the same graph ran again (vMix records take after take with one graph).
+Windows: his report is the known-good (AVI is recorded there). Wine's own test (dlls/qcap/tests/avimux.c, test_unconnected_filter_state)
+ already states that on Windows the mux pauses and runs in its default mode (8 todo_wine marks, now passing and removed).
+Change (dlls/qcap/avimux.c):
+ - the input pin makes a new allocator when it has none (GetAllocator / NotifyAllocator), as the DirectShow base input pin does; a new
+   input pin is added only when no other one is free.                                        Kill: NEUTRON_AVIMUX_RECONNECT=0
+ - audio streams: 'auds' stream header (dwScale = block size, dwRate = bytes per second, dwSampleSize = block size, length in blocks),
+   the wave format as the stream format chunk, '##wb' chunks and index entries.               Kill: NEUTRON_AVIMUX_AUDIO=0
+ - INTERLEAVE_NONE / CAPTURE / NONE_BUFFERED: samples are written in the order they arrive, under one lock (INTERLEAVE_FULL keeps its
+   queue, now under the same lock); Set/GetOutputCompatibilityIndex (no 'idx1', no AVIF_HASINDEX when off), Set/GetMasterStream (kept;
+   the playback rate of the other streams is NOT adjusted to it); per-run state reset in init_stream; the headers are written under the
+   lock and a sample that arrives after them is refused (the graph stops the mux before its sources).  Kill: NEUTRON_AVIMUX_MODES=0
+ - 64-bit file offsets; before a RIFF chunk would pass 1 GB it is closed (the first one with the old index, when that is on) and a
+   'RIFF AVIX' / 'LIST movi' chunk is started, each stream with a new standard index in it, entered in its super index (dwDuration =
+   the ticks it covers); avih.dwTotalFrames = frames of the first RIFF chunk, dmlh.dwGrandFrames = all.  Kill: NEUTRON_AVIMUX_OPENDML=0
+Not covered / not measured on Windows: the 1 GB chunk size and the audio stream header fields are OpenDML / AVI-spec values, not a
+ byte comparison with a Windows-made file; master-stream rate adjustment; dropped video frames keep Wine's old index-only entries;
+ INTERLEAVE_FULL with audio is written but was not run (vMix uses NONE_BUFFERED); a super index holds 2000 entries (about 9 h at 16 MB/s,
+ then the take stops with an error line).
+Lab evidence (lab runtime 11.10-236va = 236vx + qcap.dll; copies of the owner's signed-in vMix 29.0.0.49, Recording Setup -> AVI -> OK,
+ clip input, StartRecording/StopRecording through vMix's API; with the two patches qcap-filewriter-istream and qcap-avico-begin):
+ fix: 4 takes of 10 s (t9, f1 a+b = two takes in one session, f2) each 163-166 MB, ffprobe vmix 3840x2160 29.97 301-306 frames
+  + pcm_s16le 48 kHz stereo of the same length, full ffmpeg decode rc 0; one take of 85 s (g1): 1.39 GB = 'RIFF AVI ' 1073296466 +
+  'RIFF AVIX' 315322908, 2550 frames + 4083840 audio samples (85.08 s both), full decode rc 0, seek to 80 s decodes.
+ kill arms on the same build, n=1 each: RECONNECT=0 -> the access violation in ConnectDirect; AUDIO=0 -> "Error: 0x80040217";
+  MODES=0 -> "Error: 0x80004001"; all three: no file. OPENDML=0: not run.
+ Wine qcap tests (64-bit): avimux 266 tests, 0 failures (the 8 unconnected-state todo marks removed); avico, capturegraph, qcap,
+  smartteefilter unchanged from base (0 failures); audiorecord / videocapture: the same lines as base (no devices in the lab).
+
+--- a/dlls/qcap/avimux.c
++++ b/dlls/qcap/avimux.c
+@@ -37,6 +37,9 @@
+     REFERENCE_TIME stop;
+     int stream_id;
+     LONGLONG stream_time;
++    BOOL is_audio;
++    DWORD bytes_per_sec;
++    DWORD ix_ticks;
+ 
+     /* strl chunk */
+     AVISTREAMHEADER strh;
+@@ -49,7 +52,7 @@
+     BYTE indx_data[FIELD_OFFSET(AVISUPERINDEX, aIndex[AVISUPERINDEX_ENTRIES])];
+ 
+     /* movi chunk */
+-    int ix_off;
++    LONGLONG ix_off;
+     AVISTDINDEX *ix;
+     BYTE ix_data[FIELD_OFFSET(AVISTDINDEX, aIndex[AVISTDINDEX_ENTRIES])];
+ 
+@@ -89,11 +92,41 @@
+     BYTE buf[65536];
+ 
+     int movi_off;
+-    int out_pos;
+-    int size;
++    LONGLONG out_pos;
++    LONGLONG size;
+     IStream *stream;
++
++    /* neutron-avimux (see the comment above neutron_avimux_switch()) */
++    CRITICAL_SECTION write_cs;
++    BOOL compat_index;
++    LONG master_stream;
++    int riff_no;
++    LONGLONG riff_off;
++    LONGLONG cur_movi_off;
++    LONGLONG first_movi_end;
++    LONGLONG first_riff_end;
++    DWORD first_riff_frames;
+ } AviMux;
+ 
++/* neutron-avimux: what the mux needs for an application that records the way Windows programs do (vMix 29:
++ * compressor -> mux -> file writer, PCM audio on a second input pin, INTERLEAVE_NONE_BUFFERED, no old index):
++ *  - audio streams ('auds' stream header, WAVEFORMATEX stream format, '##wb' chunks); before, only video
++ *    connected (E_NOTIMPL -> VFW_E_CANNOT_CONNECT).                               NEUTRON_AVIMUX_AUDIO=0
++ *  - the interleaving modes other than INTERLEAVE_FULL: samples are written in the order they arrive (two
++ *    upstream threads: serialized), and IConfigAviMux::Set/GetOutputCompatibilityIndex; before, starting the
++ *    graph failed with E_NOTIMPL in every mode but INTERLEAVE_FULL.              NEUTRON_AVIMUX_MODES=0
++ *  - OpenDML files past the first RIFF chunk: a new 'AVIX' RIFF chunk is started before one grows past 1 GB,
++ *    with 64-bit file offsets; before, all offsets were 32-bit ints in one RIFF chunk. NEUTRON_AVIMUX_OPENDML=0
++ * Each switch set to 0 restores the old behaviour of that part. */
++#define AVI_RIFF_LIMIT 0x40000000
++
++static BOOL neutron_avimux_switch(const char *name)
++{
++    char value[8];
++
++    return !(GetEnvironmentVariableA(name, value, sizeof(value)) && value[0] == '0');
++}
++
+ static HRESULT create_input_pin(AviMux*);
+ 
+ static inline AviMux* impl_from_strmbase_filter(struct strmbase_filter *filter)
+@@ -129,6 +162,7 @@
+     }
+ 
+     free(filter->idx1);
++    DeleteCriticalSection(&filter->write_cs);
+     strmbase_filter_cleanup(&filter->filter);
+     free(filter);
+ }
+@@ -172,7 +206,7 @@
+     return S_OK;
+ }
+ 
+-static HRESULT out_seek(AviMux *This, int pos)
++static HRESULT out_seek(AviMux *This, LONGLONG pos)
+ {
+     LARGE_INTEGER li;
+     HRESULT hr;
+@@ -240,11 +274,224 @@
+     return S_OK;
+ }
+ 
++static DWORD sample_duration(AviMux *avimux, AviMuxIn *avimuxin, DWORD size)
++{
++    if (avimuxin->is_audio)
++        return MulDiv(size, avimux->interleave, avimuxin->bytes_per_sec);
++    return avimuxin->strh.dwScale;
++}
++
++/* Write the standard index chunk of a stream into the space reserved for it and enter it in the super index. */
++static HRESULT write_ix(AviMux *avimux, AviMuxIn *avimuxin)
++{
++    HRESULT hr;
++
++    /* TODO: use output pins Deliver/Receive method */
++    hr = out_seek(avimux, avimuxin->ix_off);
++    if(FAILED(hr))
++        return hr;
++    hr = out_write(avimux, avimuxin->ix, sizeof(avimuxin->ix_data));
++    if(FAILED(hr))
++        return hr;
++
++    if(avimuxin->ix->nEntriesInUse) {
++        if(avimuxin->indx->nEntriesInUse >= AVISUPERINDEX_ENTRIES) {
++            ERR("Super index of stream %d is full.\n", avimuxin->stream_id);
++            return E_FAIL;
++        }
++        avimuxin->indx->aIndex[avimuxin->indx->nEntriesInUse].qwOffset = avimuxin->ix_off;
++        avimuxin->indx->aIndex[avimuxin->indx->nEntriesInUse].dwSize = sizeof(avimuxin->ix_data);
++        avimuxin->indx->aIndex[avimuxin->indx->nEntriesInUse].dwDuration = avimuxin->ix_ticks;
++        avimuxin->indx->nEntriesInUse++;
++    }
++
++    memset(avimuxin->ix->aIndex, 0, sizeof(avimuxin->ix->aIndex[0])*avimuxin->ix->nEntriesInUse);
++    avimuxin->ix->nEntriesInUse = 0;
++    avimuxin->ix->qwBaseOffset = 0;
++    avimuxin->ix_ticks = 0;
++    return S_OK;
++}
++
++/* Close the current RIFF chunk: the first one ('AVI ') gets the old index, its sizes are written with the
++ * headers when the stream ends; a later one ('AVIX') gets its sizes now. */
++static HRESULT end_riff(AviMux *avimux)
++{
++    LONGLONG movi_end = avimux->size;
++    RIFFLIST rl;
++    HRESULT hr;
++    int i;
++
++    if(!avimux->riff_no) {
++        avimux->first_movi_end = movi_end;
++        avimux->first_riff_frames = 0;
++        for(i=0; i<avimux->input_pin_no; i++) {
++            if(avimux->in[i]->pin.pin.peer && !avimux->in[i]->is_audio) {
++                avimux->first_riff_frames = avimux->in[i]->strh.dwLength;
++                break;
++            }
++        }
++        if(avimux->compat_index) {
++            RIFFCHUNK rc;
++
++            hr = out_seek(avimux, avimux->size);
++            if(FAILED(hr))
++                return hr;
++            rc.fcc = ckidAVIOLDINDEX;
++            rc.cb = avimux->idx1_entries * sizeof(*avimux->idx1);
++            hr = out_write(avimux, &rc, sizeof(rc));
++            if(FAILED(hr))
++                return hr;
++            hr = out_write(avimux, avimux->idx1, avimux->idx1_entries * sizeof(*avimux->idx1));
++            if(FAILED(hr))
++                return hr;
++        }
++        avimux->first_riff_end = avimux->size;
++        return S_OK;
++    }
++
++    hr = out_seek(avimux, avimux->riff_off);
++    if(FAILED(hr))
++        return hr;
++    rl.fcc = FCC('R','I','F','F');
++    rl.cb = avimux->size - avimux->riff_off - sizeof(RIFFCHUNK);
++    rl.fccListType = FCC('A','V','I','X');
++    hr = out_write(avimux, &rl, sizeof(rl));
++    if(FAILED(hr))
++        return hr;
++    rl.fcc = FCC('L','I','S','T');
++    rl.cb = movi_end - avimux->cur_movi_off - sizeof(RIFFCHUNK);
++    rl.fccListType = FCC('m','o','v','i');
++    return out_write(avimux, &rl, sizeof(rl));
++}
++
++/* Start an 'AVIX' RIFF chunk at the end of the file; every stream gets a new standard index in it. */
++static HRESULT next_riff(AviMux *avimux)
++{
++    RIFFLIST rl;
++    HRESULT hr;
++    int i;
++
++    for(i=0; i<avimux->input_pin_no; i++) {
++        if(!avimux->in[i]->pin.pin.peer)
++            continue;
++        hr = write_ix(avimux, avimux->in[i]);
++        if(FAILED(hr))
++            return hr;
++    }
++
++    hr = end_riff(avimux);
++    if(FAILED(hr))
++        return hr;
++
++    avimux->riff_no++;
++    avimux->riff_off = avimux->size;
++    avimux->cur_movi_off = avimux->riff_off + sizeof(RIFFLIST);
++    hr = out_seek(avimux, avimux->size);
++    if(FAILED(hr))
++        return hr;
++    rl.fcc = FCC('R','I','F','F');
++    rl.cb = 0;
++    rl.fccListType = FCC('A','V','I','X');
++    hr = out_write(avimux, &rl, sizeof(rl));
++    if(FAILED(hr))
++        return hr;
++    rl.fcc = FCC('L','I','S','T');
++    rl.fccListType = FCC('m','o','v','i');
++    hr = out_write(avimux, &rl, sizeof(rl));
++    if(FAILED(hr))
++        return hr;
++
++    for(i=0; i<avimux->input_pin_no; i++) {
++        if(!avimux->in[i]->pin.pin.peer)
++            continue;
++        avimux->in[i]->ix_off = avimux->size;
++        avimux->size += sizeof(avimux->in[i]->ix_data);
++    }
++
++    TRACE("neutron-avimux: RIFF chunk %d starts at %s.\n", avimux->riff_no, wine_dbgstr_longlong(avimux->riff_off));
++    return S_OK;
++}
++
++/* Write one sample of a stream (or, with AM_SAMPLE_TIMEDISCONTINUITY, the index entries of a dropped frame)
++ * at the end of the file. */
++static HRESULT write_sample(AviMux *avimux, AviMuxIn *avimuxin, const BYTE *data, DWORD size, DWORD flags)
++{
++    DWORD ticks = 1;
++    RIFFCHUNK rf;
++    HRESULT hr;
++
++    if(avimuxin->is_audio) {
++        ticks = size / avimuxin->strh.dwSampleSize;
++        flags |= AM_SAMPLE_SPLICEPOINT;
++    }
++
++    if(!(flags & AM_SAMPLE_TIMEDISCONTINUITY)
++            && avimux->size - avimux->riff_off + sizeof(rf) + ALIGN(size) > AVI_RIFF_LIMIT
++            && neutron_avimux_switch("NEUTRON_AVIMUX_OPENDML")) {
++        hr = next_riff(avimux);
++        if(FAILED(hr))
++            return hr;
++    }
++
++    if(avimuxin->ix->nEntriesInUse == AVISTDINDEX_ENTRIES) {
++        hr = write_ix(avimux, avimuxin);
++        if(FAILED(hr))
++            return hr;
++
++        avimuxin->ix_off = avimux->size;
++        avimux->size += sizeof(avimuxin->ix_data);
++    }
++
++    avimuxin->stream_time += sample_duration(avimux, avimuxin, size);
++    avimuxin->strh.dwLength += ticks;
++    avimuxin->ix_ticks += ticks;
++    if(!(flags & AM_SAMPLE_TIMEDISCONTINUITY)) {
++        if(!avimuxin->ix->qwBaseOffset)
++            avimuxin->ix->qwBaseOffset = avimux->size;
++        avimuxin->ix->aIndex[avimuxin->ix->nEntriesInUse].dwOffset =
++                avimux->size + sizeof(RIFFCHUNK) - avimuxin->ix->qwBaseOffset;
++
++        hr = out_seek(avimux, avimux->size);
++        if(FAILED(hr))
++            return hr;
++    }
++    avimuxin->ix->aIndex[avimuxin->ix->nEntriesInUse].dwSize = size |
++        (flags & AM_SAMPLE_SPLICEPOINT ? 0 : AVISTDINDEX_DELTAFRAME);
++    avimuxin->ix->nEntriesInUse++;
++
++    if(avimuxin->is_audio)
++        rf.fcc = FCC('0'+avimuxin->stream_id/10, '0'+avimuxin->stream_id%10, 'w', 'b');
++    else
++        rf.fcc = FCC('0'+avimuxin->stream_id/10, '0'+avimuxin->stream_id%10,
++                'd', flags & AM_SAMPLE_SPLICEPOINT ? 'b' : 'c');
++    rf.cb = size;
++    if(avimux->compat_index && !avimux->riff_no) {
++        hr = idx1_add_entry(avimux, rf.fcc, flags & AM_SAMPLE_SPLICEPOINT ? AVIIF_KEYFRAME : 0,
++                flags & AM_SAMPLE_TIMEDISCONTINUITY ?
++                avimux->idx1[avimux->idx1_entries-1].dwChunkOffset : avimux->size, size);
++        if(FAILED(hr))
++            return hr;
++    }
++
++    if(!(flags & AM_SAMPLE_TIMEDISCONTINUITY)) {
++        hr = out_write(avimux, &rf, sizeof(rf));
++        if(FAILED(hr))
++            return hr;
++        hr = out_write(avimux, data, size);
++        if(FAILED(hr))
++            return hr;
++        flags = 0;
++        hr = out_write(avimux, &flags, ALIGN(rf.cb)-rf.cb);
++        if(FAILED(hr))
++            return hr;
++    }
++    return S_OK;
++}
++
+ static HRESULT flush_queue(AviMux *avimux, AviMuxIn *avimuxin, BOOL closing)
+ {
+     IMediaSample *sample, **prev, **head_prev;
+     BYTE *data;
+-    RIFFCHUNK rf;
+     DWORD size;
+     DWORD flags;
+     HRESULT hr;
+@@ -272,7 +519,7 @@
+         if(IMediaSample_IsSyncPoint(sample) == S_OK)
+             flags |= AM_SAMPLE_SPLICEPOINT;
+ 
+-        if (avimuxin->stream_time + (closing ? 0 : avimuxin->strh.dwScale) > avimux->cur_time
++        if (avimuxin->stream_time + (closing ? 0 : sample_duration(avimux, avimuxin, size)) > avimux->cur_time
+                 && !(flags & AM_SAMPLE_TIMEDISCONTINUITY))
+         {
+             if(closing)
+@@ -287,81 +534,15 @@
+             continue;
+         }
+ 
+-        if(avimuxin->ix->nEntriesInUse == AVISTDINDEX_ENTRIES) {
+-            /* TODO: use output pins Deliver/Receive method */
+-            hr = out_seek(avimux, avimuxin->ix_off);
+-            if(FAILED(hr))
+-                return hr;
+-            hr = out_write(avimux, avimuxin->ix, sizeof(avimuxin->ix_data));
+-            if(FAILED(hr))
+-                return hr;
+-
+-            avimuxin->indx->aIndex[avimuxin->indx->nEntriesInUse].qwOffset = avimuxin->ix_off;
+-            avimuxin->indx->aIndex[avimuxin->indx->nEntriesInUse].dwSize = sizeof(avimuxin->ix_data);
+-            avimuxin->indx->aIndex[avimuxin->indx->nEntriesInUse].dwDuration = AVISTDINDEX_ENTRIES;
+-            avimuxin->indx->nEntriesInUse++;
+-
+-            memset(avimuxin->ix->aIndex, 0, sizeof(avimuxin->ix->aIndex)*avimuxin->ix->nEntriesInUse);
+-            avimuxin->ix->nEntriesInUse = 0;
+-            avimuxin->ix->qwBaseOffset = 0;
+-
+-            avimuxin->ix_off = avimux->size;
+-            avimux->size += sizeof(avimuxin->ix_data);
+-        }
+-
+         if(*head_prev == avimuxin->samples_head)
+             avimuxin->samples_head = NULL;
+         else
+             *head_prev = *prev;
+ 
+-        avimuxin->stream_time += avimuxin->strh.dwScale;
+-        avimuxin->strh.dwLength++;
+-        if(!(flags & AM_SAMPLE_TIMEDISCONTINUITY)) {
+-            if(!avimuxin->ix->qwBaseOffset)
+-                avimuxin->ix->qwBaseOffset = avimux->size;
+-            avimuxin->ix->aIndex[avimuxin->ix->nEntriesInUse].dwOffset =
+-                    avimux->size + sizeof(RIFFCHUNK) - avimuxin->ix->qwBaseOffset;
+-
+-            hr = out_seek(avimux, avimux->size);
+-            if(FAILED(hr)) {
+-                IMediaSample_Release(sample);
+-                return hr;
+-            }
+-        }
+-        avimuxin->ix->aIndex[avimuxin->ix->nEntriesInUse].dwSize = size |
+-            (flags & AM_SAMPLE_SPLICEPOINT ? 0 : AVISTDINDEX_DELTAFRAME);
+-        avimuxin->ix->nEntriesInUse++;
+-
+-        rf.fcc = FCC('0'+avimuxin->stream_id/10, '0'+avimuxin->stream_id%10,
+-                'd', flags & AM_SAMPLE_SPLICEPOINT ? 'b' : 'c');
+-        rf.cb = size;
+-        hr = idx1_add_entry(avimux, rf.fcc, flags & AM_SAMPLE_SPLICEPOINT ? AVIIF_KEYFRAME : 0,
+-                flags & AM_SAMPLE_TIMEDISCONTINUITY ?
+-                avimux->idx1[avimux->idx1_entries-1].dwChunkOffset : avimux->size, size);
+-        if(FAILED(hr)) {
+-            IMediaSample_Release(sample);
+-            return hr;
+-        }
+-
+-        if(!(flags & AM_SAMPLE_TIMEDISCONTINUITY)) {
+-            hr = out_write(avimux, &rf, sizeof(rf));
+-            if(FAILED(hr)) {
+-                IMediaSample_Release(sample);
+-                return hr;
+-            }
+-            hr = out_write(avimux, data, size);
+-            if(FAILED(hr)) {
+-                IMediaSample_Release(sample);
+-                return hr;
+-            }
+-            flags = 0;
+-            hr = out_write(avimux, &flags, ALIGN(rf.cb)-rf.cb);
+-            if(FAILED(hr)) {
+-                IMediaSample_Release(sample);
+-                return hr;
+-            }
+-        }
++        hr = write_sample(avimux, avimuxin, data, size, flags);
+         IMediaSample_Release(sample);
++        if(FAILED(hr))
++            return hr;
+     }
+     return S_OK;
+ }
+@@ -393,18 +574,16 @@
+     return flush_queue(avimux, avimuxin, FALSE);
+ }
+ 
+-static HRESULT avi_mux_cleanup_stream(struct strmbase_filter *iface)
++static HRESULT avi_mux_finish_file(AviMux *This)
+ {
+-    AviMux *This = impl_from_strmbase_filter(iface);
+     HRESULT hr;
+     int i;
+ 
+     if (This->stream)
+     {
+         AVIEXTHEADER dmlh;
+-        RIFFCHUNK rc;
+         RIFFLIST rl;
+-        int idx1_off, empty_stream;
++        int empty_stream;
+ 
+         empty_stream = This->cur_stream;
+         for(i=empty_stream+1; ; i++) {
+@@ -419,16 +598,23 @@
+                 return hr;
+         }
+ 
+-        idx1_off = This->size;
+-        rc.fcc = ckidAVIOLDINDEX;
+-        rc.cb = This->idx1_entries * sizeof(*This->idx1);
+-        hr = out_write(This, &rc, sizeof(rc));
++        for(i=0; i<This->input_pin_no; i++) {
++            if(!This->in[i]->pin.pin.peer)
++                continue;
++
++            hr = write_ix(This, This->in[i]);
++            if(FAILED(hr))
++                return hr;
++        }
++
++        hr = end_riff(This);
+         if(FAILED(hr))
+             return hr;
+-        hr = out_write(This, This->idx1, This->idx1_entries * sizeof(*This->idx1));
++
++        /* native writes 8 '\0' characters after the end of RIFF data */
++        hr = out_seek(This, This->size);
+         if(FAILED(hr))
+             return hr;
+-        /* native writes 8 '\0' characters after the end of RIFF data */
+         i = 0;
+         hr = out_write(This, &i, sizeof(i));
+         if(FAILED(hr))
+@@ -437,33 +623,12 @@
+         if(FAILED(hr))
+             return hr;
+ 
+-        for(i=0; i<This->input_pin_no; i++) {
+-            if(!This->in[i]->pin.pin.peer)
+-                continue;
+-
+-            hr = out_seek(This, This->in[i]->ix_off);
+-            if(FAILED(hr))
+-                return hr;
+-
+-            This->in[i]->indx->aIndex[This->in[i]->indx->nEntriesInUse].qwOffset = This->in[i]->ix_off;
+-            This->in[i]->indx->aIndex[This->in[i]->indx->nEntriesInUse].dwSize = sizeof(This->in[i]->ix_data);
+-            This->in[i]->indx->aIndex[This->in[i]->indx->nEntriesInUse].dwDuration = This->in[i]->strh.dwLength;
+-            if(This->in[i]->indx->nEntriesInUse) {
+-                This->in[i]->indx->aIndex[This->in[i]->indx->nEntriesInUse].dwDuration -=
+-                    This->in[i]->indx->aIndex[This->in[i]->indx->nEntriesInUse-1].dwDuration;
+-            }
+-            This->in[i]->indx->nEntriesInUse++;
+-            hr = out_write(This, This->in[i]->ix, sizeof(This->in[i]->ix_data));
+-            if(FAILED(hr))
+-                return hr;
+-        }
+-
+         hr = out_seek(This, 0);
+         if(FAILED(hr))
+             return hr;
+ 
+         rl.fcc = FCC('R','I','F','F');
+-        rl.cb = This->size - sizeof(RIFFCHUNK) - 2 * sizeof(int);
++        rl.cb = This->first_riff_end - sizeof(RIFFCHUNK);
+         rl.fccListType = FCC('A','V','I',' ');
+         hr = out_write(This, &rl, sizeof(rl));
+         if(FAILED(hr))
+@@ -477,7 +642,10 @@
+             return hr;
+ 
+         /* FIXME: set This->avih.dwMaxBytesPerSec value */
+-        This->avih.dwTotalFrames = (This->stop-This->start) / 10 / This->avih.dwMicroSecPerFrame;
++        if(This->riff_no)
++            This->avih.dwTotalFrames = This->first_riff_frames;
++        else if(This->avih.dwMicroSecPerFrame)
++            This->avih.dwTotalFrames = (This->stop-This->start) / 10 / This->avih.dwMicroSecPerFrame;
+         hr = out_write(This, &This->avih, sizeof(This->avih));
+         if(FAILED(hr))
+             return hr;
+@@ -487,7 +655,7 @@
+                 continue;
+ 
+             rl.cb = sizeof(FOURCC) + sizeof(AVISTREAMHEADER) + sizeof(RIFFCHUNK) +
+-                This->in[i]->strf->cb + sizeof(This->in[i]->indx_data);
++                ALIGN(This->in[i]->strf->cb) + sizeof(This->in[i]->indx_data);
+             rl.fccListType = ckidSTREAMLIST;
+             hr = out_write(This, &rl, sizeof(rl));
+             if(FAILED(hr))
+@@ -497,7 +665,7 @@
+             if(FAILED(hr))
+                 return hr;
+ 
+-            hr = out_write(This, This->in[i]->strf, sizeof(RIFFCHUNK) + This->in[i]->strf->cb);
++            hr = out_write(This, This->in[i]->strf, sizeof(RIFFCHUNK) + ALIGN(This->in[i]->strf->cb));
+             if(FAILED(hr))
+                 return hr;
+ 
+@@ -515,10 +683,15 @@
+         memset(&dmlh, 0, sizeof(dmlh));
+         dmlh.fcc = ckidAVIEXTHEADER;
+         dmlh.cb = sizeof(dmlh) - sizeof(RIFFCHUNK);
+-        dmlh.dwGrandFrames = This->in[0]->strh.dwLength;
++        for(i=0; i<This->input_pin_no; i++) {
++            if(This->in[i]->pin.pin.peer && !This->in[i]->is_audio) {
++                dmlh.dwGrandFrames = This->in[i]->strh.dwLength;
++                break;
++            }
++        }
+         hr = out_write(This, &dmlh, sizeof(dmlh));
+ 
+-        rl.cb = idx1_off - This->movi_off - sizeof(RIFFCHUNK);
++        rl.cb = This->first_movi_end - This->movi_off - sizeof(RIFFCHUNK);
+         rl.fccListType = FCC('m','o','v','i');
+         out_write(This, &rl, sizeof(rl));
+         out_flush(This);
+@@ -530,13 +703,26 @@
+     return S_OK;
+ }
+ 
++static HRESULT avi_mux_cleanup_stream(struct strmbase_filter *iface)
++{
++    AviMux *This = impl_from_strmbase_filter(iface);
++    HRESULT hr;
++
++    /* neutron-avimux: the upstream filters are stopped after this one; a sample that arrives while or after
++     * the headers are written must not reach the file. */
++    EnterCriticalSection(&This->write_cs);
++    hr = avi_mux_finish_file(This);
++    LeaveCriticalSection(&This->write_cs);
++    return hr;
++}
++
+ static HRESULT avi_mux_init_stream(struct strmbase_filter *iface)
+ {
+     AviMux *This = impl_from_strmbase_filter(iface);
+     HRESULT hr;
+     int i, stream_id;
+ 
+-    if(This->mode != INTERLEAVE_FULL) {
++    if(This->mode != INTERLEAVE_FULL && !neutron_avimux_switch("NEUTRON_AVIMUX_MODES")) {
+         FIXME("mode not supported (%d)\n", This->mode);
+         return E_NOTIMPL;
+     }
+@@ -588,12 +774,23 @@
+ 
+         This->avih.dwStreams++;
+         This->size += sizeof(RIFFLIST) + sizeof(AVISTREAMHEADER) + sizeof(RIFFCHUNK)
+-                + This->in[i]->strf->cb + sizeof(This->in[i]->indx_data);
++                + ALIGN(This->in[i]->strf->cb) + sizeof(This->in[i]->indx_data);
++
++        if(!This->in[i]->is_audio) {
++            This->in[i]->strh.dwScale = MulDiv(This->in[i]->avg_time_per_frame, This->interleave, 10000000);
++            This->in[i]->strh.dwRate = This->interleave;
++        }
+ 
+-        This->in[i]->strh.dwScale = MulDiv(This->in[i]->avg_time_per_frame, This->interleave, 10000000);
+-        This->in[i]->strh.dwRate = This->interleave;
++        /* neutron-avimux: a graph that is run a second time starts a new file */
++        This->in[i]->strh.dwLength = 0;
++        This->in[i]->strh.dwSuggestedBufferSize = 0;
++        This->in[i]->stream_time = 0;
++        This->in[i]->ix_ticks = 0;
++        This->in[i]->stop = -1;
++        memset(This->in[i]->indx_data, 0, sizeof(This->in[i]->indx_data));
++        memset(This->in[i]->ix_data, 0, sizeof(This->in[i]->ix_data));
+ 
+-        hr = IMemAllocator_Commit(This->in[i]->pin.pAllocator);
++        hr = This->in[i]->pin.pAllocator ? IMemAllocator_Commit(This->in[i]->pin.pAllocator) : S_OK;
+         if(FAILED(hr)) {
+             if (This->stream)
+             {
+@@ -606,6 +803,11 @@
+ 
+     This->movi_off = This->size;
+     This->size += sizeof(RIFFLIST);
++    This->cur_movi_off = This->movi_off;
++    This->riff_off = 0;
++    This->riff_no = 0;
++    This->cur_stream = 0;
++    This->cur_time = 0;
+ 
+     idx1_add_entry(This, FCC('7','F','x','x'), 0, This->movi_off + sizeof(RIFFLIST), 0);
+ 
+@@ -621,7 +823,8 @@
+         This->in[i]->ix->wLongsPerEntry = 2;
+         This->in[i]->ix->bIndexSubType = 0;
+         This->in[i]->ix->bIndexType = AVI_INDEX_OF_CHUNKS;
+-        This->in[i]->ix->dwChunkId = FCC('0'+stream_id/10,'0'+stream_id%10,'d','b');
++        This->in[i]->ix->dwChunkId = This->in[i]->is_audio ? FCC('0'+stream_id/10,'0'+stream_id%10,'w','b')
++                : FCC('0'+stream_id/10,'0'+stream_id%10,'d','b');
+         This->in[i]->ix->qwBaseOffset = 0;
+ 
+         This->in[i]->indx->fcc = ckidAVISUPERINDEX;
+@@ -638,12 +841,17 @@
+ 
+     This->avih.fcc = ckidMAINAVIHEADER;
+     This->avih.cb = sizeof(AVIMAINHEADER) - sizeof(RIFFCHUNK);
+-    /* TODO: Use first video stream */
+-    This->avih.dwMicroSecPerFrame = This->in[0]->avg_time_per_frame/10;
+     This->avih.dwPaddingGranularity = 1;
+-    This->avih.dwFlags = AVIF_TRUSTCKTYPE | AVIF_HASINDEX;
+-    This->avih.dwWidth = ((BITMAPINFOHEADER*)This->in[0]->strf->data)->biWidth;
+-    This->avih.dwHeight = ((BITMAPINFOHEADER*)This->in[0]->strf->data)->biHeight;
++    This->avih.dwFlags = AVIF_TRUSTCKTYPE | (This->compat_index ? AVIF_HASINDEX : 0);
++    for(i=0; i<This->input_pin_no; i++) {
++        if(!This->in[i]->pin.pin.peer || This->in[i]->is_audio)
++            continue;
++
++        This->avih.dwMicroSecPerFrame = This->in[i]->avg_time_per_frame/10;
++        This->avih.dwWidth = ((BITMAPINFOHEADER*)This->in[i]->strf->data)->biWidth;
++        This->avih.dwHeight = ((BITMAPINFOHEADER*)This->in[i]->strf->data)->biHeight;
++        break;
++    }
+ 
+     return S_OK;
+ }
+@@ -684,31 +892,74 @@
+ static HRESULT WINAPI ConfigAviMux_SetMasterStream(IConfigAviMux *iface, LONG iStream)
+ {
+     AviMux *This = impl_from_IConfigAviMux(iface);
+-    FIXME("filter %p, index %ld, stub!\n", This, iStream);
+-    return E_NOTIMPL;
++
++    if(!neutron_avimux_switch("NEUTRON_AVIMUX_MODES")) {
++        FIXME("filter %p, index %ld, stub!\n", This, iStream);
++        return E_NOTIMPL;
++    }
++
++    /* neutron-avimux: the master stream is kept; the playback rate of the other streams is not adjusted to it. */
++    TRACE("filter %p, index %ld.\n", This, iStream);
++
++    if(iStream < -1 || iStream >= This->input_pin_no)
++        return E_INVALIDARG;
++    if(This->filter.state != State_Stopped)
++        return VFW_E_NOT_STOPPED;
++    This->master_stream = iStream;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI ConfigAviMux_GetMasterStream(IConfigAviMux *iface, LONG *pStream)
+ {
+     AviMux *This = impl_from_IConfigAviMux(iface);
+-    FIXME("(%p)->(%p)\n", This, pStream);
+-    return E_NOTIMPL;
++
++    if(!neutron_avimux_switch("NEUTRON_AVIMUX_MODES")) {
++        FIXME("(%p)->(%p)\n", This, pStream);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%p)\n", This, pStream);
++
++    if(!pStream)
++        return E_POINTER;
++    *pStream = This->master_stream;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI ConfigAviMux_SetOutputCompatibilityIndex(
+         IConfigAviMux *iface, BOOL fOldIndex)
+ {
+     AviMux *This = impl_from_IConfigAviMux(iface);
+-    FIXME("(%p)->(%x)\n", This, fOldIndex);
+-    return E_NOTIMPL;
++
++    if(!neutron_avimux_switch("NEUTRON_AVIMUX_MODES")) {
++        FIXME("(%p)->(%x)\n", This, fOldIndex);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%x)\n", This, fOldIndex);
++
++    if(This->filter.state != State_Stopped)
++        return VFW_E_NOT_STOPPED;
++    This->compat_index = !!fOldIndex;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI ConfigAviMux_GetOutputCompatibilityIndex(
+         IConfigAviMux *iface, BOOL *pfOldIndex)
+ {
+     AviMux *This = impl_from_IConfigAviMux(iface);
+-    FIXME("(%p)->(%p)\n", This, pfOldIndex);
+-    return E_NOTIMPL;
++
++    if(!neutron_avimux_switch("NEUTRON_AVIMUX_MODES")) {
++        FIXME("(%p)->(%p)\n", This, pfOldIndex);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%p)\n", This, pfOldIndex);
++
++    if(!pfOldIndex)
++        return E_POINTER;
++    *pfOldIndex = This->compat_index;
++    return S_OK;
+ }
+ 
+ static const IConfigAviMuxVtbl ConfigAviMuxVtbl = {
+@@ -1338,16 +1589,29 @@
+         flags |= AM_SAMPLE_SPLICEPOINT;
+ 
+     hr = IMediaSample_GetTime(pSample, &start, &stop);
+-    if(FAILED(hr))
++    if(FAILED(hr) && !avimuxin->is_audio)
+         return hr;
+ 
+-    if(avimuxin->stop>stop)
+-        return VFW_E_START_TIME_AFTER_END;
++    /* neutron-avimux: the streams arrive on different threads; everything that touches the file position,
++     * the indexes and the queues is serialized (the wait for a queue buffer is not). */
++    EnterCriticalSection(&avimux->write_cs);
++
++    if(!avimux->stream && avimux->filter.state == State_Stopped) {
++        LeaveCriticalSection(&avimux->write_cs);
++        return VFW_E_WRONG_STATE;
++    }
+ 
+-    if(avimux->start == -1)
+-        avimux->start = start;
+-    if(avimux->stop < stop)
+-        avimux->stop = stop;
++    if(SUCCEEDED(hr)) {
++        if(avimuxin->stop>stop) {
++            LeaveCriticalSection(&avimux->write_cs);
++            return VFW_E_START_TIME_AFTER_END;
++        }
++
++        if(avimux->start == -1)
++            avimux->start = start;
++        if(avimux->stop < stop)
++            avimux->stop = stop;
++    }
+ 
+     if(avimux->avih.dwSuggestedBufferSize < ALIGN(size)+sizeof(RIFFCHUNK))
+         avimux->avih.dwSuggestedBufferSize = ALIGN(size) + sizeof(RIFFCHUNK);
+@@ -1355,11 +1619,26 @@
+         avimuxin->strh.dwSuggestedBufferSize = ALIGN(size) + sizeof(RIFFCHUNK);
+ 
+     frames_no = 1;
+-    if(avimuxin->stop!=-1 && start > avimuxin->stop) {
+-        frames_no += (double)(start - avimuxin->stop) / 10000000
+-                * avimuxin->strh.dwRate / avimuxin->strh.dwScale + 0.5;
++    if(SUCCEEDED(hr) && !avimuxin->is_audio) {
++        if(avimuxin->stop!=-1 && start > avimuxin->stop) {
++            frames_no += (double)(start - avimuxin->stop) / 10000000
++                    * avimuxin->strh.dwRate / avimuxin->strh.dwScale + 0.5;
++        }
++        avimuxin->stop = stop;
+     }
+-    avimuxin->stop = stop;
++
++    if(avimux->mode != INTERLEAVE_FULL) {
++        /* neutron-avimux: no interleaving: the samples go to the file in the order they arrive. */
++        hr = avimux->stream ? S_OK : VFW_E_NOT_CONNECTED;
++        while(SUCCEEDED(hr) && --frames_no)
++            hr = write_sample(avimux, avimuxin, NULL, 0, AM_SAMPLE_TIMEDISCONTINUITY);
++        if(SUCCEEDED(hr))
++            hr = write_sample(avimux, avimuxin, frame, size, flags & AM_SAMPLE_SPLICEPOINT);
++        LeaveCriticalSection(&avimux->write_cs);
++        return hr;
++    }
++
++    LeaveCriticalSection(&avimux->write_cs);
+ 
+     while(--frames_no) {
+         /* TODO: store all control frames in one buffer */
+@@ -1371,8 +1650,11 @@
+             hr = IMediaSample_SetDiscontinuity(sample, TRUE);
+         if(SUCCEEDED(hr))
+             hr = IMediaSample_SetSyncPoint(sample, FALSE);
+-        if(SUCCEEDED(hr))
++        if(SUCCEEDED(hr)) {
++            EnterCriticalSection(&avimux->write_cs);
+             hr = queue_sample(avimux, avimuxin, sample);
++            LeaveCriticalSection(&avimux->write_cs);
++        }
+         IMediaSample_Release(sample);
+         if(FAILED(hr))
+             return hr;
+@@ -1394,7 +1676,9 @@
+         hr = IMediaSample_GetPointer(sample, &buf);
+     if(SUCCEEDED(hr)) {
+         memcpy(buf, frame, size);
++        EnterCriticalSection(&avimux->write_cs);
+         hr = queue_sample(avimux, avimuxin, sample);
++        LeaveCriticalSection(&avimux->write_cs);
+     }
+     IMediaSample_Release(sample);
+ 
+@@ -1406,17 +1690,63 @@
+     AviMuxIn *avimuxin = impl_sink_from_strmbase_pin(&iface->pin);
+     AviMux *This = impl_from_strmbase_filter(iface->pin.filter);
+     HRESULT hr;
++    int i;
+ 
+     if(!pmt)
+         return E_POINTER;
+ 
+-    if(IsEqualIID(&pmt->majortype, &MEDIATYPE_Video) &&
++    if(IsEqualIID(&pmt->majortype, &MEDIATYPE_Audio) &&
++            IsEqualIID(&pmt->formattype, &FORMAT_WaveFormatEx) &&
++            pmt->cbFormat >= sizeof(PCMWAVEFORMAT) && pmt->pbFormat &&
++            neutron_avimux_switch("NEUTRON_AVIMUX_AUDIO")) {
++        /* neutron-avimux: an audio stream. Its time base is the byte rate (dwScale = block size, dwRate =
++         * bytes per second), its length counts blocks, its format chunk is the wave format as it came. */
++        const WAVEFORMATEX *wfx = (const WAVEFORMATEX *)pmt->pbFormat;
++        ALLOCATOR_PROPERTIES req, act;
++
++        if(!wfx->nBlockAlign || !wfx->nAvgBytesPerSec)
++            return VFW_E_TYPE_NOT_ACCEPTED;
++
++        memset(&avimuxin->strh, 0, sizeof(avimuxin->strh));
++        avimuxin->strh.fcc = ckidSTREAMHEADER;
++        avimuxin->strh.cb = sizeof(AVISTREAMHEADER) - FIELD_OFFSET(AVISTREAMHEADER, fccType);
++        avimuxin->strh.fccType = streamtypeAUDIO;
++        avimuxin->strh.dwScale = wfx->nBlockAlign;
++        avimuxin->strh.dwRate = wfx->nAvgBytesPerSec;
++        avimuxin->strh.dwSampleSize = wfx->nBlockAlign;
++        avimuxin->is_audio = TRUE;
++        avimuxin->bytes_per_sec = wfx->nAvgBytesPerSec;
++        avimuxin->avg_time_per_frame = 0;
++        avimuxin->stop = -1;
++
++        /* the queue of INTERLEAVE_FULL copies each sample; one second of audio per buffer */
++        req.cBuffers = 32;
++        req.cbBuffer = wfx->nAvgBytesPerSec;
++        req.cbAlign = 1;
++        req.cbPrefix = sizeof(void*);
++        hr = IMemAllocator_SetProperties(avimuxin->samples_allocator, &req, &act);
++        if(SUCCEEDED(hr))
++            hr = IMemAllocator_Commit(avimuxin->samples_allocator);
++        if (FAILED(hr))
++            return hr;
++
++        free(avimuxin->strf);
++        if (!(avimuxin->strf = calloc(1, sizeof(RIFFCHUNK) + ALIGN(pmt->cbFormat))))
++            return E_OUTOFMEMORY;
++        avimuxin->strf->fcc = ckidSTREAMFORMAT;
++        avimuxin->strf->cb = pmt->cbFormat;
++        memcpy(avimuxin->strf->data, wfx, pmt->cbFormat);
++        TRACE("neutron-avimux: audio stream, tag %#x, %lu bytes/sec, block %u.\n",
++                wfx->wFormatTag, wfx->nAvgBytesPerSec, wfx->nBlockAlign);
++    }else if(IsEqualIID(&pmt->majortype, &MEDIATYPE_Video) &&
+             IsEqualIID(&pmt->formattype, &FORMAT_VideoInfo)) {
+         ALLOCATOR_PROPERTIES req, act;
+         VIDEOINFOHEADER *vih;
+         int size;
+ 
+         vih = (VIDEOINFOHEADER*)pmt->pbFormat;
++        avimuxin->is_audio = FALSE;
++        avimuxin->strh.dwSampleSize = 0;
+         avimuxin->strh.fcc = ckidSTREAMHEADER;
+         avimuxin->strh.cb = sizeof(AVISTREAMHEADER) - FIELD_OFFSET(AVISTREAMHEADER, fccType);
+         avimuxin->strh.fccType = streamtypeVIDEO;
+@@ -1449,6 +1779,17 @@
+         return E_NOTIMPL;
+     }
+ 
++    /* neutron-avimux-reconnect: a new input pin is needed only when no other one is free; without this every
++     * reconnect of a pin (the mux reconnects its inputs itself) added one more. */
++    if (neutron_avimux_switch("NEUTRON_AVIMUX_RECONNECT"))
++    {
++        for (i = 0; i < This->input_pin_no; ++i)
++        {
++            if (This->in[i] != avimuxin && !This->in[i]->pin.pin.peer)
++                return S_OK;
++        }
++    }
++
+     return create_input_pin(This);
+ }
+ 
+@@ -1572,16 +1913,40 @@
+     return IBaseFilter_Release(&This->filter.IBaseFilter_iface);
+ }
+ 
++/* neutron-avimux-reconnect: the input pin hands out its own allocator (as the base input pin of the DirectShow
++ * classes does: GetAllocator creates one when the pin holds none). strmbase releases the pin's allocator on every
++ * Disconnect, and the mux itself reconnects its connected inputs when its output pin gets connected, so the pin
++ * created with the allocator lost it on that first reconnect and the next GetAllocator dereferenced NULL (vMix 29:
++ * compressor -> mux, then mux -> file writer; access violation in IGraphBuilder::ConnectDirect).
++ * NEUTRON_AVIMUX_RECONNECT=0 restores the old behaviour. */
++static HRESULT avi_mux_sink_ensure_allocator(AviMuxIn *avimuxin)
++{
++    char value[8];
++
++    if (avimuxin->pin.pAllocator)
++        return S_OK;
++    if (GetEnvironmentVariableA("NEUTRON_AVIMUX_RECONNECT", value, sizeof(value)) && value[0] == '0')
++        return S_OK;
++
++    TRACE("neutron-avimux-reconnect: pin %p gets a new allocator.\n", avimuxin);
++    return CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER,
++            &IID_IMemAllocator, (void **)&avimuxin->pin.pAllocator);
++}
++
+ static HRESULT WINAPI AviMuxIn_MemInputPin_GetAllocator(
+         IMemInputPin *iface, IMemAllocator **ppAllocator)
+ {
+     AviMuxIn *avimuxin = AviMuxIn_from_IMemInputPin(iface);
++    HRESULT hr;
+ 
+     TRACE("pin %p, ppAllocator %p.\n", avimuxin, ppAllocator);
+ 
+     if(!ppAllocator)
+         return E_POINTER;
+ 
++    if (FAILED(hr = avi_mux_sink_ensure_allocator(avimuxin)))
++        return hr;
++
+     IMemAllocator_AddRef(avimuxin->pin.pAllocator);
+     *ppAllocator = avimuxin->pin.pAllocator;
+     return S_OK;
+@@ -1606,6 +1971,8 @@
+ 
+     props.cbAlign = 1;
+     props.cbPrefix = 8;
++    if (FAILED(hr = avi_mux_sink_ensure_allocator(avimuxin)))
++        return hr;
+     return IMemAllocator_SetProperties(avimuxin->pin.pAllocator, &props, &props);
+ }
+ 
+@@ -1845,9 +2212,13 @@
+     avimux->cur_stream = 0;
+     avimux->cur_time = 0;
+     avimux->stream = NULL;
++    avimux->compat_index = TRUE;
++    avimux->master_stream = -1;
++    InitializeCriticalSection(&avimux->write_cs);
+ 
+     hr = create_input_pin(avimux);
+     if(FAILED(hr)) {
++        DeleteCriticalSection(&avimux->write_cs);
+         strmbase_source_cleanup(&avimux->source);
+         strmbase_filter_cleanup(&avimux->filter);
+         free(avimux);
+--- a/dlls/qcap/tests/avimux.c
++++ b/dlls/qcap/tests/avimux.c
+@@ -810,25 +810,25 @@
+     ok(state == State_Stopped, "Got state %u.\n", state);
+ 
+     hr = IBaseFilter_Pause(filter);
+-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+ 
+     hr = IBaseFilter_GetState(filter, 0, &state);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+-    todo_wine ok(state == State_Paused, "Got state %u.\n", state);
++    ok(state == State_Paused, "Got state %u.\n", state);
+ 
+     hr = IBaseFilter_Run(filter, 0);
+-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+ 
+     hr = IBaseFilter_GetState(filter, 0, &state);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+-    todo_wine ok(state == State_Running, "Got state %u.\n", state);
++    ok(state == State_Running, "Got state %u.\n", state);
+ 
+     hr = IBaseFilter_Pause(filter);
+-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+ 
+     hr = IBaseFilter_GetState(filter, 0, &state);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+-    todo_wine ok(state == State_Paused, "Got state %u.\n", state);
++    ok(state == State_Paused, "Got state %u.\n", state);
+ 
+     hr = IBaseFilter_Stop(filter);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+@@ -838,11 +838,11 @@
+     ok(state == State_Stopped, "Got state %u.\n", state);
+ 
+     hr = IBaseFilter_Run(filter, 0);
+-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+ 
+     hr = IBaseFilter_GetState(filter, 0, &state);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+-    todo_wine ok(state == State_Running, "Got state %u.\n", state);
++    ok(state == State_Running, "Got state %u.\n", state);
+ 
+     hr = IBaseFilter_Stop(filter);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
