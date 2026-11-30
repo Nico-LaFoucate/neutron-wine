@@ -199,7 +199,11 @@ int vkenc_create(const vkenc_params *params, vkenc **out, char *err, size_t errl
 
     if (c->backend == BACKEND_VULKAN)
     {
-        if (!vkvideo_create(params, &enc->vulkan, vk_err, sizeof(vk_err)))
+        /* Constant QP / constant quality is only written for VA-API (vaenc.c). Say so instead of letting the
+         * Vulkan backend encode at a bit rate nobody asked for; the VA-API attempt below then gets its turn. */
+        if (params->rc == VKENC_RC_CQP || params->rc == VKENC_RC_ICQ)
+            snprintf(vk_err, sizeof(vk_err), "The Vulkan Video backend has no constant-QP mode.");
+        else if (!vkvideo_create(params, &enc->vulkan, vk_err, sizeof(vk_err)))
         {
             enc->backend = BACKEND_VULKAN;
             *out = enc;
@@ -258,6 +262,14 @@ int vkenc_receive(vkenc *enc, uint8_t **buf, size_t *len, int *is_idr)
 void vkenc_free_packet(uint8_t *buf)
 {
     free(buf);
+}
+
+int vkenc_sequence_header(vkenc *enc, const uint8_t **buf, size_t *len)
+{
+    if (!enc || !buf || !len) return -1;
+    /* VA-API: 0 = the stream carries exactly these bytes, 1 = the driver writes its own equivalent ones. */
+    if (enc->backend == BACKEND_VAAPI) return vaenc_sequence_header(enc->vaapi, buf, len) < 0 ? -1 : 0;
+    return vkvideo_sequence_header(enc->vulkan, buf, len);
 }
 
 int vkenc_drain(vkenc *enc)

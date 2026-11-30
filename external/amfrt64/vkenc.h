@@ -43,7 +43,8 @@ typedef enum vkenc_rc
 {
     VKENC_RC_CBR = 1,
     VKENC_RC_VBR = 2,   /* peak-constrained VBR: target_bitrate average, peak_bitrate maximum */
-    /* Constant quality, VA-API backend only (libmfx64-gen; amfrt64 never asks): */
+    /* Constant quality, VA-API backend only (libmfx64-gen; amfrt64 for AMF's CQP rate control, which the
+     * dispatcher hands to VA-API even where Vulkan Video encodes the codec): */
     VKENC_RC_ICQ = 3,   /* the driver's quality-based rate control at `quality`, constant QP where it has none */
     VKENC_RC_CQP = 4,   /* every frame at QP `quality` */
 } vkenc_rc;
@@ -113,6 +114,11 @@ int vkenc_submit(vkenc *enc, const uint8_t *data, uint32_t pitch, int force_idr)
  * ready yet, negative on error. Thread-safe with respect to vkenc_submit. */
 int vkenc_receive(vkenc *enc, uint8_t **buf, size_t *len, int *is_idr);
 void vkenc_free_packet(uint8_t *buf);
+
+/* The encoder's parameter sets (Annex-B with start codes: SPS PPS, or VPS SPS PPS), available as soon as
+ * vkenc_create returns: what AMF publishes as the component's ExtraData property after Init. Returns 0 and sets
+ * *buf and *len (the bytes belong to the encoder; copy them), negative when the backend has none. */
+int vkenc_sequence_header(vkenc *enc, const uint8_t **buf, size_t *len);
 
 /* No more input: after this returns 0, every submitted frame is available from vkenc_receive. */
 int vkenc_drain(vkenc *enc);

@@ -51,6 +51,8 @@ struct vkenc
     uint64_t frames_in, frames_out, freed_frames, full_returns;
     uint32_t checksum;
     int drained;
+    uint8_t seq_header[64];
+    size_t seq_header_size;
 };
 
 static uint64_t now_ns(void)
@@ -100,6 +102,7 @@ int vkenc_query_caps(vkenc_codec codec, vkenc_caps *caps)
     caps->max_bitrate = codec == VKENC_CODEC_H264 ? 400000000 : 800000000;
     caps->supports_10bit = codec == VKENC_CODEC_HEVC && !env_long("VKENC_STUB_NO_10BIT", 0);
     caps->supports_cbr = caps->supports_vbr = 1;
+    caps->supports_cqp = !env_long("VKENC_STUB_NO_CQP", 0);
     return 0;
 }
 
@@ -135,6 +138,9 @@ int vkenc_create(const vkenc_params *p, vkenc **out, char *err, size_t errlen)
         return fail(err, errlen, "size out of range");
     if (!p->fps_num || !p->fps_den) return fail(err, errlen, "bad frame rate");
     if (!p->target_bitrate) return fail(err, errlen, "bit rate 0");
+    if (p->rc == VKENC_RC_CQP && (!caps.supports_cqp || p->quality < 1 || p->quality > 51))
+        return fail(err, errlen, "no constant QP, or QP out of 1..51");
+    if (p->rc == VKENC_RC_ICQ) return fail(err, errlen, "no ICQ");
     if (p->codec == VKENC_CODEC_H264 && p->profile != 66 && p->profile != 77 && p->profile != 100)
         return fail(err, errlen, "bad H.264 profile");
     if (p->codec == VKENC_CODEC_HEVC && p->profile != (p->format == VKENC_FMT_P010 ? 2 : 1))
@@ -160,11 +166,12 @@ int vkenc_create(const vkenc_params *p, vkenc **out, char *err, size_t errlen)
     fprintf(stderr, "%s: create %s %s %ux%u %u/%u fps SAR %u:%u %s %llu/%llu bps%s IDR %u headers %u "
             "profile %d level %d tier %d%s VUI %d/%d/%d%s\n", STUB, codec_name(p->codec),
             p->format == VKENC_FMT_P010 ? "P010" : "NV12", p->width, p->height, p->fps_num, p->fps_den,
-            p->sar_num, p->sar_den, p->rc == VKENC_RC_CBR ? "CBR" : "VBR",
+            p->sar_num, p->sar_den, p->rc == VKENC_RC_CBR ? "CBR" : p->rc == VKENC_RC_CQP ? "CQP" : "VBR",
             (unsigned long long)p->target_bitrate, (unsigned long long)p->peak_bitrate,
             p->filler_data ? " filler" : "", p->idr_period, p->header_spacing, p->profile, p->level, p->tier,
             p->interlaced ? " interlaced" : "", p->color_primaries, p->transfer_characteristics,
             p->matrix_coefficients, p->full_range ? " full-range" : "");
+    if (p->rc == VKENC_RC_CQP) fprintf(stderr, "%s: constant QP %u\n", STUB, p->quality);
     *out = enc;
     return 0;
 }
@@ -197,6 +204,9 @@ static uint32_t read_frame(const vkenc *enc, const uint8_t *data, uint32_t pitch
     return sum;
 }
 
+static const uint8_t stub_h264_sps[] = {0x67}, stub_h264_pps[] = {0x68};
+static const uint8_t stub_hevc_vps[] = {0x40, 0x01}, stub_hevc_sps[] = {0x42, 0x01}, stub_hevc_pps[] = {0x44, 0x01};
+
 /* One NAL unit: start code, header, payload bytes that can never form a start code. */
 static size_t put_nal(uint8_t *p, const uint8_t *hdr, size_t hdr_len, size_t payload, uint32_t seed)
 {
@@ -207,6 +217,29 @@ static size_t put_nal(uint8_t *p, const uint8_t *hdr, size_t hdr_len, size_t pay
     memcpy(p + 4, hdr, hdr_len);
     for (i = 0; i < payload; i++) p[4 + hdr_len + i] = 0x80 | ((seed + i * 37) & 0x7f);
     return 4 + hdr_len + payload;
+}
+
+/* The fake parameter sets: same NAL types and sizes as the ones in front of every IDR, fixed payload. */
+static size_t stub_headers(const vkenc *enc, uint8_t *buf)
+{
+    int hevc = enc->params.codec == VKENC_CODEC_HEVC;
+    size_t len = 0;
+
+    if (hevc) len += put_nal(buf + len, stub_hevc_vps, sizeof(stub_hevc_vps), 8, 1);
+    len += put_nal(buf + len, hevc ? stub_hevc_sps : stub_h264_sps,
+                   hevc ? sizeof(stub_hevc_sps) : sizeof(stub_h264_sps), 8, 2);
+    len += put_nal(buf + len, hevc ? stub_hevc_pps : stub_h264_pps,
+                   hevc ? sizeof(stub_hevc_pps) : sizeof(stub_h264_pps), 4, 3);
+    return len;
+}
+
+int vkenc_sequence_header(vkenc *enc, const uint8_t **buf, size_t *len)
+{
+    if (!enc || !buf || !len || getenv("VKENC_STUB_NO_HEADERS")) return -1;
+    if (!enc->seq_header_size) enc->seq_header_size = stub_headers(enc, enc->seq_header);
+    *buf = enc->seq_header;
+    *len = enc->seq_header_size;
+    return 0;
 }
 
 int vkenc_submit(vkenc *enc, const uint8_t *data, uint32_t pitch, int force_idr)

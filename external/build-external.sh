@@ -266,7 +266,8 @@ must = {
     "nvapi/x86_64-windows/nvapi64.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],
     "nvapi/i386-windows/nvapi.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],
     # ours (external/amfrt64): the AMD-only load gate's dev override, and the real backend's GPU message.
-    "neutron/x86_64-unix/amfrt64.dll": [b"NEUTRON_AMF_ANY_GPU", b"AMD hardware encoding needs an AMD graphics card"],
+    "neutron/x86_64-unix/amfrt64.dll": [b"NEUTRON_AMF_ANY_GPU", b"AMD hardware encoding needs an AMD graphics card",
+                                         b"NEUTRON_AMF_RESOLVE"],
     # ours (external/libmfx64-gen): the kill switch marker and the Intel build of the VA-API backend.
     "neutron/x86_64-unix/libmfx64-gen.dll": [b"NEUTRON_INTEL_VPL libmfx64-gen", b"NEUTRON_VPL_ANY_GPU"],
 }

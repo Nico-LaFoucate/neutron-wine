@@ -16,6 +16,14 @@
  * Every slot Adobe calls is checked with a C_ASSERT next to its vtable. An AMFVariantStruct passed by
  * value (SetProperty, ValidateProperty) arrives as a pointer to the caller's copy (MSVC x64 ABI).
  *
+ * Other AMF applications (DaVinci Resolve Studio's IOAMFCodec, and the SDK's own samples) use more of the
+ * documented behavior than Adobe does: they treat a failed SetProperty or GetCaps as fatal, read the
+ * parameter sets from the ExtraData property after Init, and choose constant QP. The encoder components
+ * therefore follow AMFPropertyStorageEx as documented: a table of the properties each encoder has (name,
+ * type, range, default), SetProperty validating against it (AMF_NOT_FOUND, AMF_OUT_OF_RANGE,
+ * AMF_ACCESS_DENIED), GetProperty answering defaults, ExtraData set by Init. NEUTRON_AMF_RESOLVE=0 turns all
+ * of that off (the components then store any property unchecked, as before).
+ *
  * Copyright 2026 the Neutron project. LGPL-2.1-or-later.
  */
 
@@ -40,6 +48,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(amf);
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
+
+static BOOL amf_strict(void);    /* the NEUTRON_AMF_RESOLVE kill switch, see the codec tables */
 
 /* -------------------------------------------------------------------------------------------------
  * AMF constants (values from the AMF SDK headers, MIT)
@@ -1768,6 +1778,16 @@ static AMF_RESULT WINAPI context_CreateSurfaceFromHostNative(void *iface, INT32 
         FIXME("surface format %d not supported\n", format);
         return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
     }
+    if (format == AMF_SURFACE_P010 && amf_strict() && hpitch >= ((width + 1) & ~1) && hpitch < ((width + 1) & ~1) * 2)
+    {
+        /* Resolve's IOAMFCodec passes its frame width as the pitch for 10-bit frames too: a pitch counted in
+         * 16-bit samples. Its buffer is one tightly packed P010 frame, so the pitch in bytes is twice that. */
+        static LONG once;
+
+        if (!InterlockedExchange(&once, 1))
+            WARN("P010 pitch %d is below %d bytes a row: taken as a count of 16-bit samples\n", hpitch, width * 2);
+        hpitch *= 2;
+    }
     if (width <= 0 || height <= 0 || vpitch < height
             || hpitch < (INT32)(((width + 1) & ~1) * format_bytes_per_sample(format)))
     {
@@ -1904,11 +1924,208 @@ static AMF_RESULT context_create(void **out)
  * Codec tables: the property names of each encoder component
  */
 
+/* NEUTRON_AMF_RESOLVE=0: the kill switch for the documented AMFPropertyStorageEx behavior described at the top
+ * of this file (property tables and validation, ExtraData, constant QP, the extra caps). Read once. */
+static BOOL amf_strict(void)
+{
+    static LONG state;      /* 0 not read, 1 on, 2 off */
+    char value[8];
+    DWORD len;
+
+    if (!state)
+    {
+        len = GetEnvironmentVariableA("NEUTRON_AMF_RESOLVE", value, sizeof(value));
+        InterlockedExchange(&state, len == 1 && value[0] == '0' ? 2 : 1);
+        if (state == 2) WARN("NEUTRON_AMF_RESOLVE=0: encoder properties are stored unchecked, no ExtraData\n");
+    }
+    return state == 1;
+}
+
+enum
+{
+    PROP_RO = 1,            /* set by the encoder (ExtraData): SetProperty is AMF_ACCESS_DENIED */
+    PROP_HINT = 2,          /* a tuning setting the Linux encoders choose themselves: accepted, reported at Init */
+    PROP_BITRATE = 4,       /* the maximum is the encoder's bit rate limit */
+    PROP_H264_PROFILE = 8,  /* an enumeration with holes: 0 (unknown), 66, 77, 100, 256, 257 */
+    PROP_BIT_DEPTH = 16,    /* AMF_COLOR_BIT_DEPTH_ENUM: 0 (undefined), 8 or 10 */
+};
+
+/* One property of an encoder component, as the SDK's AMFPropertyInfo describes it. min/max/def are INT64 (BOOL:
+ * 0/1); the other types carry no range. */
+struct prop_def
+{
+    const WCHAR *name;
+    INT32 type;
+    INT64 min, max, def;
+    unsigned int flags;
+};
+
+#define P_INT(n, lo, hi, d, f)  {L"" n, AMF_VARIANT_INT64, lo, hi, d, f}
+#define P_BOOL(n, d, f)         {L"" n, AMF_VARIANT_BOOL, 0, 1, d, f}
+#define P_TYPE(n, t, f)         {L"" n, t, 0, 0, 0, f}
+
+/* AMFVideoEncoderVCE_AVC: the component properties of the AMF SDK's components/VideoEncoderVCE.h (v1.5.3): names,
+ * types, enum ranges and the defaults the header states (where it says "depends on USAGE", the transcoding
+ * usage's). No B-frames, LTR frames or temporal layers (the caps say so): those ranges are the single value. */
+static const struct prop_def avc_props[] =
+{
+    P_INT("Usage", 0, 5, 0, PROP_HINT),
+    P_TYPE("FrameSize", AMF_VARIANT_SIZE, 0),
+    P_TYPE("FrameRate", AMF_VARIANT_RATE, 0),
+    P_TYPE("AspectRatio", AMF_VARIANT_RATIO, 0),
+    P_TYPE("ExtraData", AMF_VARIANT_INTERFACE, PROP_RO),
+    P_INT("Profile", 0, 257, 77, PROP_H264_PROFILE),
+    P_INT("ProfileLevel", 0, 62, 42, 0),
+    P_INT("MaxOfLTRFrames", 0, 0, 0, 0),
+    P_INT("LTRMode", 0, 1, 0, PROP_HINT),
+    P_INT("ScanType", 0, 1, 0, 0),
+    P_INT("QualityPreset", 0, 3, 0, PROP_HINT),
+    P_INT("MaxNumRefFrames", 1, 16, 4, PROP_HINT),
+    P_INT("ColorBitDepth", 0, 10, 8, PROP_BIT_DEPTH),
+    P_BOOL("FullRangeColor", 0, 0),
+    P_INT("OutColorProfile", -1, 255, -1, 0),
+    P_INT("OutColorTransferChar", 0, 255, 0, 0),
+    P_INT("OutColorPrimaries", 0, 255, 0, 0),
+    P_INT("InColorProfile", -1, 255, -1, PROP_HINT),
+    P_INT("InColorTransferChar", 0, 255, 0, PROP_HINT),
+    P_INT("InColorPrimaries", 0, 255, 0, PROP_HINT),
+    P_BOOL("LowLatencyInternal", 0, PROP_HINT),
+    P_INT("CABACEnable", 0, 2, 0, PROP_HINT),
+    P_BOOL("HighMotionQualityBoostEnable", 0, PROP_HINT),
+    P_INT("RateControlPreanalysisEnable", 0, 1, 0, PROP_HINT),
+    P_BOOL("EnablePreAnalysis", 0, PROP_HINT),
+    P_BOOL("EnableEncoderSmartAccessVideo", 0, PROP_HINT),
+    P_INT("EngineType", 0, AMF_MEMORY_LAST, AMF_MEMORY_UNKNOWN, PROP_HINT),
+    P_INT("RateControlMethod", -1, 6, 2, 0),
+    P_INT("TargetBitrate", 0, 0, 20000000, PROP_BITRATE),
+    P_INT("PeakBitrate", 0, 0, 30000000, PROP_BITRATE),
+    P_BOOL("RateControlSkipFrameEnable", 0, PROP_HINT),
+    P_INT("MinQP", 0, 51, 0, PROP_HINT),
+    P_INT("MaxQP", 0, 51, 51, PROP_HINT),
+    P_INT("QPI", 0, 51, 22, 0),
+    P_INT("QPP", 0, 51, 22, 0),
+    P_INT("QPB", 0, 51, 22, PROP_HINT),
+    P_INT("QvbrQualityLevel", 1, 51, 23, PROP_HINT),
+    P_INT("VBVBufferSize", 1000, 0, 20000000, PROP_BITRATE | PROP_HINT),
+    P_INT("InitialVBVBufferFullness", 0, 64, 64, PROP_HINT),
+    P_BOOL("EnforceHRD", 0, PROP_HINT),
+    P_INT("MaxAUSize", 0, 0x7fffffff, 0, PROP_HINT),
+    P_BOOL("FillerDataEnable", 0, 0),
+    P_BOOL("EnableVBAQ", 0, PROP_HINT),
+    P_INT("HeaderInsertionSpacing", 0, 1000, 0, 0),
+    P_INT("IDRPeriod", 0, 0x7fffffff, 30, 0),
+    P_BOOL("DeBlockingFilter", 1, PROP_HINT),
+    P_INT("IntraRefreshMBsNumberPerSlot", 0, 0x7fffffff, 0, PROP_HINT),
+    P_INT("SlicesPerFrame", 1, 0x7fffffff, 1, PROP_HINT),
+    P_INT("BPicturesPattern", 0, 0, 0, 0),
+    P_INT("BPicturesDeltaQP", -10, 10, 4, PROP_HINT),
+    P_INT("ReferenceBPicturesDeltaQP", -10, 10, 2, PROP_HINT),
+    P_BOOL("BReferenceEnable", 1, PROP_HINT),
+    P_BOOL("HalfPixel", 1, PROP_HINT),
+    P_BOOL("QuarterPixel", 1, PROP_HINT),
+    P_INT("NumOfTemporalEnhancmentLayers", 1, 1, 1, 0),
+    P_BOOL("InsertAUD", 0, PROP_HINT),
+    P_INT("PictureStructure", 0, 3, 0, PROP_HINT),
+    P_INT("ForcePictureType", 0, 5, 0, PROP_HINT),
+    P_INT("EncoderInstance", 0, 0, 0, 0),
+    P_INT("MaxConsecutiveBPictures", 0, 0, 0, 0),
+    P_BOOL("AdaptiveMiniGOP", 0, PROP_HINT),
+    P_BOOL("InputFullRangeColor", 0, PROP_HINT),
+    P_INT("MaxNumOfTemporalLayers", 1, 1, 1, 0),
+    P_TYPE("InHDRMetadata", AMF_VARIANT_INTERFACE, PROP_HINT),
+    P_TYPE("OutHDRMetadata", AMF_VARIANT_INTERFACE, PROP_HINT),
+    P_INT("InMatrixCoeff", -1, 255, -1, PROP_HINT),
+    P_INT("OutMatrixCoeff", -1, 255, -1, PROP_HINT),
+    P_INT("OutputMode", 0, 0, 0, 0),
+    P_INT("IntraPeriod", 0, 0x7fffffff, 0, PROP_HINT),
+    P_INT("PicTransferMode", 0, 0, 0, 0),
+    P_INT("QueryTimeout", 0, 0x7fffffff, 0, PROP_HINT),
+    P_INT("InputQueueSize", 1, 0x7fffffff, 16, PROP_HINT),
+    P_INT("EncoderMaxInstances", 1, 1, 1, 0),
+    P_BOOL("MultiInstanceMode", 0, PROP_HINT),
+    P_INT("MultiInstanceCurrentQueue", 0, 0, 0, 0),
+};
+
+/* AMFVideoEncoderHW_HEVC: the component properties of the AMF SDK's components/VideoEncoderHEVC.h (v1.5.3). */
+static const struct prop_def hevc_props[] =
+{
+    P_INT("HevcUsage", 0, 5, 0, PROP_HINT),
+    P_TYPE("HevcFrameSize", AMF_VARIANT_SIZE, 0),
+    P_TYPE("HevcFrameRate", AMF_VARIANT_RATE, 0),
+    P_TYPE("HevcAspectRatio", AMF_VARIANT_RATIO, 0),
+    P_TYPE("HevcExtraData", AMF_VARIANT_INTERFACE, PROP_RO),
+    P_TYPE("HevcInHDRMetadata", AMF_VARIANT_INTERFACE, PROP_HINT),
+    P_INT("HevcProfile", 1, 2, 1, 0),
+    P_INT("HevcTier", 0, 1, 0, 0),
+    P_INT("HevcProfileLevel", 0, 186, 153, 0),
+    P_INT("HevcMaxOfLTRFrames", 0, 0, 0, 0),
+    P_INT("HevcLTRMode", 0, 1, 0, PROP_HINT),
+    P_INT("HevcMaxNumRefFrames", 1, 16, 1, PROP_HINT),
+    P_INT("HevcQualityPreset", 0, 15, 0, PROP_HINT),
+    P_INT("HevcColorBitDepth", 0, 10, 8, PROP_BIT_DEPTH),
+    P_INT("HevcNominalRange", 0, 1, 0, 0),
+    P_INT("HevcOutColorProfile", -1, 255, -1, 0),
+    P_INT("HevcOutColorTransferChar", 0, 255, 0, 0),
+    P_INT("HevcOutColorPrimaries", 0, 255, 0, 0),
+    P_INT("HevcOutMatrixCoeff", -1, 255, -1, 0),
+    P_INT("HevcInColorProfile", -1, 255, -1, PROP_HINT),
+    P_INT("HevcInColorTransferChar", 0, 255, 0, PROP_HINT),
+    P_INT("HevcInColorPrimaries", 0, 255, 0, PROP_HINT),
+    P_BOOL("LowLatencyInternal", 0, PROP_HINT),
+    P_BOOL("HevcHighMotionQualityBoostEnable", 0, PROP_HINT),
+    P_BOOL("HevcRateControlPreAnalysisEnable", 0, PROP_HINT),
+    P_BOOL("HevcEnablePreAnalysis", 0, PROP_HINT),
+    P_BOOL("HevcEnableEncoderSmartAccessVideo", 0, PROP_HINT),
+    P_INT("HevcEngineType", 0, AMF_MEMORY_LAST, AMF_MEMORY_UNKNOWN, PROP_HINT),
+    P_INT("HevcRateControlMethod", -1, 6, 2, 0),
+    P_INT("HevcTargetBitrate", 0, 0, 20000000, PROP_BITRATE),
+    P_INT("HevcPeakBitrate", 0, 0, 30000000, PROP_BITRATE),
+    P_BOOL("HevcRateControlSkipFrameEnable", 0, PROP_HINT),
+    P_INT("HevcMinQP_I", 0, 51, 0, PROP_HINT),
+    P_INT("HevcMaxQP_I", 0, 51, 51, PROP_HINT),
+    P_INT("HevcMinQP_P", 0, 51, 0, PROP_HINT),
+    P_INT("HevcMaxQP_P", 0, 51, 51, PROP_HINT),
+    P_INT("HevcQP_I", 0, 51, 26, 0),
+    P_INT("HevcQP_P", 0, 51, 26, 0),
+    P_INT("HevcQvbrQualityLevel", 1, 51, 23, PROP_HINT),
+    P_INT("HevcVBVBufferSize", 1000, 0, 20000000, PROP_BITRATE | PROP_HINT),
+    P_INT("HevcInitialVBVBufferFullness", 0, 64, 64, PROP_HINT),
+    P_BOOL("HevcEnforceHRD", 0, PROP_HINT),
+    P_INT("HevcMaxAUSize", 0, 0x7fffffff, 60, PROP_HINT),
+    P_BOOL("HevcFillerDataEnable", 0, 0),
+    P_BOOL("HevcEnableVBAQ", 0, PROP_HINT),
+    P_INT("HevcGOPSize", 0, 0x7fffffff, 60, 0),
+    P_INT("HevcGOPSPerIDR", 0, 0x7fffffff, 1, 0),
+    P_INT("HevcHeaderInsertionMode", 0, 3, 0, PROP_HINT),
+    P_BOOL("HevcDeBlockingFilter", 0, PROP_HINT),
+    P_INT("HevcSlicesPerFrame", 1, 0x7fffffff, 1, PROP_HINT),
+    P_INT("HevcIntraRefreshCTBsNumberPerSlot", 0, 0x7fffffff, 0, PROP_HINT),
+    P_BOOL("HevcHalfPixel", 1, PROP_HINT),
+    P_BOOL("HevcQuarterPixel", 1, PROP_HINT),
+    P_INT("HevcNumOfTemporalLayers", 1, 1, 1, 0),
+    P_BOOL("HevcInsertAUD", 0, PROP_HINT),
+    P_INT("HevcForcePictureType", 0, 4, 0, PROP_HINT),
+    P_INT("HevcEncoderInstance", 0, 0, 0, 0),
+    P_BOOL("HevcInputFullRangeColor", 0, PROP_HINT),
+    P_INT("HevcMaxNumOfTemporalLayers", 1, 1, 1, 0),
+    P_INT("HevcInMatrixCoeff", -1, 255, -1, PROP_HINT),
+    P_INT("HevcOutputMode", 0, 0, 0, 0),
+    P_INT("HevcPicTransferMode", 0, 0, 0, 0),
+    P_INT("HevcQueryTimeout", 0, 0x7fffffff, 0, PROP_HINT),
+    P_INT("HevcInputQueueSize", 1, 0x7fffffff, 16, PROP_HINT),
+    P_BOOL("HevcMultiHwInstanceEncode", 0, PROP_HINT),
+    P_BOOL("HevcInsertHeader", 0, PROP_HINT),
+};
+
 struct codec_desc
 {
     vkenc_codec codec;
     const char *name;
     const WCHAR *id;
+    const struct prop_def *props;
+    unsigned int prop_count;
+    const WCHAR *extra_data, *qp_i, *qp_p, *cap_hw_instances;
+    INT64 rc_latency_vbr;       /* RateControlMethod value for latency-constrained VBR (H.264 3, HEVC 1) */
     const WCHAR *frame_size, *frame_rate, *aspect_ratio, *rate_control, *target_bitrate, *peak_bitrate,
                 *filler_data, *profile, *level, *tier, *color_bit_depth, *scan_type, *idr_period,
                 *header_spacing, *gop_size, *gops_per_idr, *force_picture_type, *output_data_type,
@@ -1922,6 +2139,13 @@ static const struct codec_desc avc_desc =
     .codec = VKENC_CODEC_H264,
     .name = "H.264",
     .id = L"AMFVideoEncoderVCE_AVC",
+    .props = avc_props,
+    .prop_count = ARRAY_SIZE(avc_props),
+    .extra_data = L"ExtraData",
+    .qp_i = L"QPI",
+    .qp_p = L"QPP",
+    .cap_hw_instances = L"NumOfHwInstances",
+    .rc_latency_vbr = 3,
     .frame_size = L"FrameSize",
     .frame_rate = L"FrameRate",
     .aspect_ratio = L"AspectRatio",
@@ -1953,6 +2177,13 @@ static const struct codec_desc hevc_desc =
     .codec = VKENC_CODEC_HEVC,
     .name = "HEVC",
     .id = L"AMFVideoEncoderHW_HEVC",
+    .props = hevc_props,
+    .prop_count = ARRAY_SIZE(hevc_props),
+    .extra_data = L"HevcExtraData",
+    .qp_i = L"HevcQP_I",
+    .qp_p = L"HevcQP_P",
+    .cap_hw_instances = L"HevcNumOfHwInstances",
+    .rc_latency_vbr = 1,
     .frame_size = L"HevcFrameSize",
     .frame_rate = L"HevcFrameRate",
     .aspect_ratio = L"HevcAspectRatio",
@@ -2189,6 +2420,36 @@ static AMF_RESULT caps_create(const struct codec_desc *desc, const vkenc_caps *v
         store_set_int(&caps->obj.store, desc->cap_max_profile, vkcaps->supports_10bit ? 2 : 1);
         store_set_int(&caps->obj.store, desc->cap_max_level, 186);
     }
+    if (amf_strict())
+    {
+        /* What applications read next to the limits (Resolve: the number of encoder engines, to decide how many
+         * encodes run at once). One engine, no B-frames, no pre-analysis, no ROI map, no temporal layers. */
+        store_set_int(&caps->obj.store, desc->cap_hw_instances, 1);
+        if (desc->codec == VKENC_CODEC_H264)
+        {
+            store_set_int(&caps->obj.store, L"MinReferenceFrames", 1);
+            store_set_int(&caps->obj.store, L"MaxReferenceFrames", 1);
+            store_set_int(&caps->obj.store, L"MaxTemporalLayers", 1);
+            store_set_bool(&caps->obj.store, L"FixedSliceMode", FALSE);
+            store_set_bool(&caps->obj.store, L"PreAnalysis", FALSE);
+            store_set_bool(&caps->obj.store, L"ROIMap", FALSE);
+            store_set_bool(&caps->obj.store, L"QueryTimeoutSupport", FALSE);
+            store_set_bool(&caps->obj.store, L"SupportSliceOutput", FALSE);
+            store_set_bool(&caps->obj.store, L"EncoderSupportSmartAccessVideo", FALSE);
+        }
+        else
+        {
+            store_set_int(&caps->obj.store, L"HevcMaxTier", 1);
+            store_set_int(&caps->obj.store, L"HevcMinReferenceFrames", 1);
+            store_set_int(&caps->obj.store, L"HevcMaxReferenceFrames", 1);
+            store_set_int(&caps->obj.store, L"HevcMaxTemporalLayers", 1);
+            store_set_bool(&caps->obj.store, L"HevcPreAnalysis", FALSE);
+            store_set_bool(&caps->obj.store, L"HevcROIMap", FALSE);
+            store_set_bool(&caps->obj.store, L"HevcQueryTimeoutSupport", FALSE);
+            store_set_bool(&caps->obj.store, L"HevcSupportSliceOutput", FALSE);
+            store_set_bool(&caps->obj.store, L"HevcEncoderSupportSmartAccessVideo", FALSE);
+        }
+    }
     *out = caps;
     return AMF_OK;
 }
@@ -2219,6 +2480,8 @@ struct amf_component
     void *context;                  /* acquired */
     vkenc_caps caps;
     amf_property_info info[2];      /* target and peak bit rate */
+    BOOL strict;                    /* amf_strict() when the component was created */
+    amf_property_info *table_info;  /* strict: one per desc->props entry */
     SRWLOCK state_lock;
     SRWLOCK submit_lock;
     SRWLOCK receive_lock;
@@ -2360,6 +2623,97 @@ static struct pts_entry pts_pop(struct amf_component *comp)
     return e;
 }
 
+static const struct prop_def *component_find_prop(const struct amf_component *comp, const WCHAR *name)
+{
+    unsigned int i;
+
+    for (i = 0; i < comp->desc->prop_count; i++)
+        if (!amf_wcscmp(comp->desc->props[i].name, name)) return &comp->desc->props[i];
+    return NULL;
+}
+
+static INT64 prop_max(const struct amf_component *comp, const struct prop_def *def)
+{
+    return def->flags & PROP_BITRATE ? caps_max_bitrate(&comp->caps) : def->max;
+}
+
+/* AMFPropertyStorageEx::ValidateProperty as the SDK's PropertyStorageExImpl does it: the property must exist
+ * (AMF_NOT_FOUND), the value is converted to the property's type (AMF_INVALID_ARG when it cannot be) and must
+ * be inside its range (AMF_OUT_OF_RANGE). *out is a deep copy the caller clears. */
+static AMF_RESULT component_validate(const struct amf_component *comp, const WCHAR *name, const amf_variant *value,
+                                     amf_variant *out, const struct prop_def **def_out)
+{
+    const struct prop_def *def = component_find_prop(comp, name);
+    INT64 v;
+
+    memset(out, 0, sizeof(*out));
+    if (def_out) *def_out = def;
+    if (!def) return AMF_NOT_FOUND;
+    switch (def->type)
+    {
+    case AMF_VARIANT_INT64:
+    case AMF_VARIANT_BOOL:
+        switch (value->type)
+        {
+        case AMF_VARIANT_INT64: v = value->u.int64Value; break;
+        case AMF_VARIANT_BOOL: v = !!value->u.boolValue; break;
+        case AMF_VARIANT_DOUBLE: v = (INT64)value->u.doubleValue; break;
+        case AMF_VARIANT_FLOAT: v = (INT64)value->u.floatValue; break;
+        default: return AMF_INVALID_ARG;
+        }
+        if (def->type == AMF_VARIANT_BOOL)
+        {
+            out->type = AMF_VARIANT_BOOL;
+            out->u.boolValue = v != 0;
+            return AMF_OK;
+        }
+        if (v < def->min || v > prop_max(comp, def)) return AMF_OUT_OF_RANGE;
+        if ((def->flags & PROP_H264_PROFILE) && v != 0 && v != 66 && v != 77 && v != 100 && v != 256 && v != 257)
+            return AMF_OUT_OF_RANGE;
+        if ((def->flags & PROP_BIT_DEPTH) && v != 0 && v != 8 && v != 10) return AMF_OUT_OF_RANGE;
+        out->type = AMF_VARIANT_INT64;
+        out->u.int64Value = v;
+        return AMF_OK;
+    case AMF_VARIANT_RATE:
+    case AMF_VARIANT_RATIO:
+        if (value->type != AMF_VARIANT_RATE && value->type != AMF_VARIANT_RATIO) return AMF_INVALID_ARG;
+        *out = *value;
+        out->type = def->type;
+        return AMF_OK;
+    default:
+        if (value->type != def->type) return AMF_INVALID_ARG;
+        return variant_copy(out, value);
+    }
+}
+
+/* The settings an application changed that the Linux encoders do not take: said once per Init, never silently. */
+static void component_report_hints(struct amf_component *comp)
+{
+    struct property_store *store = &comp->obj.store;
+    char line[1024] = "";
+    unsigned int i, used = 0;
+    INT64 value;
+
+    for (i = 0; i < comp->desc->prop_count; i++)
+    {
+        const struct prop_def *def = &comp->desc->props[i];
+        int n;
+
+        if (!(def->flags & PROP_HINT) || (def->type != AMF_VARIANT_INT64 && def->type != AMF_VARIANT_BOOL)) continue;
+        if (!store_get_int(store, def->name, &value) || value == def->def) continue;
+        char name[64];
+        unsigned int k;
+
+        for (k = 0; k < sizeof(name) - 1 && def->name[k]; k++) name[k] = (char)def->name[k];   /* ASCII names */
+        name[k] = 0;
+        n = snprintf(line + used, sizeof(line) - used, "%s%s=%lld", used ? ", " : "", name, (long long)value);
+        if (n < 0 || (unsigned int)n >= sizeof(line) - used) break;
+        used += n;
+    }
+    if (used)
+        WARN("%s: accepted, but the Linux encoder keeps its own setting for: %s\n", comp->desc->name, line);
+}
+
 /* ISO/IEC 23091-2 code points from AMF's color properties; AMF uses 0 for "undefined". */
 static int color_code(INT64 value)
 {
@@ -2433,7 +2787,25 @@ static AMF_RESULT component_build_params(struct amf_component *comp, INT32 forma
 
     /* Rate control. AMF's default for the transcoding usage is peak-constrained VBR. */
     method = store_int(store, desc->rate_control, 2);
+    if (comp->strict && method == -1 /* UNKNOWN: the usage's default */) method = 2;
     if (method == desc->rc_cbr || method == 6 /* HIGH_QUALITY_CBR */) params->rc = VKENC_RC_CBR;
+    else if (comp->strict && method == 0 /* CONSTANT_QP, both codecs */)
+    {
+        INT64 qp_i = store_int(store, desc->qp_i, desc->codec == VKENC_CODEC_H264 ? 22 : 26);
+        INT64 qp_p = store_int(store, desc->qp_p, desc->codec == VKENC_CODEC_H264 ? 22 : 26);
+
+        /* vaenc has one QP for the stream. P-frames are nearly all of it, so theirs is used. */
+        params->rc = VKENC_RC_CQP;
+        params->quality = qp_p < 1 ? 1 : qp_p > 51 ? 51 : (UINT32)qp_p;
+        if (qp_i != qp_p)
+            WARN("%s: constant QP: every frame is encoded at the P-frame QP %u (the I-frame QP %lld is not applied)\n",
+                 desc->name, params->quality, (long long)qp_i);
+    }
+    else if (comp->strict && method == desc->rc_latency_vbr)
+    {
+        WARN("%s: latency-constrained VBR is encoded as peak-constrained VBR\n", desc->name);
+        params->rc = VKENC_RC_VBR;
+    }
     else
     {
         if (method != 2) FIXME("%s: rate control method %lld is encoded as peak-constrained VBR\n", desc->name,
@@ -2523,7 +2895,7 @@ static void trace_params(const struct amf_component *comp, const vkenc_params *p
     TRACE("%s: %s %ux%u %u/%u fps, SAR %u:%u, %s %llu/%llu bps%s, IDR %u, headers %u, profile %d level %d "
           "tier %d%s, VUI %d/%d/%d%s\n", comp->desc->name, p->format == VKENC_FMT_P010 ? "P010" : "NV12",
           p->width, p->height, p->fps_num, p->fps_den, p->sar_num, p->sar_den,
-          p->rc == VKENC_RC_CBR ? "CBR" : "VBR", (unsigned long long)p->target_bitrate,
+          p->rc == VKENC_RC_CBR ? "CBR" : p->rc == VKENC_RC_CQP ? "CQP" : "VBR", (unsigned long long)p->target_bitrate,
           (unsigned long long)p->peak_bitrate, p->filler_data ? " +filler" : "", p->idr_period, p->header_spacing,
           p->profile, p->level, p->tier, p->interlaced ? " interlaced" : "", p->color_primaries,
           p->transfer_characteristics, p->matrix_coefficients, p->full_range ? " full range" : "");
@@ -2547,6 +2919,31 @@ static AMF_RESULT component_start(struct amf_component *comp, const vkenc_params
     comp->drained = 0;
     comp->submitted = comp->received = 0;
     pts_reset(comp);
+    if (comp->strict)
+    {
+        /* AMF publishes the parameter sets (Annex-B: SPS PPS, HEVC: VPS SPS PPS) as an AMFBuffer in the
+         * ExtraData property once Init has run; muxers take their codec configuration from it. */
+        const uint8_t *header = NULL;
+        struct amf_buffer *buffer;
+        size_t size = 0;
+        amf_variant v;
+
+        if (vkenc_sequence_header(enc, &header, &size) || !header || !size)
+            WARN("%s: the encoder has no parameter sets to publish as %s\n", comp->desc->name,
+                 debugstr_w(comp->desc->extra_data));
+        else if (!(buffer = buffer_create_host(size)))
+            ERR("%s: out of memory for %s\n", comp->desc->name, debugstr_w(comp->desc->extra_data));
+        else
+        {
+            memcpy(buffer->data, header, size);
+            v.type = AMF_VARIANT_INTERFACE;
+            v.u.pInterface = buffer;
+            store_set(&comp->obj.store, comp->desc->extra_data, &v);
+            interface_release(buffer);
+            TRACE("%s: %s = %u bytes\n", comp->desc->name, debugstr_w(comp->desc->extra_data), (unsigned int)size);
+        }
+        component_report_hints(comp);
+    }
     return AMF_OK;
 }
 
@@ -2574,7 +2971,83 @@ static AMF_RESULT WINAPI component_SetProperty(void *iface, const WCHAR *name, c
         WARN("%s: 10-bit encoding is not supported on %s\n", comp->desc->name, comp->caps.device_name);
         return AMF_NOT_SUPPORTED;
     }
+    if (comp->strict)
+    {
+        const struct prop_def *def;
+        amf_variant checked;
+        AMF_RESULT ret;
+
+        if (!name || !value) return AMF_INVALID_POINTER;
+        ret = component_validate(comp, name, value, &checked, &def);
+        if (!ret && (def->flags & PROP_RO)) ret = AMF_ACCESS_DENIED;
+        if (ret)
+        {
+            if (ret == AMF_NOT_FOUND)
+                WARN("%s: %s is not a property of this encoder (value %s): AMF_NOT_FOUND\n", comp->desc->name,
+                     debugstr_w(name), debugstr_amf_variant(value));
+            else
+                WARN("%s: %s = %s refused: %s\n", comp->desc->name, debugstr_w(name), debugstr_amf_variant(value),
+                     debugstr_w(result_text[ret]));
+            variant_clear(&checked);
+            return ret;
+        }
+        TRACE("%s %p, %s = %s\n", comp->desc->name, comp, debugstr_w(name), debugstr_amf_variant(&checked));
+        ret = store_set(&comp->obj.store, name, &checked);
+        variant_clear(&checked);
+        return ret;
+    }
     return object_SetProperty(iface, name, value);
+}
+
+/* A property nobody set reads as its default, as on AMF (scalar properties; the others are AMF_NOT_FOUND). */
+static AMF_RESULT WINAPI component_GetProperty(void *iface, const WCHAR *name, amf_variant *value)
+{
+    struct amf_component *comp = iface;
+    const struct prop_def *def;
+    AMF_RESULT ret = object_GetProperty(iface, name, value);
+
+    if (ret != AMF_NOT_FOUND || !comp->strict || !(def = component_find_prop(comp, name))) return ret;
+    if (def->type != AMF_VARIANT_INT64 && def->type != AMF_VARIANT_BOOL) return ret;
+    memset(value, 0, sizeof(*value));
+    value->type = def->type;
+    if (def->type == AMF_VARIANT_BOOL) value->u.boolValue = def->def != 0;
+    else value->u.int64Value = def->def > prop_max(comp, def) && (def->flags & PROP_BITRATE) ? prop_max(comp, def)
+                                                                                           : def->def;
+    TRACE("%s %p, %s -> default %s\n", comp->desc->name, comp, debugstr_w(name), debugstr_amf_variant(value));
+    return AMF_OK;
+}
+
+static void component_init_table_info(struct amf_component *comp)
+{
+    unsigned int i;
+
+    if (!(comp->table_info = calloc(comp->desc->prop_count, sizeof(*comp->table_info)))) return;
+    for (i = 0; i < comp->desc->prop_count; i++)
+    {
+        const struct prop_def *def = &comp->desc->props[i];
+        amf_property_info *info = &comp->table_info[i];
+
+        info->vtbl = &property_info_vtbl;
+        info->name = info->desc = def->name;
+        info->type = def->type;
+        info->content_type = AMF_PROPERTY_CONTENT_DEFAULT;
+        info->access_type = def->flags & PROP_RO ? 1 /* AMF_PROPERTY_ACCESS_READ */ : AMF_PROPERTY_ACCESS_FULL;
+        if (def->type == AMF_VARIANT_BOOL)
+        {
+            info->default_value.type = info->min_value.type = info->max_value.type = AMF_VARIANT_BOOL;
+            info->default_value.u.boolValue = def->def != 0;
+            info->max_value.u.boolValue = 1;
+        }
+        else if (def->type == AMF_VARIANT_INT64)
+        {
+            INT64 max = prop_max(comp, def);
+
+            info->default_value.type = info->min_value.type = info->max_value.type = AMF_VARIANT_INT64;
+            info->default_value.u.int64Value = def->def > max ? max : def->def;
+            info->min_value.u.int64Value = def->min;
+            info->max_value.u.int64Value = max;
+        }
+    }
 }
 
 static SIZE_T WINAPI component_GetPropertiesInfoCount(void *iface)
@@ -2582,6 +3055,7 @@ static SIZE_T WINAPI component_GetPropertiesInfoCount(void *iface)
     struct amf_component *comp = iface;
 
     TRACE("%s %p\n", comp->desc->name, comp);
+    if (comp->strict && comp->table_info) return comp->desc->prop_count;
     return ARRAY_SIZE(comp->info);
 }
 
@@ -2594,6 +3068,15 @@ static AMF_RESULT WINAPI component_GetPropertyInfo(void *iface, const WCHAR *nam
     if (!out) return AMF_INVALID_POINTER;
     *out = NULL;
     if (!name) return AMF_INVALID_POINTER;
+    if (comp->strict && comp->table_info)
+    {
+        const struct prop_def *def = component_find_prop(comp, name);
+
+        if (!def) return AMF_NOT_FOUND;
+        *out = &comp->table_info[def - comp->desc->props];
+        TRACE("max %s\n", debugstr_amf_variant(&(*out)->max_value));
+        return AMF_OK;
+    }
     for (i = 0; i < ARRAY_SIZE(comp->info); i++)
     {
         if (amf_wcscmp(comp->info[i].name, name)) continue;
@@ -2612,6 +3095,12 @@ static AMF_RESULT WINAPI component_GetPropertyInfoAt(void *iface, SIZE_T index, 
     TRACE("%s %p, index %u, out %p\n", comp->desc->name, comp, (unsigned int)index, out);
     if (!out) return AMF_INVALID_POINTER;
     *out = NULL;
+    if (comp->strict && comp->table_info)
+    {
+        if (index >= comp->desc->prop_count) return AMF_INVALID_ARG;
+        *out = &comp->table_info[index];
+        return AMF_OK;
+    }
     if (index >= ARRAY_SIZE(comp->info)) return AMF_INVALID_ARG;
     *out = &comp->info[index];
     return AMF_OK;
@@ -2620,8 +3109,11 @@ static AMF_RESULT WINAPI component_GetPropertyInfoAt(void *iface, SIZE_T index, 
 static AMF_RESULT WINAPI component_ValidateProperty(void *iface, const WCHAR *name, const amf_variant *value,
                                                     amf_variant *validated)
 {
+    struct amf_component *comp = iface;
+
     TRACE("%p, %s = %s\n", iface, debugstr_w(name), debugstr_amf_variant(value));
     if (!name || !value || !validated) return AMF_INVALID_POINTER;
+    if (comp->strict) return component_validate(comp, name, value, validated, NULL);
     return variant_copy(validated, value);
 }
 
@@ -2903,6 +3395,7 @@ static void component_destroy(struct amf_object *object)
 
     component_stop(comp);
     free(comp->pts);
+    free(comp->table_info);
     interface_release(comp->context);
 }
 
@@ -2918,6 +3411,7 @@ static const struct amf_component_vtbl component_vtbl =
     AMF_INTERFACE_IMPL
     .SetProperty = component_SetProperty,
     AMF_PROPERTY_STORAGE_IMPL
+    .GetProperty = component_GetProperty,
     .GetPropertiesInfoCount = component_GetPropertiesInfoCount,
     .GetPropertyInfo = component_GetPropertyInfo,
     .GetPropertyInfoAt = component_GetPropertyInfoAt,
@@ -2949,6 +3443,7 @@ static AMF_RESULT component_create(void *context, const struct codec_desc *desc,
     InitializeSRWLock(&comp->receive_lock);
     InitializeSRWLock(&comp->pts_lock);
     component_init_info(comp);
+    if ((comp->strict = amf_strict())) component_init_table_info(comp);
     if ((comp->context = context)) interface_acquire(context);
     *out = comp;
     return AMF_OK;
@@ -3333,6 +3828,16 @@ static AMF_RESULT WINAPI factory_CreateComponent(void *iface, void *context, con
         ret = component_create(context, codec_descs[i], &codec_caps[i], out);
         TRACE("-> %d, %s component %p\n", ret, codec_descs[i]->name, *out);
         return ret;
+    }
+    /* AV1 (AMFVideoEncoderHW_AV1): not implemented. This is what AMF answers on a card without an AV1 encoder
+     * (everything before the RX 7000 series); Resolve then lists no AMD AV1 encoder. */
+    if (amf_strict() && !amf_wcscmp(id, L"AMFVideoEncoderHW_AV1"))
+    {
+        static LONG av1_once;
+
+        if (!InterlockedExchange(&av1_once, 1))
+            WARN("AV1 hardware encoding through AMF is not implemented: answering as a card without an AV1 encoder\n");
+        return AMF_NOT_SUPPORTED;
     }
     /* Decoders and the converter are not implemented; Adobe falls back to software for those. */
     if (!InterlockedExchange(&fixme_once, 1)) FIXME("component %s is not supported\n", debugstr_w(id));

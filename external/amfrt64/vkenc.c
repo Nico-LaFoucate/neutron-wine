@@ -2725,6 +2725,14 @@ done:
     return ret;
 }
 
+int vkvideo_sequence_header(struct vkvideo *enc, const uint8_t **buf, size_t *len)
+{
+    if (!enc || !buf || !len || !enc->headers || !enc->headers_size) return -1;
+    *buf = enc->headers;
+    *len = enc->headers_size;
+    return 0;
+}
+
 int vkvideo_drain(struct vkvideo *enc)
 {
     VkFence fences[VKENC_MAX_SLOTS];

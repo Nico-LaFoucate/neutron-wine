@@ -53,6 +53,7 @@ int  vkvideo_create(const vkenc_params *params, struct vkvideo **out, char *err,
 int  vkvideo_submit(struct vkvideo *enc, const uint8_t *data, uint32_t pitch, int force_idr);
 int  vkvideo_receive(struct vkvideo *enc, uint8_t **buf, size_t *len, int *is_idr);
 int  vkvideo_drain(struct vkvideo *enc);
+int  vkvideo_sequence_header(struct vkvideo *enc, const uint8_t **buf, size_t *len);
 void vkvideo_destroy(struct vkvideo *enc);
 
 /* VA-API (vaenc.c). */
