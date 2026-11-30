@@ -1,0 +1,490 @@
+From: Neutron lab (nvasync)
+Subject: [PATCH] nvencodeapi: asynchronous mode as a Windows driver runs it (completion thread), cap reported for every session
+
+Owner: "If the paid version has h.265 with hardware encoding, we need to be able to support that too though. Just because
+we use the free version for testing, doesn't mean that people using Neutron won't be using the paid version"
+
+What: DaVinci Resolve Studio's "NVIDIA" H.264/H.265 encoders call NVENC directly (nvEncodeAPI64.dll) and Resolve.exe
+references nvEncRegisterAsyncEvent. This wrapper answered NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT = 0 for CUDA sessions (1 only
+for bridged Direct3D 11 sessions), and its async emulation set the completion event as soon as nvEncEncodePicture
+returned -- also when it returned NV_ENC_ERR_NEED_MORE_INPUT (17), i.e. before the picture exists. With B-frames the
+application's nvEncLockBitstream then fails with 8, no further output arrives, and nvEncDestroyEncoder takes an
+unhandled page fault in the driver (Wine "Program Error" box).
+
+Windows (owner's Windows 11, RTX 5070, driver API 13.0, hevc's nvreplay.exe; team/hevc/probe/probe57-win-output.txt
+lines 446-513): async cap 1 for HEVC and H.264; RegisterAsyncEvent 0; EncodePicture 0 / 17 / 17 / 0 while B-frames are
+reordered; events fire when a picture's bitstream is ready (out #0 arrives after a later EncodePicture returned);
+outputs in decode order (pts 0 3 2 1 6 5); EncodePicture(EOS) with completionEvent NULL returns 8 and the held-back
+pictures still come out; 150 in -> 150 out, 0 failed calls.
+
+Fix: the Linux driver has no async mode, so the session is opened synchronous and the wrapper does the waiting. Per
+async session: a FIFO of (bitstream buffer, completion event) in submission order and one completion thread. A picture
+is released when the driver returned NV_ENC_SUCCESS for it or a later one, or at the end-of-stream flush; the thread
+takes the blocking nvEncLockBitstream for it and sets the event when that returns. The application's
+nvEncLockBitstream is answered from the lock the thread holds (doNotWait while not ready: NV_ENC_ERR_LOCK_BUSY), its
+nvEncUnlockBitstream goes to the driver. A buffer reused or destroyed without having been locked is given back to the
+driver first; nvEncDestroyEncoder stops the thread and gives back what is still held. EOS without an event: flush,
+return 8. NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT = 1 for every session (CUDA and Direct3D 11).
+Lock structure version: computed for API 13.x (the header's NV_ENC_LOCK_BITSTREAM_VER); for other API versions it is
+learned from the application's first nvEncLockBitstream, and until then the event is set when the picture is released
+and the application's own lock does the waiting (doNotWait cleared for that one call).
+
+Kill switch: NEUTRON_NVENC_ASYNC=0 = the old code paths exactly (cap 0 for CUDA sessions, NEUTRON_NVENC_ASYNC_CAPS for
+Direct3D sessions, event set on submit).
+Build wiring (not in this patch): external/build-external.sh marker gate for nvencodeapi64.dll += b"NEUTRON_NVENC_ASYNC=0:"
+(the bare name is a prefix of NEUTRON_NVENC_ASYNC_CAPS). Applies on top of patches/nvenc/0001 (as 0002).
+
+Not covered / imperfect: getRCStats (intra/inter MB counts, average MVs) on a lock the thread took; completion events
+are not checked against nvEncRegisterAsyncEvent (Windows may refuse an unregistered event: not measured);
+RegisterAsyncEvent on a synchronous session still succeeds; the EOS return 8 is applied only when the event is NULL
+(the only case measured); NV_ENC_LOCK_BITSTREAM is assumed to keep its size (1544 bytes) across API versions;
+an application that destroys the encoder while pictures are still waiting for input was not tested; the Linux driver
+answers max B-frames 7 for H.264 and API 13.1 where the Windows driver said 4 and 13.0 (driver answers, forwarded).
+No Resolve Studio license in the lab: Resolve's own async session was never run; the evidence is the replay probe.
+
+Lab (11.10-235nva = 235 + this DLL; RTX 5070, Linux driver 620.73; 1920x1080, 150 frames, IBBP, const QP 20):
+  nvreplay.exe (the binary the owner ran on Windows; CUDA session), default = async like Windows:
+    fix HEVC fh1, fh2 and H.264 fa1, fa2: 150 -> 150 outputs, 0 failed calls, EOS -> 8, every printed line equal to the
+    Windows output except "driver max NvEncodeAPI version 13.1" (13.0) and H.264 "max B 7" (4). HEVC Main / H.264 High,
+    150 decoded, ffmpeg rc 0, Y-PSNR vs the probe's pattern 53.4-54.1 dB (HEVC) / 61.7-63.9 dB (H.264), neighbours 18.1;
+    streams byte-identical to the synchronous ones (249192 / 106817 bytes, same md5 in all arms).
+    fix forced sync (nvreplay2.exe "sync") sh1, sh2, sa1, sa2: 150/150, same streams, 0 failed calls.
+    kill NEUTRON_NVENC_ASYNC=0 kh1, kh2, ka1, ka2: cap 0, sync, 150/150, same streams.
+    known-bad: kill + forced async kfh1, kfa1 and plain 235 forced async bfh1: 1 output of 150, LockBitstream -> 8,
+    then "wine: Unhandled page fault on read access to FFFFFFFFFFFFFFFF" in nvEncDestroyEncoder (3/3; the crash agent
+    rsdlg saw 2/2). Fix: 0 fault lines, Unregister/DestroyBitstreamBuffer/DestroyEncoder all 0 in 10/10 async + sync runs.
+    plain 235 default bh1, ba1: cap 0, sync 150/150.
+  nvd3d.exe (same sequence on a Direct3D 11 device with NV12 textures = the VEGAS session type):
+    fix async H.264 dfa1-3, HEVC dfh1-3: 150/150, streams byte-identical to the CUDA ones; forced sync dsa1, dsh1 same.
+    plain 235 dba1 and kill dka1 (old emulation, cap 1 for D3D sessions): 1 output of 150, LockBitstream -> 8 (1/1 each):
+    the old async emulation was already broken for a D3D11 session with B-frames in this client.
+  VEGAS Pro 2027 render (Web & Streaming HEVC, vgpu2's harness; prefix stamped for 215, so on 11.10-215vn vs
+    11.10-215vnva = 215vn + this DLL): base wb1 1743 EncodePicture, 14918895 bytes, decode clean; fix wf2, wf3: 1743
+    async pictures (639 x 0, 1103 x 17, EOS 8), 1742 completions by the thread + the first by the application's own
+    lock (API version not 13: learned), 14918895 bytes, decode clean, 2/2; kill wk1 (old path): 1743, 14918895 bytes, decode clean (1/1). (wf1 void: rig.)
+  DaVinci Resolve 21.2 free, start (bridge staged + md5-checked + mapped in Resolve.exe): base Sb1, Sb2 / fix Sf1, Sf2 /
+    kill Sk1: ResolveDebug.txt 812 lines each, digits masked + sorted: base-vs-fix differences (2-4 lines) are the same
+    kind as base-vs-base (6): interleaved log writes, VRAM in use. NVENC lines identical ("NVENC encodes H264 / HEVC /
+    AV1 ..."); Resolve prints no async line and does not ask the async cap at start (no kill-switch line in Sk1).
+---
+--- a/dlls/nvencodeapi/nvencodeapi.c	2026-11-29 17:00:29.282355921 -0500
++++ b/dlls/nvencodeapi/nvencodeapi.c	2026-11-29 17:00:29.283355955 -0500
+@@ -21,6 +21,7 @@
+ #include <dlfcn.h>
+ 
+ #include <stdarg.h>
++#include <stddef.h>
+ 
+ #include <pthread.h>
+ #include <stdlib.h>
+@@ -433,6 +434,321 @@
+     return status;
+ }
+ 
++/* NEUTRON (DaVinci Resolve Studio's NVIDIA H.264/H.265 encoders; the owner's RTX 5070 on Windows 11 answers
++ * NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT = 1 for both codecs): asynchronous mode as a Windows driver runs it. The Linux
++ * driver has none, so the session is opened synchronous and this wrapper does the waiting: every picture an
++ * application submits is queued with its bitstream buffer and completion event; when the driver has taken enough
++ * input for it (nvEncEncodePicture returned NV_ENC_SUCCESS, or the end-of-stream flush came) a completion thread
++ * takes the blocking nvEncLockBitstream for it, in submission order, and sets the event when that returns: the event
++ * fires when the bitstream is ready, never while B-frame reordering still holds the picture back
++ * (NV_ENC_ERR_NEED_MORE_INPUT). The application's nvEncLockBitstream is answered from the lock the thread holds;
++ * its nvEncUnlockBitstream goes to the driver. An end-of-stream picture without an event flushes and returns
++ * NV_ENC_ERR_INVALID_PARAM, as measured on Windows. Until the application's lock structure version is known (API
++ * versions other than 13.x: learned from its first nvEncLockBitstream) the event is set as soon as the picture is
++ * released and the application's own lock does the waiting. Every session reports the cap as 1.
++ * Not covered: getRCStats (intra/inter MB counts, average MVs) on a lock the thread took; events are not checked
++ * against nvEncRegisterAsyncEvent. NEUTRON_NVENC_ASYNC=0: the old behaviour (cap 0 for CUDA sessions, the event set
++ * when nvEncEncodePicture returns). */
++
++#define NVE_INVALID_PARAM 8
++#define NVE_LOCK_BUSY 13
++#define NVE_INVALID_VERSION 15
++#define NVE_NEED_MORE_INPUT 17
++#define NVE_PIC_FLAG_EOS 0x8
++#define ASYNC_MAX_SLICES 65536
++
++/* NV_ENC_LOCK_BITSTREAM: the same size and head in every API version this wrapper exports */
++struct lock_bitstream
++{
++    uint32_t version;
++    uint32_t flags;                  /* 1 doNotWait (in), 2 ltrFrame (out), 4 getRCStats (in) */
++    void *outputBitstream;
++    uint32_t *sliceOffsets;
++    uint32_t frameIdx, hwEncodeStatus, numSlices, bitstreamSizeInBytes;
++    unsigned char rest[1544 - 40];
++};
++
++enum async_state { AE_QUEUED, AE_RELEASED, AE_LOCKING, AE_LOCKED, AE_PASSTHRU };
++
++struct async_entry
++{
++    struct async_entry *next;
++    void *bitstream;                 /* NULL: the end-of-stream event */
++    HANDLE event;
++    enum async_state state;
++    NVENCSTATUS status;
++    uint32_t *slices;
++    struct lock_bitstream lock;
++};
++
++struct async_session
++{
++    struct async_session *next;
++    void *encoder;
++    uint32_t lock_version;           /* 0: not known yet */
++    BOOL version_guessed, slice_offsets, stop;
++    struct async_entry *head;
++    HANDLE thread;
++    CONDITION_VARIABLE wake, changed;
++};
++
++static CRITICAL_SECTION async_cs;
++static struct async_session *async_sessions;
++
++static BOOL async_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv("NEUTRON_NVENC_ASYNC");
++        enabled = !(env && env[0] == '0');
++        if (!enabled) ERR("NEUTRON_NVENC_ASYNC=0: no asynchronous mode (the Linux driver's caps, events set on submit)\n");
++    }
++    return enabled;
++}
++
++static struct async_session *find_async(void *encoder)
++{
++    struct async_session *s;
++    for (s = async_sessions; s; s = s->next) if (s->encoder == encoder) return s;
++    return NULL;
++}
++
++static void async_unlink(struct async_session *s, struct async_entry *e)
++{
++    struct async_entry **p;
++    for (p = &s->head; *p; p = &(*p)->next) if (*p == e) { *p = e->next; break; }
++    free(e->slices);
++    free(e);
++}
++
++static void async_append(struct async_session *s, void *bitstream, HANDLE event, enum async_state state)
++{
++    struct async_entry *e = calloc(1, sizeof(*e)), **p;
++    e->bitstream = bitstream;
++    e->event = event;
++    e->state = state;
++    for (p = &s->head; *p; p = &(*p)->next) ;
++    *p = e;
++}
++
++/* async_cs held. Drops whatever is still kept for a bitstream buffer the application reuses or destroys without
++ * having locked it (the lock the completion thread took is given back to the driver). */
++static void async_forget(struct async_session *s, void *encoder, void *bitstream)
++{
++    struct async_entry *e;
++
++    for (;;)
++    {
++        for (e = s->head; e; e = e->next)
++            if (e->bitstream == bitstream && (e->state == AE_LOCKING || e->state == AE_LOCKED || e->state == AE_PASSTHRU)) break;
++        if (!e) return;
++        if (e->state == AE_LOCKING)
++        {
++            SleepConditionVariableCS(&s->changed, &async_cs, INFINITE);
++            continue;
++        }
++        if (e->state == AE_LOCKED && !e->status) origFunctions.nvEncUnlockBitstream(encoder, bitstream);
++        async_unlink(s, e);
++    }
++}
++
++static DWORD WINAPI async_thread(void *arg)
++{
++    struct async_session *s = arg;
++    struct async_entry *e;
++    NVENCSTATUS status;
++
++    EnterCriticalSection(&async_cs);
++    while (!s->stop)
++    {
++        for (e = s->head; e && e->state != AE_RELEASED; e = e->next) ;
++        if (!e)
++        {
++            SleepConditionVariableCS(&s->wake, &async_cs, INFINITE);
++            continue;
++        }
++        if (!e->bitstream)
++        {
++            HANDLE event = e->event;
++            async_unlink(s, e);
++            SetEvent(event);
++            continue;
++        }
++        if (!s->lock_version)
++        {
++            e->state = AE_PASSTHRU;
++            if (e->event) SetEvent(e->event);
++            WakeAllConditionVariable(&s->changed);
++            continue;
++        }
++        e->state = AE_LOCKING;
++        memset(&e->lock, 0, sizeof(e->lock));
++        e->lock.version = s->lock_version;
++        e->lock.outputBitstream = e->bitstream;
++        if (s->slice_offsets) e->lock.sliceOffsets = e->slices = malloc(ASYNC_MAX_SLICES * sizeof(uint32_t));
++        LeaveCriticalSection(&async_cs);
++        status = origFunctions.nvEncLockBitstream(s->encoder, (NV_ENC_LOCK_BITSTREAM *)&e->lock);
++        EnterCriticalSection(&async_cs);
++        if (status == NVE_INVALID_VERSION && s->version_guessed)
++        {
++            WARN("neutron-nvenc-async: lock version %#x refused, waiting for the application's\n", s->lock_version);
++            s->lock_version = 0;
++            s->version_guessed = FALSE;
++            e->state = AE_PASSTHRU;
++        }
++        else
++        {
++            if (status) WARN("neutron-nvenc-async: nvEncLockBitstream(%p) -> %d\n", e->bitstream, status);
++            e->status = status;
++            e->state = AE_LOCKED;
++        }
++        TRACE("neutron-nvenc-async: bitstream %p ready (status %d), event %p\n", e->bitstream, status, e->event);
++        if (e->event) SetEvent(e->event);
++        WakeAllConditionVariable(&s->changed);
++    }
++    LeaveCriticalSection(&async_cs);
++    return 0;
++}
++
++static void async_create(void *encoder, NV_ENC_INITIALIZE_PARAMS *params)
++{
++    struct async_session *s;
++    uint32_t api = params->version & 0x0f00ffff;
++
++    EnterCriticalSection(&async_cs);
++    if (!(s = find_async(encoder)))
++    {
++        s = calloc(1, sizeof(*s));
++        s->encoder = encoder;
++        s->thread = CreateThread(NULL, 0, async_thread, s, 0, NULL);
++        s->next = async_sessions;
++        async_sessions = s;
++    }
++    s->slice_offsets = params->reportSliceOffsets;
++    if ((api & 0xffff) == 13)        /* NV_ENC_LOCK_BITSTREAM_VER of the 13.x headers */
++    {
++        s->lock_version = api | (2 << 16) | (0x7 << 28) | (1u << 31);
++        s->version_guessed = TRUE;
++    }
++    LeaveCriticalSection(&async_cs);
++    ERR("neutron-nvenc-async: encoder %p runs asynchronous mode through a completion thread\n", encoder);
++}
++
++static void async_destroy(void *encoder)
++{
++    struct async_session *s, **p;
++
++    EnterCriticalSection(&async_cs);
++    for (p = &async_sessions; (s = *p); p = &s->next) if (s->encoder == encoder) { *p = s->next; break; }
++    if (s) s->stop = TRUE;
++    LeaveCriticalSection(&async_cs);
++    if (!s) return;
++    WakeAllConditionVariable(&s->wake);
++    if (WaitForSingleObject(s->thread, 5000) != WAIT_OBJECT_0)
++    {
++        ERR("neutron-nvenc-async: the completion thread of encoder %p did not stop\n", encoder);
++        return;
++    }
++    CloseHandle(s->thread);
++    while (s->head)
++    {
++        if (s->head->state == AE_LOCKED && !s->head->status && s->head->bitstream)
++            origFunctions.nvEncUnlockBitstream(encoder, s->head->bitstream);
++        async_unlink(s, s->head);
++    }
++    free(s);
++}
++
++/* returns FALSE when the picture is not an asynchronous session's (the caller forwards it) */
++static BOOL async_encode(void *encoder, NV_ENC_PIC_PARAMS *params, NVENCSTATUS *ret)
++{
++    struct async_session *s;
++    struct async_entry *e;
++    BOOL eos = !!(params->encodePicFlags & NVE_PIC_FLAG_EOS);
++    void *bitstream = params->outputBitstream;
++    HANDLE event = params->completionEvent;
++    NVENCSTATUS status;
++
++    EnterCriticalSection(&async_cs);
++    if (!(s = find_async(encoder)))
++    {
++        LeaveCriticalSection(&async_cs);
++        return FALSE;
++    }
++    if (!eos) async_forget(s, encoder, bitstream);
++    LeaveCriticalSection(&async_cs);
++
++    status = origFunctions.nvEncEncodePicture(encoder, params);
++
++    EnterCriticalSection(&async_cs);
++    if ((s = find_async(encoder)))
++    {
++        if (!eos && (!status || status == NVE_NEED_MORE_INPUT)) async_append(s, bitstream, event, AE_QUEUED);
++        if (eos || !status)
++        {
++            for (e = s->head; e; e = e->next) if (e->state == AE_QUEUED) e->state = AE_RELEASED;
++            if (eos && event) async_append(s, NULL, event, AE_RELEASED);
++            WakeAllConditionVariable(&s->wake);
++        }
++    }
++    LeaveCriticalSection(&async_cs);
++    /* Windows (RTX 5070, driver API 13.0): the end-of-stream picture of an asynchronous session without a completion
++     * event returns NV_ENC_ERR_INVALID_PARAM, and the pictures still held back come out all the same. */
++    if (eos && !event && !status) status = NVE_INVALID_PARAM;
++    *ret = status;
++    return TRUE;
++}
++
++/* returns FALSE when the buffer is not held here (the caller forwards the lock) */
++static BOOL async_lock(void *encoder, struct lock_bitstream *params, NVENCSTATUS *ret)
++{
++    struct async_session *s;
++    struct async_entry *e;
++
++    EnterCriticalSection(&async_cs);
++    for (;;)
++    {
++        if (!(s = find_async(encoder))) break;
++        if (!s->lock_version) s->lock_version = params->version;
++        for (e = s->head; e && e->bitstream != params->outputBitstream; e = e->next) ;
++        if (!e) break;
++        if (e->state == AE_PASSTHRU)
++        {
++            uint32_t flags = params->flags;
++            async_unlink(s, e);
++            LeaveCriticalSection(&async_cs);
++            params->flags &= ~1u;    /* the event was set early: this lock does the waiting */
++            *ret = origFunctions.nvEncLockBitstream(encoder, (NV_ENC_LOCK_BITSTREAM *)params);
++            params->flags = (params->flags & ~1u) | (flags & 1);
++            return TRUE;
++        }
++        if (e->state == AE_LOCKED)
++        {
++            if (!(*ret = e->status))
++            {
++                uint32_t n = e->lock.numSlices < ASYNC_MAX_SLICES ? e->lock.numSlices : ASYNC_MAX_SLICES;
++                if (params->sliceOffsets && e->slices) memcpy(params->sliceOffsets, e->slices, n * sizeof(uint32_t));
++                params->flags = (params->flags & ~2u) | (e->lock.flags & 2);
++                memcpy(&params->frameIdx, &e->lock.frameIdx, sizeof(*params) - offsetof(struct lock_bitstream, frameIdx));
++            }
++            async_unlink(s, e);
++            LeaveCriticalSection(&async_cs);
++            return TRUE;
++        }
++        if (params->flags & 1)       /* doNotWait */
++        {
++            LeaveCriticalSection(&async_cs);
++            *ret = NVE_LOCK_BUSY;
++            return TRUE;
++        }
++        SleepConditionVariableCS(&s->changed, &async_cs, INFINITE);
++    }
++    LeaveCriticalSection(&async_cs);
++    return FALSE;
++}
++
+ /* NEUTRON_NVENC_ASYNC_CAPS=0: a bridged Direct3D session reports the Linux driver's ASYNC_ENCODE_SUPPORT (0) again
+  * (A/B only). */
+ static BOOL async_caps_enabled(void)
+@@ -456,7 +772,9 @@
+     /* A Windows driver reports async encode for a session; this wrapper emulates it (enableEncodeAsync is taken off
+      * for the Linux driver and the completion event is set when nvEncEncodePicture returns), so a bridged Direct3D
+      * session answers like Windows: NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT (30) = 1. */
+-    if (!status && capsParam && capsVal && ((uint32_t *)capsParam)[1] == 30 && bridge_state == 1
++    if (!status && capsParam && capsVal && ((uint32_t *)capsParam)[1] == 30 && async_enabled())
++        *capsVal = 1;                /* every session: this wrapper runs asynchronous mode itself (see above) */
++    else if (!status && capsParam && capsVal && ((uint32_t *)capsParam)[1] == 30 && bridge_state == 1
+         && async_caps_enabled())
+     {
+         pthread_mutex_lock(&bridge_lock);
+@@ -489,12 +807,22 @@
+ static NVENCSTATUS WINAPI NvEncInitializeEncoder(void *encoder, NV_ENC_INITIALIZE_PARAMS *createEncodeParams)
+ {
+     NV_ENC_INITIALIZE_PARAMS linux_encode_params;
++    NVENCSTATUS status;
+ 
+     TRACE("(%p, %p)\n", encoder, createEncodeParams);
+ 
+     if (!createEncodeParams)
+         return NV_ENC_ERR_INVALID_PTR;
+ 
++    if (createEncodeParams->enableEncodeAsync && async_enabled())
++    {
++        linux_encode_params = *createEncodeParams;
++        linux_encode_params.enableEncodeAsync = 0;
++        if (!(status = origFunctions.nvEncInitializeEncoder(encoder, &linux_encode_params)))
++            async_create(encoder, createEncodeParams);
++        return status;
++    }
++
+     if (createEncodeParams->enableEncodeAsync)
+     {
+         FIXME("Async encoding is not supported by the linux NVIDIA driver.\n");
+@@ -529,7 +857,12 @@
+ 
+ static NVENCSTATUS WINAPI NvEncDestroyBitstreamBuffer(void *encoder, NV_ENC_OUTPUT_PTR bitstreamBuffer)
+ {
++    struct async_session *s;
++
+     TRACE("(%p, %p)\n", encoder, bitstreamBuffer);
++    EnterCriticalSection(&async_cs);
++    if ((s = find_async(encoder))) async_forget(s, encoder, bitstreamBuffer);
++    LeaveCriticalSection(&async_cs);
+     return origFunctions.nvEncDestroyBitstreamBuffer(encoder, bitstreamBuffer);
+ }
+ 
+@@ -538,6 +871,13 @@
+     NVENCSTATUS result;
+     TRACE("(%p, %p)\n", encoder, encodePicParams);
+ 
++    if (encodePicParams && async_encode(encoder, encodePicParams, &result))
++    {
++        TRACE("  async: flags %#x bitstream %p event %p -> %d\n", encodePicParams->encodePicFlags,
++              encodePicParams->outputBitstream, encodePicParams->completionEvent, result);
++        return result;
++    }
++
+     result = origFunctions.nvEncEncodePicture(encoder, encodePicParams);
+ 
+     if (encodePicParams->completionEvent)
+@@ -548,7 +888,11 @@
+ 
+ static NVENCSTATUS WINAPI NvEncLockBitstream(void *encoder, NV_ENC_LOCK_BITSTREAM *lockBitstreamBufferParams)
+ {
++    NVENCSTATUS status;
++
+     TRACE("(%p, %p)\n", encoder, lockBitstreamBufferParams);
++    if (lockBitstreamBufferParams && async_lock(encoder, (struct lock_bitstream *)lockBitstreamBufferParams, &status))
++        return status;
+     return origFunctions.nvEncLockBitstream(encoder, lockBitstreamBufferParams);
+ }
+ 
+@@ -636,6 +980,7 @@
+     NVENCSTATUS status;
+ 
+     TRACE("(%p)\n", encoder);
++    async_destroy(encoder);
+     status = origFunctions.nvEncDestroyEncoder(encoder);
+     if (bridge_state == 1)
+     {
+@@ -885,6 +1230,7 @@
+     {
+         case DLL_PROCESS_ATTACH:
+             DisableThreadLibraryCalls(instance);
++            InitializeCriticalSection(&async_cs);
+             if (!load_nvencode()) return FALSE;
+             break;
+         case DLL_PROCESS_DETACH:

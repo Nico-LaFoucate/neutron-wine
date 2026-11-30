@@ -235,9 +235,13 @@ must = {
                                            b"NEUTRON_CUDA_D3D11_TWIN",                 # 0005 (VEGAS Pro 2027 NVDEC: shared twin)
                                            b"NEUTRON_CUDA_ARRAY_FORMAT",               # 0005
                                            b"NEUTRON_CUDA_UNMAP_SYNC"],                # 0005
-    # patches/nvenc 0001 (VEGAS Pro 2027 NVENC): D3D11 sessions over CUDA, input formats, async caps.
+    # patches/nvenc 0001 (VEGAS Pro 2027 NVENC): D3D11 sessions over CUDA, input formats, async caps;
+    # 0002 asynchronous mode (completion thread), 0003 each client's API version before its session open.
+    # The 0002/0003 markers carry "=0:": the bare NEUTRON_NVENC_ASYNC is a prefix of NEUTRON_NVENC_ASYNC_CAPS.
     "nvidia-libs/x86_64-unix/nvencodeapi64.dll": [b"NEUTRON_NVENC_D3D11", b"NEUTRON_NVENC_INPUT_FORMATS",
-                                                  b"NEUTRON_NVENC_ASYNC_CAPS"],
+                                                  b"NEUTRON_NVENC_ASYNC_CAPS",
+                                                  b"NEUTRON_NVENC_ASYNC=0:",              # 0002, 11.10-236
+                                                  b"NEUTRON_NVENC_CLIENT_VERSION=0:"],    # 0003, 11.10-236
     # SveSop's additions (patches/dxvk-nvapi), absent from plain v0.9.2.
     "nvapi/x86_64-windows/nvapi64.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],
     "nvapi/i386-windows/nvapi.dll": [b"NvAPI_GPU_ClientFanCoolersGetStatus", b"NvAPI_GPU_GetGPCMask"],
