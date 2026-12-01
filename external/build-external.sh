@@ -241,8 +241,9 @@ must = {
     # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.
     "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA"],
     # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
-    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
-    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE"],
+    # patches/dxvk-stock 0003: D3D9 opens D3D11 shared textures and keeps an opened texture's contents; GetRenderTargetData source check.
+    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK"],
+    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK"],
     "vkd3d-proton/x86_64-windows/d3d12core.dll": [b"NEUTRON_DISABLE_BTW", b"NEUTRON_VKD3D_RT_PROBE",
                                                   b"NEUTRON_VKD3D_SHARED_BUFFERS",    # 0002, 11.10-122
                                                   b"NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR",    # 0003, 11.10-151

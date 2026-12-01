@@ -1,0 +1,232 @@
+From: Neutron
+Subject: [PATCH] d3d9: open D3D11 shared textures, keep an opened texture's contents, refuse non-RT GetRenderTargetData sources
+
+What he sees (lab, vMix 29 on 11.10-236ff/236gt, 11-30): every GT title input is black -- the title's lower thirds,
+scoreboards and graphics never reach Preview or Program. vMix's log: "GT.Error GraphicsInstance.Present
+SlimDX.Direct3D9.Direct3D9Exception E_INVALIDARG at Texture..ctor(..., sharedHandle) <- D2DEngine.
+D3D9SharedSurfaceDestination.CreateSurfaces"; DXVK: "D3D9DeviceEx::ValidateSharedTexture: Invalid size: 104 or version: 4".
+
+Mechanism. GT draws each title with Direct2D into a D3D11 texture (1920x1080 B8G8R8A8_UNORM, BIND_SHADER_RESOURCE |
+BIND_RENDER_TARGET, MISC_SHARED) and vMix opens its shared handle in D3D9Ex (CreateTexture(1920, 1080, 1,
+D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, &handle)), the documented DXGI <-> D3D9Ex surface
+sharing. Two things in DXVK's d3d9 stop it:
+ 1. ValidateSharedTexture accepts only the D3D9 runtime descriptor (size 0x58, version 1). Our d3d11 writes the D3D11
+    one (0x68 = 104, version 4), so every open fails with E_INVALIDARG. (d3d11's ConvertRuntimeDescriptor already
+    accepts the D3D9 descriptor: the other direction works.)
+ 2. Even an accepted open came back black: CreateTexture/CreateRenderTarget/... run the new texture through
+    D3D9Initializer::InitTexture, which clears the device-local image to zero (initImage(UNDEFINED) +
+    vkCmdClearColorImage) -- for an opened texture that is the producer's image, so the open wiped what the other
+    device had drawn. This also blanked D3D9 -> D3D9 opens. D3D11's OpenSharedResource never initializes.
+
+Windows (shr9.exe on his Windows 11 box, RTX, 11-30): a D3D11 B8G8R8A8_UNORM MISC_SHARED texture opens in D3D9Ex as an
+A8R8G8B8 texture (render target or usage 0) and as a CreateRenderTarget surface, with the D3D11 pixels; X8R8G8B8 or a
+different size -> E_INVALIDARG; a keyed-mutex texture -> E_INVALIDARG; an SRV-only texture opens as a render-target
+texture (bind flags are not checked). Opening never changes the contents.
+
+Fix.
+ 1. ValidateSharedTexture also accepts the D3D11 descriptor: a single-sample, single-slice 2D texture whose DXGI
+    format is the D3D9 format's pair (the inverse of D3D9CommonTexture::ExportImageInfo's table), same width and
+    height, same mip count (a surface: 1), no keyed mutex; anything else stays E_INVALIDARG. One info line per open
+    names both descriptions.
+ 2. InitTexture leaves an image imported from a shared handle as it is.
+ 3. GetRenderTargetData refuses (D3DERR_INVALIDCALL) a DEFAULT-pool source that is neither a render target, a depth
+    stencil nor a back buffer, as Windows does for a usage-0 texture, an offscreen plain surface and a shared texture
+    opened with usage 0 (render-target textures: S_OK). DXVK's own d3d8 CopyRects only calls it with render targets
+    (its blit image is a CreateRenderTarget surface).
+Kill switches: NEUTRON_D3D9_SHARED_OPEN=0 (parts 1 and 2: the old refusal and the old clear),
+NEUTRON_D3D9_RTD_SOURCE_CHECK=0 (part 3).
+
+Differs from Windows (shr9c on his Windows 11 box vs Wine, diffed by step name; every other step identical):
+ (1) A8B8G8R8: his NVIDIA driver does not offer the format as a texture (CheckDeviceFormat RT and usage 0:
+     D3DERR_NOTAVAILABLE; CreateTexture: D3DERR_INVALIDCALL), DXVK's caps do. A per-driver format-support difference for
+     every D3D9 app, not a sharing rule: left as it is.
+ (2) A D3D11 texture that was only cleared (ClearRenderTargetView + Flush, no draw) opens in D3D9 with the clear on
+     Windows (ff407fbf) and as zeros here: our d3d11 keeps the clear deferred past Flush (DxvkContext::
+     prepareSharedImages flushes deferred clears only for images in m_nonDefaultLayoutImages; a shared image lives in
+     GENERAL layout and is never listed). A d3d11 change (patches/dxvk, used by every Adobe app's shared images), so
+     it needs its own patch and Adobe regression pass. GT draws its titles, so vMix does not hit it.
+ (3) Shared-texture creation in D3D9Ex works on Windows with every device-flag set and surface type (shr9c T1-T6),
+     as here. shr9's single INVALIDCALL there (X3) came in a different order (after two D3D11 devices and an open)
+     and is not reproduced by shr9c; not mirrored.
+ (4) H0 in shr9 (stale staging memory on Windows: D3D11 drops work on a keyed-mutex texture nobody acquired) is a
+     d3d11 keyed-mutex difference outside this patch.
+ (5) GT's text fill (HEADLINE drawn as stroke only, DESCRIPTION missing) is a separate d2d1 item.
+
+Lab (gtshare, 11-30, runtime 11.10-236gs = 236gt + this d3d9 x64/x86, RTX 5070, nested KWin):
+  shr9c.exe under Wine, n=2 identical, diffed by step against his Windows output: P1-P4 T1-T7, R1-R3, I2a, I2b match
+    (shared creates S_OK; GetRenderTargetData from usage-0 texture / offscreen plain / usage-0 open INVALIDCALL, from
+    an RT texture S_OK; SRV-only texture with ff336699 opens with ff336699); caps/N1 differ as (1), C1 as (2).
+    NEUTRON_D3D9_RTD_SOURCE_CHECK=0: R1, R2 S_OK and I2b reads ff336699 (the old behavior).
+  shr9.exe under Wine, n=2 identical, against his Windows output: A, B, C, D, F, H, I, X1, X2 match (A/B ff407fbf,
+    C/D/H E_INVALIDARG, I S_OK 00000000, F GetRenderTargetData INVALIDCALL); E/G/G3 as (1), X3/X4 as (3), H0 as (4).
+  NEUTRON_D3D9_SHARED_OPEN=0, n=2 identical: every D3D11 open E_INVALIDARG; a D3D9 -> D3D9 open reads 00000000.
+  vMix 29.0.0.49 (copy of the owner's signed-in vMix), green Image input on Program + GT "Title 0- The Classic Blue"
+  as Overlay 1, vMix's own Snapshot / SnapshotInput:
+    fix (v1, v3 on the final build): Program green 75.7 %, red bar 9.5 %, blue 9.5 %, light 4.7 %; title input =
+      title over alpha 0; 6 D3D11 opens (1920x1080 fmt 87 bind 0x28 misc 0x2 as A8R8G8B8 RT), 0 refusals. v2 (earlier
+      build): title input same, Program monitor in the desk shot shows the title over green.
+    =0 (k1): Program 100 % green, title input 100 % black, "Invalid size: 104 or version: 4", GT error in vMix's log.
+  Regression (n=1, start, earlier build of this patch): CapCut (loads DXVK d3d9, 0 shared opens: home + ToS modal
+  as on 236); VEGAS Pro 2027 (d3d9 loaded, 0 shared opens, main window + .veg association box, license files
+  unchanged). Photoshop and Premiere do not load DXVK's d3d9 (0 of the last 12 lab logs each).
+Kill switch: NEUTRON_D3D9_SHARED_OPEN=0.
+---
+--- a/src/d3d9/d3d9_device.cpp	2026-11-30 16:51:24.962201709 -0500
++++ b/src/d3d9/d3d9_device.cpp	2026-11-30 16:51:24.963201752 -0500
+@@ -1188,6 +1188,17 @@
+     if (unlikely(src == nullptr || dst == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
++    // Neutron: Windows refuses a DEFAULT-pool source that is neither a render target nor a depth stencil (a usage-0
++    // texture, an offscreen plain surface, a shared texture opened with usage 0) with D3DERR_INVALIDCALL (shr9c on
++    // Windows 11, 11-30: R1/R2/I2b; R3 RT texture S_OK). Kill switch NEUTRON_D3D9_RTD_SOURCE_CHECK=0.
++    static const bool rtdSourceCheck = env::getEnvVar("NEUTRON_D3D9_RTD_SOURCE_CHECK") != "0";
++    if (rtdSourceCheck) {
++      const D3D9_COMMON_TEXTURE_DESC* srcDesc = GetCommonTexture(src)->Desc();
++      if (srcDesc->Pool == D3DPOOL_DEFAULT && !srcDesc->IsBackBuffer
++       && !(srcDesc->Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)))
++        return D3DERR_INVALIDCALL;
++    }
++
+     if (pRenderTarget == pDestSurface)
+       return D3D_OK;
+ 
+@@ -9451,6 +9462,15 @@
+         destroy.hResource = open.hResource;
+         D3DKMTDestroyAllocation(&destroy);
+ 
++        // Neutron: a texture created by D3D10.1/D3D11 with MISC_SHARED carries the D3D11 runtime
++        // descriptor (size 0x68, version 4). On Windows, D3D9Ex opens such a handle (the documented
++        // DXGI <-> D3D9Ex surface sharing, e.g. vMix's GT titles, WPF D3DImage hosts) when it is a
++        // single-sample 2D texture with one array slice whose DXGI format corresponds to the D3D9
++        // format asked for, and the size and mip count match. Kill switch NEUTRON_D3D9_SHARED_OPEN=0.
++        if (desc.dxgi.size == sizeof(desc.d3d11) && desc.dxgi.version == 4
++         && query.PrivateRuntimeDataSize >= sizeof(desc.d3d11) && SharedOpenEnabled())
++          return ValidateSharedD3D11Texture(desc, type, textureDesc);
++
+         if (desc.dxgi.size != sizeof(desc.d3d9) || desc.dxgi.version != 1) {
+           Logger::warn(str::format("D3D9DeviceEx::ValidateSharedTexture: Invalid size: ",
+                                    desc.dxgi.size, " or version: ", desc.dxgi.version));
+@@ -9499,6 +9519,78 @@
+     return true;
+   }
+ 
++  bool D3D9DeviceEx::SharedOpenEnabled() {
++    static const bool on = env::getEnvVar("NEUTRON_D3D9_SHARED_OPEN") != "0";
++    return on;
++  }
++
++
++  bool D3D9DeviceEx::ValidateSharedD3D11Texture(
++    const union d3dkmt_desc&        desc,
++          D3DRESOURCETYPE           type,
++    const D3D9_COMMON_TEXTURE_DESC& textureDesc) const {
++    const D3D11_TEXTURE2D_DESC& tex = desc.d3d11.d3d11_2d;
++
++    Logger::info(str::format("D3D9DeviceEx::ValidateSharedTexture: D3D11 resource: dimension ", desc.d3d11.dimension,
++                             ", ", tex.Width, "x", tex.Height, ", format ", tex.Format, ", mips ", tex.MipLevels,
++                             ", array ", tex.ArraySize, ", samples ", tex.SampleDesc.Count, ", bind 0x", std::hex, tex.BindFlags,
++                             ", misc 0x", tex.MiscFlags, std::dec, ", keyed mutex ", desc.dxgi.keyed_mutex,
++                             "; D3D9 asks type ", type, ", ", textureDesc.Width, "x", textureDesc.Height,
++                             ", format ", uint32_t(textureDesc.Format), ", levels ", textureDesc.MipLevels,
++                             ", usage 0x", std::hex, textureDesc.Usage, std::dec));
++
++    if (desc.d3d11.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
++     || (type != D3DRTYPE_TEXTURE && type != D3DRTYPE_SURFACE)) {
++      Logger::warn("D3D9DeviceEx::ValidateSharedTexture: D3D11 resource is not a 2D texture opened as a texture or surface");
++      return false;
++    }
++
++    // The format pairs D3D9 and DXGI share (the inverse of D3D9CommonTexture::ExportImageInfo).
++    DXGI_FORMAT dxgiFormat = DXGI_FORMAT_UNKNOWN;
++
++    switch (textureDesc.Format) {
++      case D3D9Format::A2B10G10R10:   dxgiFormat = DXGI_FORMAT_R10G10B10A2_UNORM; break;
++      case D3D9Format::A16B16G16R16F: dxgiFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
++      case D3D9Format::A8B8G8R8:      dxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM; break;
++      case D3D9Format::X8B8G8R8:      dxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM; break;
++      case D3D9Format::A8R8G8B8:      dxgiFormat = DXGI_FORMAT_B8G8R8A8_UNORM; break;
++      case D3D9Format::X8R8G8B8:      dxgiFormat = DXGI_FORMAT_B8G8R8X8_UNORM; break;
++      default: break;
++    }
++
++    if (dxgiFormat == DXGI_FORMAT_UNKNOWN || tex.Format != dxgiFormat) {
++      Logger::warn(str::format("D3D9DeviceEx::ValidateSharedTexture: D3D11 format ", tex.Format,
++                               " does not match D3D9 format ", uint32_t(textureDesc.Format)));
++      return false;
++    }
++
++    if (tex.Width != textureDesc.Width || tex.Height != textureDesc.Height) {
++      Logger::warn("D3D9DeviceEx::ValidateSharedTexture: D3D11 dimensions differ");
++      return false;
++    }
++
++    if (tex.ArraySize != 1 || tex.SampleDesc.Count != 1 || textureDesc.MultiSample != D3DMULTISAMPLE_NONE) {
++      Logger::warn("D3D9DeviceEx::ValidateSharedTexture: D3D11 array or multisampled texture");
++      return false;
++    }
++
++    if (type == D3DRTYPE_TEXTURE ? tex.MipLevels != textureDesc.MipLevels : tex.MipLevels != 1) {
++      Logger::warn("D3D9DeviceEx::ValidateSharedTexture: D3D11 mip levels differ");
++      return false;
++    }
++
++    // Windows (shr9 on Windows 11, 11-30): a keyed-mutex resource is refused with E_INVALIDARG (D3D9 has no
++    // IDXGIKeyedMutex); the bind flags are not checked against the D3D9 usage (an SRV-only texture opens as a
++    // render-target texture).
++    if (desc.dxgi.keyed_mutex) {
++      Logger::warn("D3D9DeviceEx::ValidateSharedTexture: D3D11 resource uses a keyed mutex");
++      return false;
++    }
++
++    return true;
++  }
++
++
+   bool D3D9DeviceEx::ValidateSharedBuffer(
+       HANDLE                        handle,
+       const dxvk::D3D9_BUFFER_DESC& bufferDesc) const {
+--- a/src/d3d9/d3d9_device.h	2026-11-30 16:51:24.965201839 -0500
++++ b/src/d3d9/d3d9_device.h	2026-11-30 16:51:24.966201883 -0500
+@@ -1273,6 +1273,9 @@
+       return m_adapter;
+     }
+ 
++    // Neutron: NEUTRON_D3D9_SHARED_OPEN gate (opening D3D11 shared textures, keeping opened contents)
++    static bool SharedOpenEnabled();
++
+   private:
+ 
+     template<bool AllowFlush = true, typename Cmd>
+@@ -1577,6 +1580,12 @@
+       HANDLE                        handle,
+       const dxvk::D3D9_BUFFER_DESC& bufferDesc) const;
+ 
++
++    bool ValidateSharedD3D11Texture(
++      const union d3dkmt_desc&        desc,
++            D3DRESOURCETYPE           type,
++      const D3D9_COMMON_TEXTURE_DESC& textureDesc) const;
++
+     bool HasFormatsUnlocked() const { return m_unlockAdditionalFormats; }
+ 
+     void InitShaderOptions();
+--- a/src/d3d9/d3d9_initializer.cpp	2026-11-30 16:51:24.969202013 -0500
++++ b/src/d3d9/d3d9_initializer.cpp	2026-11-30 16:51:24.969202013 -0500
+@@ -52,7 +52,15 @@
+         throw DxvkError("D3D9: InitTexture: map failed");
+     }
+ 
+-    if (pTexture->GetImage() != nullptr)
++    // Neutron: a texture opened from a shared handle (CreateTexture/CreateRenderTarget/... with
++    // *pSharedHandle set) is the producer's image; opening it must not change its contents, as on
++    // Windows (D3D11 OpenSharedResource never initializes either). Clearing it here wiped every
++    // frame another device (D3D11, D3D9Ex) had drawn into it. Kill switch NEUTRON_D3D9_SHARED_OPEN=0.
++    bool imported = pTexture->GetImage() != nullptr
++                 && pTexture->GetImage()->info().sharing.mode == DxvkSharedHandleMode::Import
++                 && D3D9DeviceEx::SharedOpenEnabled();
++
++    if (pTexture->GetImage() != nullptr && !imported)
+       InitDeviceLocalTexture(pTexture);
+ 
+     if (mapPtr != nullptr) {
