@@ -1,0 +1,337 @@
+From: Neutron lab (barfix)
+Subject: [PATCH] dxvk: a bounded per-process share of mapped video memory when Resizable BAR is off
+
+What he saw (11-30, 5:13 PM): the whole screen froze and he had to hit reset. BAR1 on his RTX 5070 is 256 MiB because
+Resizable BAR is off (as on many users' machines). Measured alone on 11.10-236x: CapCut ~165 MiB of BAR1, Premiere 2026
+~93, vMix GT Title Designer ~118, his idle desktop ~41, so any two of these apps fill BAR1; when it fills, the NVIDIA
+driver usually returns NV_ERR_NO_MEMORY, but once it looped forever holding its lock (hang-1130/CAUSE.md).
+
+Mechanism: without Resizable BAR the Vulkan driver exposes mapped video memory (DEVICE_LOCAL | HOST_VISIBLE) as a
+separate ~246 MiB heap: the PCIe BAR aperture, shared by every process and pinned for as long as a mapping lives. DXVK
+maps all of it persistently and sizes its use for one game owning the GPU: every D3D11 device takes an 8 MiB resource
+descriptor heap (dedicated, dxvk_descriptor_heap.cpp) plus constant / dynamic buffer chunks that start at 4 MiB and
+double up to heap/7 (35 MiB). Apps that make many devices (CapCut's tree: ~12, CEF/WebView2 GPU processes, D2D) or a
+few busy ones hold 100-170 MiB each.
+
+Windows behavior: the CPU-visible VRAM segment is managed by the kernel (VidMm), which evicts CPU-visible allocations
+to system memory when the aperture is under pressure, so no single process can hold it. Linux has no such manager:
+the driver pins the mapping until it is freed. So the bound has to come from the user-mode driver.
+
+Change (src/dxvk/dxvk_memory.cpp/.h): when the mapped device-local memory type lives on a heap that is not the
+largest device-local heap (the same "small BAR" test vkd3d-proton uses), every process gets a fixed share of that
+heap, shared by all its devices: max(heap / 16, 16 MiB) = 16 MiB on a 256 MiB BAR (heap/16 is vkd3d-proton's ReBAR
+budget fraction). Every allocation on that type is counted; past the share, a plain allocation fails the way an
+exhausted heap does, and DXVK's existing fallback places it in system memory (HOST_VISIBLE | HOST_COHERENT), as it
+already does when the BAR heap is full. Imports/exports are counted but never refused. Chunks on that type are capped at
+4 MiB, and large resources get an allocation of their own size, so a half-empty chunk cannot hold a large share.
+Resizable BAR (one large mapped heap) and UMA are untouched.
+Upstream: DXVK master (ed73d5fb, 2026-11-05) has no small-BAR bound (its 10-27 memory changes are VRAM eviction);
+vkd3d-proton keeps UPLOAD heaps out of a small BAR but leaves its descriptor heaps there unbounded. Nothing to port.
+
+Kill switch: NEUTRON_DXVK_BAR_BUDGET=0 restores the old behavior; NEUTRON_DXVK_BAR_BUDGET=<MiB> sets the share.
+Marker / log: "NEUTRON_DXVK_BAR_BUDGET: small BAR (heap N, X MiB ...)" once per process; refusals logged at the 1st and
+every 1000th; "device released, process peak ... KiB" per device.
+
+Not covered: x86 d3d11/d3d9 and x64 d3d9/d3d10core-only users (dxvk-stock, unpatched); vkd3d-proton (D3D12) descriptor
+heaps; the NVIDIA driver's own per-device BAR1 use (the residual below); the driver livelock itself (NVIDIA bug:
+open 620.73.04 dmaAllocMapping_GM107 retry loop under the RM lock).
+
+Lab evidence (runtime 11.10-236bar = 236cc + this d3d11 + a lab-only Present timestamp line that is NOT in this patch;
+desk at his layout; every run ALONE under team/gpu.lock with the kernel-log BAR1 guard: 0 guard hits, 0 NVRM lines).
+BAR1 Used from `nvidia-smi -q -d MEMORY`, plateau minus the pre-launch reading (45-48 MiB), same DLL, kill switch A/B:
+  CapCut 2nd start, Home:          on 72 (n=1; con2)            =0: 166-170 (n=2)       [hang-1130 236cc/gsc/dcc: 160-170, n=5]
+  CapCut after project + playback: on 50 (con2)                 =0: 171-177 (n=2)
+  Premiere 2026 nv49 + 20 s play:  on 55, 56 (n=2)              =0: 105-110 (n=2)       [hang-1130 236gs: 93, n=1]
+  vMix GT Title Designer:          not measured (splash error in BOTH arms on an unprovisioned lab copy = rig)
+  Wine d2d1_test.exe (exhausted BAR1 in 17 s on 236bl): on: ran to the end in 28 s, 139 devices created/released, DXVK
+  process peak 14640 KiB, 516 KiB still mapped after the last release (the warm device of 0003), 0 kernel BAR1 failures,
+  BAR1 back to 45 after. (=0 arm deliberately not rerun: known bad.)
+Cost (same build, on vs =0): CapCut preview playback 2 x 10 s per run, preview swap chain 29.8 vs 29.7-29.8 presents/s,
+  median 31.8-33.2 vs 31.5-33.2 ms, p99 45.9-47.9 vs 47.1-48.9 ms; CPU of the whole CapCut tree 5.1/5.4 vs 5.0-5.2 s per
+  10 s window. Premiere 20 s playback: Program monitor 29.9-30.0 vs 30.0/s, median 33-34 vs 34 ms, p95 38 vs 38, p99 39
+  vs 38-39; CPU Premiere 15.7 vs 15.7 s, tree 19.1 vs 19.1-19.2 s. No measurable difference (n=2 each arm except CapCut
+  on n=1 for playback).
+Unattributed: con1 (on) -- the CapCut tree exited by itself right after its "Environment testing" Confirm, before any
+  allocation was refused (0 refusal lines); con3 (on) -- CapCut's launcher exited at +3 s before d3d11 loaded. Neither
+  repeated in a way tied to the change (con2 fine; con3 never reached DXVK), but the on arm has 1 clean CapCut start of 3.
+---
+--- a/src/dxvk/dxvk_memory.h	2026-11-30 18:51:13.560795910 -0500
++++ b/src/dxvk/dxvk_memory.h	2026-11-30 18:51:13.561795948 -0500
+@@ -1380,6 +1380,26 @@
+ 
+     std::array<uint32_t, 16> m_memTypesByPropertyFlags = { };
+ 
++    // NEUTRON: mapped video memory types that live in a small separate BAR heap
++    // (no Resizable BAR), and this process's share of that heap. 0 = no limit.
++    uint32_t            m_barMemoryTypes = 0u;
++    VkDeviceSize        m_barBudget = 0u;
++
++    void neutronInitBarBudget();
++
++    bool neutronBarReserve(
++            uint32_t              typeIndex,
++            VkDeviceSize          size,
++      const void*                 next);
++
++    void neutronBarRelease(
++            uint32_t              typeIndex,
++            VkDeviceSize          size);
++
++    bool neutronBarOverBudget(
++            uint32_t              typeIndex,
++            VkDeviceSize          size) const;
++
+     DxvkResourceAllocationPool  m_allocationPool;
+ 
+     uint64_t            m_nextCookie = 0u;
+--- a/src/dxvk/dxvk_memory.cpp	2026-11-30 18:51:13.560795910 -0500
++++ b/src/dxvk/dxvk_memory.cpp	2026-11-30 18:51:13.561795948 -0500
+@@ -8,8 +8,159 @@
+ #include "dxvk_memory.h"
+ #include "dxvk_sparse.h"
+ 
++#include "../util/util_env.h"
++
+ namespace dxvk {
+ 
++  // NEUTRON 2026-11-30 (NEUTRON_DXVK_BAR_BUDGET): without Resizable BAR, the GPU exposes mapped video
++  // memory (DEVICE_LOCAL | HOST_VISIBLE) as a separate heap of about 256 MiB: the PCIe BAR aperture,
++  // which every process on the system shares and which the NVIDIA driver pins for as long as a mapping
++  // lives. DXVK maps every such allocation persistently and sizes its use for one game owning the GPU:
++  // each D3D11 device takes an 8 MiB resource descriptor heap plus constant/dynamic buffer chunks there,
++  // so an app with a dozen devices (CapCut: ~165 MiB) or any two creative apps fill the aperture, and
++  // an exhausted BAR1 can hang the driver. On Windows the CPU-visible VRAM segment is managed by the
++  // kernel (VidMm), which evicts CPU-visible allocations to system memory under pressure, so no process
++  // can hold the aperture. Mirror that bound here: every process gets a fixed share of the BAR heap,
++  // shared by all its devices; past it, the allocations go to system memory through the fallback DXVK
++  // already uses when the heap is full. Resizable BAR (one large mapped heap) is untouched.
++  // NEUTRON_DXVK_BAR_BUDGET=0 restores the old behavior; =<MiB> sets the share.
++  struct NeutronBarState {
++    std::atomic<VkDeviceSize> allocated = { 0u };
++    std::atomic<VkDeviceSize> peak      = { 0u };
++    std::atomic<uint64_t>     refused   = { 0u };
++    std::atomic<bool>         logged    = { false };
++  };
++
++  static NeutronBarState g_neutronBar;
++
++  static bool neutronBarPlainAllocation(const void* next) {
++    // Count everything, but only refuse plain or plain-dedicated allocations:
++    // never an import or export, which must land in the memory type asked for.
++    if (!next)
++      return true;
++
++    auto base = reinterpret_cast<const VkBaseInStructure*>(next);
++    return base->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO && !base->pNext;
++  }
++
++
++  void DxvkMemoryAllocator::neutronInitBarBudget() {
++    std::string env = env::getEnvVar("NEUTRON_DXVK_BAR_BUDGET");
++
++    if (env == "0") {
++      if (!g_neutronBar.logged.exchange(true))
++        Logger::info("NEUTRON_DXVK_BAR_BUDGET=0: mapped video memory is not limited (old behavior)");
++      return;
++    }
++
++    if (m_device->isUnifiedMemoryArchitecture())
++      return;
++
++    // The largest device-local heap is VRAM. A DEVICE_LOCAL | HOST_VISIBLE type on another,
++    // smaller heap is the BAR aperture (the same test vkd3d-proton uses for "small BAR").
++    uint32_t vramHeap = ~0u;
++
++    for (uint32_t i = 0; i < m_memHeapCount; i++) {
++      if ((m_memHeaps[i].properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++       && (vramHeap == ~0u || m_memHeaps[i].properties.size > m_memHeaps[vramHeap].properties.size))
++        vramHeap = i;
++    }
++
++    constexpr VkMemoryPropertyFlags BarFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++    VkDeviceSize barHeapSize = 0u;
++    uint32_t barHeap = ~0u;
++
++    for (uint32_t i = 0; i < m_memTypeCount; i++) {
++      if ((m_memTypes[i].properties.propertyFlags & BarFlags) == BarFlags
++       && m_memTypes[i].properties.heapIndex != vramHeap) {
++        m_barMemoryTypes |= 1u << i;
++        barHeap = m_memTypes[i].properties.heapIndex;
++        barHeapSize = std::max(barHeapSize, m_memTypes[i].heap->properties.size);
++      }
++    }
++
++    if (!m_barMemoryTypes)
++      return;
++
++    // Default share: 1/16 of the aperture (vkd3d-proton's ReBAR budget fraction), at least 16 MiB:
++    // room for one device's descriptor heap and constant buffers.
++    m_barBudget = std::max<VkDeviceSize>(barHeapSize / 16u, 16ull << 20);
++
++    if (!env.empty()) {
++      char* end = nullptr;
++      unsigned long long mib = std::strtoull(env.c_str(), &end, 10);
++
++      if (end && !*end && mib)
++        m_barBudget = VkDeviceSize(mib) << 20;
++    }
++
++    // Small chunks only, so that a half-empty chunk does not hold a large share of the aperture.
++    for (auto typeIndex : bit::BitMask(m_barMemoryTypes)) {
++      auto& pool = m_memTypes[typeIndex].mappedPool;
++      pool.maxChunkSize = DxvkMemoryPool::MinChunkSize;
++      pool.nextChunkSize = std::min(pool.nextChunkSize, pool.maxChunkSize);
++    }
++
++    if (!g_neutronBar.logged.exchange(true)) {
++      Logger::info(str::format("NEUTRON_DXVK_BAR_BUDGET: small BAR (heap ", barHeap, ", ", barHeapSize >> 20u,
++        " MiB, types 0x", std::hex, m_barMemoryTypes, std::dec, "): mapped video memory limited to ",
++        m_barBudget >> 10u, " KiB per process, the rest goes to system memory (=0 restores the old behavior)"));
++    }
++  }
++
++
++  bool DxvkMemoryAllocator::neutronBarReserve(
++          uint32_t              typeIndex,
++          VkDeviceSize          size,
++    const void*                 next) {
++    if (likely(!(m_barMemoryTypes & (1u << typeIndex))))
++      return true;
++
++    VkDeviceSize current = g_neutronBar.allocated.load();
++
++    if (neutronBarPlainAllocation(next)) {
++      do {
++        if (current + size > m_barBudget) {
++          uint64_t n = ++g_neutronBar.refused;
++
++          if (n == 1u || !(n % 1000u)) {
++            Logger::info(str::format("NEUTRON_DXVK_BAR_BUDGET: ", (current >> 10u), " of ", (m_barBudget >> 10u),
++              " KiB in use, ", (size >> 10u), " KiB more goes to system memory (", n, " so far)"));
++          }
++
++          return false;
++        }
++      } while (!g_neutronBar.allocated.compare_exchange_weak(current, current + size));
++    } else {
++      g_neutronBar.allocated += size;
++    }
++
++    VkDeviceSize now = g_neutronBar.allocated.load();
++    VkDeviceSize peak = g_neutronBar.peak.load();
++
++    while (now > peak && !g_neutronBar.peak.compare_exchange_weak(peak, now))
++      continue;
++
++    return true;
++  }
++
++
++  void DxvkMemoryAllocator::neutronBarRelease(
++          uint32_t              typeIndex,
++          VkDeviceSize          size) {
++    if (unlikely(m_barMemoryTypes & (1u << typeIndex)))
++      g_neutronBar.allocated -= size;
++  }
++
++
++  bool DxvkMemoryAllocator::neutronBarOverBudget(
++          uint32_t              typeIndex,
++          VkDeviceSize          size) const {
++    return (m_barMemoryTypes & (1u << typeIndex))
++        && g_neutronBar.allocated.load() + size > m_barBudget;
++  }
++
++
+   void DxvkMemoryChunk::addAllocation(DxvkResourceAllocation* allocation) {
+     allocation->m_nextInChunk = allocationList;
+ 
+@@ -769,6 +920,8 @@
+         type.mappedPool.nextChunkSize = type.mappedPool.maxChunkSize;
+     }
+ 
++    neutronInitBarBudget();
++
+     determineMemoryTypesWithPropertyFlags();
+ 
+     if (device->features().core.features.sparseBinding)
+@@ -798,6 +951,12 @@
+     for (uint32_t i = 0; i < m_memHeapCount; i++)
+       freeEmptyChunksInHeap(m_memHeaps[i], VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
++    if (m_barMemoryTypes) {
++      Logger::info(str::format("NEUTRON_DXVK_BAR_BUDGET: device released, process peak ",
++        g_neutronBar.peak.load() >> 10u, " KiB, in use ", g_neutronBar.allocated.load() >> 10u,
++        " KiB, ", g_neutronBar.refused.load(), " refusals"));
++    }
++
+     // Ensure adapter allocation statistics are consistent
+     // when the deivce is being destroyed
+     for (uint32_t i = 0; i < m_memHeapCount; i++) {
+@@ -868,9 +1027,13 @@
+           // limit if the resource is large. HVV is usually slow to allocate
+           // from and may be very limited in size, so we should avoid dedicated
+           // allocations as well as fragmentation as much as possible.
+-          maxChunkSize = DxvkPageAllocator::MaxChunkSize / (env::is32BitHostPlatform() ? 4u : 1u);
+-          maxChunkSize = std::min(maxChunkSize, type.heap->properties.size / MinAllocationsPerHeap);
+-          maxChunkSize = std::max(maxChunkSize, selectedPool.maxChunkSize);
++          // NEUTRON_DXVK_BAR_BUDGET: not on a budgeted BAR type, where large resources
++          // get an allocation of their own size instead of a chunk several times larger.
++          if (!(m_barMemoryTypes & (1u << typeIndex))) {
++            maxChunkSize = DxvkPageAllocator::MaxChunkSize / (env::is32BitHostPlatform() ? 4u : 1u);
++            maxChunkSize = std::min(maxChunkSize, type.heap->properties.size / MinAllocationsPerHeap);
++            maxChunkSize = std::max(maxChunkSize, selectedPool.maxChunkSize);
++          }
+ 
+           // Unlike on system memory heaps, we want to try and fit in multiple
+           // allocations into one chunk because these tend to get discarded often.
+@@ -1351,6 +1514,11 @@
+       return DxvkDeviceMemory();
+     }
+ 
++    // NEUTRON_DXVK_BAR_BUDGET: past this process's share of a small BAR, fail
++    // like a full heap does, so that the caller falls back to system memory.
++    if (!neutronBarReserve(type.index, size, next))
++      return DxvkDeviceMemory();
++
+     VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next };
+     memoryInfo.allocationSize = size;
+     memoryInfo.memoryTypeIndex = type.index;
+@@ -1393,8 +1561,10 @@
+     if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
+       freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
+-      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory))
++      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
++        neutronBarRelease(type.index, size);
+         return DxvkDeviceMemory();
++      }
+     }
+ 
+     // Technically redundant if EXT_memory_priority is also supported, but this shouldn't hurt
+@@ -1625,6 +1795,7 @@
+     vk->vkFreeMemory(vk->device(), memory.memory, nullptr);
+ 
+     type.stats.memoryAllocated -= memory.size;
++    neutronBarRelease(type.index, memory.size);
+   }
+ 
+ 
+@@ -1654,6 +1825,7 @@
+         if (unlikely(allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
+           // We free the actual allocation later, just update stats here.
+           allocation->m_type->stats.memoryAllocated -= allocation->m_size;
++          neutronBarRelease(allocation->m_type->index, allocation->m_size);
+         } else {
+           DxvkMemoryPool& pool = allocation->m_mapPtr
+             ? allocation->m_type->mappedPool
+@@ -1769,7 +1941,8 @@
+       // Also free if the pending allocation would exceed the heap budget.
+       bool shouldFree = chunk.memory.size < pool.nextChunkSize
+         || allocationSize + heapAllocated > heapBudget
+-        || allocationSize > heapBudget;
++        || allocationSize > heapBudget
++        || (allocationSize && neutronBarOverBudget(type.index, allocationSize));
+ 
+       // If we still don't free the chunk under these conditions, count it
+       // towards unused memory in the current memory pool. Once we exceed
