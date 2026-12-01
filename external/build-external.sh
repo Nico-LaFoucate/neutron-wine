@@ -254,7 +254,8 @@ must = {
                                            b"NEUTRON_CUDA_SEM_FORGET",                 # 0004 (VEGAS Pro 2027 clip import)
                                            b"NEUTRON_CUDA_D3D11_TWIN",                 # 0005 (VEGAS Pro 2027 NVDEC: shared twin)
                                            b"NEUTRON_CUDA_ARRAY_FORMAT",               # 0005
-                                           b"NEUTRON_CUDA_UNMAP_SYNC"],                # 0005
+                                           b"NEUTRON_CUDA_UNMAP_SYNC",                 # 0005
+                                           b"NEUTRON_CUDA_D3D11_TWIN_MIPS"],           # 0006 (CapCut export: mip chains; unregister frees)
     # patches/nvenc 0001 (VEGAS Pro 2027 NVENC): D3D11 sessions over CUDA, input formats, async caps;
     # 0002 asynchronous mode (completion thread), 0003 each client's API version before its session open.
     # The 0002/0003 markers carry "=0:": the bare NEUTRON_NVENC_ASYNC is a prefix of NEUTRON_NVENC_ASYNC_CAPS.

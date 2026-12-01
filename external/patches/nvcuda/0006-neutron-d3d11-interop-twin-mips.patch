@@ -1,0 +1,196 @@
+From: Neutron lab (ccgreen, on capexp's finding)
+Subject: [PATCH] nvcuda: D3D11 interop shared twin for mipmapped textures (CapCut 9.7 export = solid green video)
+
+External patch for SveSop/nvcuda 772b344, applies after external/patches/nvcuda 0001-0005 (as
+0006-neutron-d3d11-interop-twin-mips.patch). Build marker for build-external.sh's nvcuda gate: NEUTRON_CUDA_D3D11_TWIN_MIPS.
+
+What he would see: CapCut 9.7 exports (H.264 and HEVC alike) play as a solid green picture for the whole clip; the editor
+preview is right and the audio is fine (capexp, 11-30: every frame Y=U=V=0 on 235 and 236, bit-identical).
+
+Mechanism (lab logs, SOLID): CapCut's exporter registers its frame planes with cuGraphicsD3D11RegisterResource:
+1920x1080 R8_UNORM + 960x540 R8G8_UNORM (and 608x1080 / 304x540 for its smart-crop pass), BIND_SHADER_RESOURCE |
+BIND_RENDER_TARGET, MiscFlags D3D11_RESOURCE_MISC_GENERATE_MIPS, full mip chain (11 / 10 levels), not shared. Since 0005 a
+non-shared texture is registered through a shared twin, but the twin refused MipLevels != 1 ("no twin for 1920x1080
+mips=11"), the fallback CreateSharedHandle on the application's texture failed (E_INVALIDARG: not shared), and the
+registration failed. CapCut retried it on every frame (1510 failures per export) and encoded all-zero frames.
+
+Windows: CUDA and D3D11 are one driver; cuGraphicsD3D11RegisterResource takes any Texture2D of the device, mipmapped ones
+included (cuGraphicsSubResourceGetMappedArray(res, arrayIndex, mipLevel) hands out each level,
+cuGraphicsResourceGetMappedMipmappedArray the whole chain), and nothing about the texture changes.
+
+Fix: the shared twin of a mipmapped texture gets the same mip chain (DXVK creates shared textures with mips; CopyResource
+copies every subresource both ways, as before), and CUDA imports the twin's memory as a mipmapped array with the texture's
+level count (CUDA's external-memory mipmapped array must describe the Vulkan image's real level count). Also
+cuGraphicsResourceGetMappedMipmappedArray answers for our resources with the mapped chain (it passed our pointer to the
+driver before). With the registration succeeding CapCut registers each plane once per export (42 registrations instead of
+1510 failures).
+
+Not covered (named): texture arrays and MSAA textures still get no twin (logged, registration fails as before); the twin
+copies every mip level on each map/unmap (CapCut: two planes, the extra levels are ~1/3 more data than level 0); only
+level 0 was seen in use (SubResourceGetMappedArray level 0, GetMappedMipmappedArray not called by CapCut); colors of the
+export equal CapCut's own preview (red 255,24,0 for the clip's untagged 255,0,0 bars: CapCut reads the untagged HD source
+as BT.709) -- a Windows export of the same clip was not measured.
+
+Lab evidence (11-30, desk neutron-sl-ccgreen, runtime 11.10-236cc = 236 + this nvcuda only; CapCut 9.7.0.4153 on a fresh
+reflink per run of one provisioned base (Terms accepted in the lab copy, his OK); flow: new project, import the 5 s
+1920x1080 lab clip, Export defaults H.264 1080p 30 fps, then HEVC; picture compared with the source through the BT.709
+matrix on both):
+- fix f1, f2: H.264 7122837 B / HEVC 5233246 B (green: 172623 / 147896 B), 151 frames, decode clean, mean Y 126.4 (source
+  126.2, green 0); PSNR vs source frame 0 35.5 dB (HEVC 35.2), all frames by index 33.6 dB (HEVC 33.1), green 4.1 dB;
+  f1 == f2 video streams bit-identical; 0 CreateSharedHandle failures, 0 "no twin", 42 registrations through the twin,
+  0 twin-wait timeouts, 0 unhandled exceptions. 2/2.
+- kill k1 (NEUTRON_CUDA_D3D11_TWIN_MIPS=0, same build, same base): green again, video streams bit-identical to capexp's
+  plain-236 exports, 1510 CreateSharedHandle failures + 1510 "no twin" = 236. 1/1.
+- Regression (11.10-236cc): Premiere Pro 2026 nv49 NVENC H.264 export (reg236a flow) 4496 frames, 382022787 B, f75 frame
+  pixel-identical to 236's n1/n2, NVENC async path, 0 registrations (Premiere never registers), teardown clean.
+  After Effects 2026 start (reg236a census flow): main window up, census 0, 0 unhandled, quit clean (its "Crash Repair
+  Options" at start is the base prefix state, seen on 235 and 236 too).
+  DaVinci Resolve 21.2 Deliver H.265 (fold236 flow, NVIDIA HEVC Encoder MFT through the NVENC bridge + nvcuda): 150 frames,
+  Y-PSNR 38.00 / 38.04 / 38.00 dB, video stream bit-identical to 236's F1. Premiere, After Effects and Resolve log 0
+  d3d11interop lines: the changed code runs only inside D3D11 registration / mapping of our own resources.
+Also (fold 238, the leak hang-1130/CAUSE.md named): unregistering never freed what registration made. (1) The mipmapped
+array mapped from the external memory: CUDA's cuDestroyExternalMemory does not free arrays mapped onto it ("must be
+explicitly freed using cuMipmappedArrayDestroy"); now destroyed first (also on the calloc-failure path). (2) The NT shared
+handle CreateSharedHandle returned was never closed on success, so every registration kept the shared resource -- the
+twin's memory -- alive for the life of the process; it is closed once CUDA holds its own fd (Windows: the creator closes
+a CreateSharedHandle handle when done; nothing reads it again). Lab probe cuileak.exe (fold238/probe; D3D11 texture,
+register, map, SubResourceGetMappedArray, unmap, unregister, Release; CUDA free memory every 20 cycles; each run alone
+under gpu.lock with the BAR1 guard, 0 hits): 120 cycles of a 1920x1080 R8 one-level plane: with both fixes free memory
+flat (+2 MiB, device-wide noise), mip-chain plane flat (+0 MiB); the same build with NEUTRON_CUDA_D3D11_TWIN_MIPS=0 and
+11.10-237's nvcuda: -496 MiB (4 MiB per cycle). (1) alone made no measurable difference (-500 / -480 MiB): the video
+memory was held by (2); (1) is kept as CUDA documents it.
+Kill switch: NEUTRON_CUDA_D3D11_TWIN_MIPS=0 (a mipmapped texture fails to register again, and both leaks are back = 237).
+---
+--- a/dlls/nvcuda/nvcuda.c
++++ b/dlls/nvcuda/nvcuda.c
+@@ -65,6 +65,7 @@
+ };
+ 
+ static void neutron_twin_copy(struct neutron_gfx_resource *r, BOOL to_twin);
++static int neutron_twin_mips(void);
+ 
+ static struct list neutron_gfx_list = LIST_INIT( neutron_gfx_list );
+ static pthread_mutex_t neutron_gfx_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -2152,7 +2153,20 @@
+ 
+ CUresult WINAPI wine_cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedArray, CUgraphicsResource resource)
+ {
++    struct neutron_gfx_resource *res;
++
+     TRACE("(%p, %p)\n", pMipmappedArray, resource);
++    /* NEUTRON: our D3D11-interop resources hold the mipmapped array mapped at registration (Windows hands out the
++     * texture's whole chain here); the driver does not know our pointer. NEUTRON_CUDA_D3D11_TWIN_MIPS=0: old path. */
++    if (neutron_twin_mips() && (res = neutron_gfx_find(resource)))
++    {
++        static LONG logged;
++        if (!pMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
++        if (!InterlockedExchange(&logged, 1))
++            ERR("neutron-d3d11interop: first mipmapped array handed out (%ux%u)\n", res->width, res->height);
++        *pMipmappedArray = res->mipmap;
++        return CUDA_SUCCESS;
++    }
+     return pcuGraphicsResourceGetMappedMipmappedArray(pMipmappedArray, resource);
+ }
+ 
+@@ -2191,7 +2205,11 @@
+     /* NEUTRON: serve the level out of the mipmapped array we mapped at registration time. */
+     if ((res = neutron_gfx_find(resource)))
+     {
++        static LONG logged;
+         if (arrayIndex) return CUDA_ERROR_INVALID_VALUE;
++        if (!(InterlockedOr(&logged, mipLevel ? 2 : 1) & (mipLevel ? 2 : 1)))
++            ERR("neutron-d3d11interop: first sub-resource array %s of %ux%u (level %u)\n", mipLevel ? "above level 0" : "at level 0",
++                res->width, res->height, mipLevel);
+         return pcuMipmappedArrayGetLevel(pArray, res->mipmap, mipLevel);
+     }
+ 
+@@ -2240,8 +2258,16 @@
+         pthread_mutex_lock(&neutron_gfx_lock);
+         list_remove(&res->entry);
+         pthread_mutex_unlock(&neutron_gfx_lock);
+-        /* ext_mem is NULL for a detached-fallback resource, which owns a standalone array instead */
+-        if (res->ext_mem) pcuDestroyExternalMemory(res->ext_mem);
++        /* ext_mem is NULL for a detached-fallback resource, which owns a standalone array instead.
++         * NEUTRON (fold 238): the mipmapped array mapped from the external memory at registration is freed too: CUDA's
++         * cuDestroyExternalMemory does not free arrays mapped onto it ("must be explicitly freed using
++         * cuMipmappedArrayDestroy"), so every register/unregister cycle leaked one (and kept the twin's memory imported).
++         * Under the twin switch: NEUTRON_CUDA_D3D11_TWIN_MIPS=0 keeps the old leak exactly. */
++        if (res->ext_mem)
++        {
++            if (res->mipmap && neutron_twin_mips()) pcuMipmappedArrayDestroy(res->mipmap);
++            pcuDestroyExternalMemory(res->ext_mem);
++        }
+         else if (res->mipmap) pcuMipmappedArrayDestroy(res->mipmap);
+         if (res->fd >= 0) close(res->fd);
+         if (res->query) ID3D11Query_Release(res->query);
+@@ -7250,6 +7276,24 @@
+     return on;
+ }
+ 
++/* NEUTRON 2026-11-30 (CapCut 9.7: every exported frame solid green, Y=U=V=0): CapCut's exporter registers its frame
++ * planes (1920x1080 R8_UNORM + 960x540 R8G8_UNORM, BIND_SHADER_RESOURCE|RENDER_TARGET, MiscFlags GENERATE_MIPS, full
++ * mip chain 11/10 levels) with cuGraphicsD3D11RegisterResource. On Windows that succeeds for any Texture2D of the
++ * device, mipmapped ones included: cuGraphicsSubResourceGetMappedArray(res, 0, level) hands out every level and
++ * cuGraphicsResourceGetMappedMipmappedArray the whole chain. Here the shared twin refused mip chains, the registration
++ * failed (CapCut retried it every frame: ~1500 failures per export) and the frames that reached the encoder were all
++ * zero (Y=U=V=0: solid green video). Now the twin carries the texture's whole mip
++ * chain (CopyResource copies every subresource both ways) and CUDA imports it as a mipmapped array with the same level
++ * count, as the Vulkan image DXVK allocated has. Kill switch NEUTRON_CUDA_D3D11_TWIN_MIPS=0 (one level only, a
++ * mipmapped texture fails to register again). */
++static int neutron_twin_mips(void)
++{
++    static int on = -1;
++    char ev[4];
++    if (on < 0) on = !(GetEnvironmentVariableA("NEUTRON_CUDA_D3D11_TWIN_MIPS", ev, sizeof(ev)) && ev[0] == '0');
++    return on;
++}
++
+ static ID3D11Texture2D *neutron_twin_create(ID3D11Texture2D *tex, const D3D11_TEXTURE2D_DESC *src,
+                                             ID3D11DeviceContext **ctx_out, ID3D11Multithread **mt_out, ID3D11Query **query_out)
+ {
+@@ -7262,7 +7306,9 @@
+     ID3D11Query *query = NULL;
+     HRESULT hr;
+ 
+-    if (src->MipLevels != 1 || src->ArraySize != 1 || src->SampleDesc.Count != 1)
++    /* NEUTRON 2026-11-30 (CapCut 9.7 export, solid green video): a mipmapped texture gets a twin with the same mip
++     * chain (see neutron_twin_mips). Arrays and MSAA are still not covered. */
++    if ((src->MipLevels != 1 && !neutron_twin_mips()) || src->ArraySize != 1 || src->SampleDesc.Count != 1)
+     {
+         ERR("neutron-d3d11interop: no twin for %ux%u mips=%u array=%u samples=%u\n", src->Width, src->Height,
+             src->MipLevels, src->ArraySize, src->SampleDesc.Count);
+@@ -7464,6 +7510,16 @@
+         goto fail;
+     }
+     fd = -1;   /* CUDA owns the fd once the import succeeds */
++    /* NEUTRON (fold 238): the NT shared handle CreateSharedHandle gave us was never closed on success, so every
++     * registration kept the shared resource (the texture's or the twin's memory) alive for the life of the process: a
++     * register/unregister cycle of a 1920x1080 plane leaked ~4 MiB of video memory (lab probe cuileak). CUDA holds its
++     * own fd now; nothing reads the handle again (Windows: the creator closes a CreateSharedHandle handle when done).
++     * Under the twin switch: NEUTRON_CUDA_D3D11_TWIN_MIPS=0 keeps the old behavior exactly. */
++    if (neutron_twin_mips())
++    {
++        NtClose(shared);
++        shared = NULL;
++    }
+ 
+     memset(&mip, 0, sizeof(mip));
+     mip.offset = alloc_offset;
+@@ -7485,6 +7541,9 @@
+         }
+     }
+     mip.numLevels = 1;
++    /* NEUTRON: the whole mip chain, as the Vulkan image has it (CapCut's GENERATE_MIPS planes); CUDA's mipmapped array
++     * must describe the image's real level count to lay the levels out where Vulkan put them. */
++    if (tex_desc.MipLevels > 1 && neutron_twin_mips()) mip.numLevels = tex_desc.MipLevels;
+ 
+     /* Which array flags CUDA accepts depends on the Vulkan *usage* bits DXVK gave the image, and
+      * that is not visible from the D3D11 side. CUDA_ARRAY3D_COLOR_ATTACHMENT asserts the image has
+@@ -7556,6 +7615,7 @@
+ 
+     if (!(res = calloc(1, sizeof(*res))))
+     {
++        if (neutron_twin_mips()) pcuMipmappedArrayDestroy(mipmap);   /* NEUTRON (fold 238): as in unregister */
+         pcuDestroyExternalMemory(ext_mem);
+         goto fail;
+     }
