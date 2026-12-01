@@ -1,0 +1,1036 @@
+From: Neutron lab (dcblit)
+Subject: [PATCH] dcomp: read chains on the bridge's own D3D11 device; never use the app's context or its multithread protection
+
+What was seen (fold238 smoke on 11.10-238, 12-01; cc238): CapCut 9.7 crashed on a second start (1 in ~37 starts overall):
+access violation reading 0x8 in d3d11.dll, D3D11CommonContext::CopyImage, on this bridge's blit worker.
+
+Mechanism (cc238: dump SOLID, source SOLID, timing INFERRED): blit_swapchain_to_hwnd read a chain back through the APP's
+device: SetMultithreadProtected(TRUE) on the app's device from the worker, Enter, CopyResource into a staging texture and Map,
+all on the app's immediate context. DXVK decides per call whether to take the context lock, so an app call begun while the
+device was unprotected kept running unlocked while the worker emitted into the same context: two threads in EmitCs, a null
+CS chunk.
+
+Windows: DWM composes a chain from the chain's surface on DWM's OWN device. It never uses the application's device or
+immediate context and never changes its multithread protection (GetMultithreadProtected stays what the app set).
+
+Fix (same structure):
+1. Inside the app's Present (dcomp_register_external runs at the top of DXGI's PresentBase on the presenting thread, where
+   the app already expects work on its own context): the back buffer about to be presented is copied on the GPU
+   (CopyResource) into a bridge-owned shared texture (D3D11_RESOURCE_MISC_SHARED | SHARED_NTHANDLE), then
+   ID3D11DeviceContext4::Signal of a bridge-owned ID3D11Fence. No Map, no readback, no lock change on the app's thread.
+2. The blit worker opens those textures (OpenSharedResource1) on the bridge's OWN D3D11 device (one per adapter, created and
+   used by the worker only) and does the staging copy, Map and readback there, once the fence shows the copy finished. It
+   never calls the app's context and never touches its protection.
+3. Three slots per chain: the newest frame the GPU has finished is kept for the worker, the worker's slot is never written,
+   and of the frames still queued on the GPU the older one is left to finish. Neither side ever waits for the other; every
+   Present is copied, so the last frame is always shown. (Two slots starved: an app running ahead of the GPU kept every
+   slot queued; lab probe, 0 reads.)
+4. Chains with no Present when they switch to the copy (patch-150 direct chains that go below when children appear,
+   Lightroom): such a chain is copied on every Present while its window has child windows (GetWindow GW_CHILD, followed every
+   ~100 ms), so the frame on screen is already in a slot. A direct chain of a window without children is never copied.
+   D3D12 chains are unchanged (they already use a bridge-owned queue, never an app context).
+The pixel delivery code is unchanged (moved into neutron_take_mapped()). CreateFence is called with flags 0
+(D3D11_FENCE_FLAG_NONE is 0 in the Windows SDK; Wine's d3d11_3.idl has 0x1).
+Lab-only diagnostic: NEUTRON_DCOMP_PRESENT_TIMES=1 logs one QPC timestamp per Present (inert unless set).
+
+Not covered / cost: a direct chain whose window gets its FIRST child and goes below without presenting again shows from its
+next Present (logged "has no bridge copy yet"). Each copied chain holds 3 shared textures of its back-buffer size in video
+memory plus a staging texture; every copied Present adds one GPU copy and one extra submission (Signal flushes). Each process
+that copies gets one extra D3D11 device. Multisampled back buffers are not copied (they were not before either).
+
+Kill switch: NEUTRON_DCOMP_OWN_DEVICE=0 (238 behavior: read back through the app's context). Logs: "neutron-gateresolved:
+NEUTRON_DCOMP_OWN_DEVICE", "neutron-own-device: bridge device|slots|first read|totals copies= reads= notready=".
+
+Lab evidence (runtime 11.10-238dc2 = 238 + this dcomp x64/i386; owner's game ran from 3:46 PM, timing numbers INFERRED-under-load):
+- Probe mtrace.exe (each round a new D3D11 device that never touches ID3D10Multithread, composition chain via DComp, context
+  work + Present), clean runs after the owner's game ended, n=2 per arm, same build, kill-switch A/B:
+  own, 40 rounds x 0.5 s heavy ExecuteCommandList frames: GetMultithreadProtected 0 before and after the round 80/80, first
+  bridge read 80/80 chains, 0 failures, 0 crashes. Kill switch: 0 -> 1 in 80/80 (the old flip).
+  own, 10 rounds x 1.5 s bursts: 0 -> 0 20/20, read 20/20. Kill switch: 0 -> 1 20/20.
+  App throughput (frames): heavy 2349/2342 own vs 1981/1896 kill; bursts 9653/9603 own vs 8535/8492 kill (the old Map on the
+  app's context stalled the app).
+- probe/ftest.exe: fence Signal/GetCompletedValue and a shared NT texture written on device A, read on device B = exact pixel.
+- CapCut 9.7 second starts (base = PgI-capcut first-started on 237, as cc238): 10/10 clean, 0 dumps, every copied chain read
+  (4-5 per start), 0 failures. (238: 1 crash in ~37; 10 clean starts do not measure that rate -- the fix rests on the
+  mechanism + probe.) BAR1 after start 115-123 MiB (238: 112-119).
+- Regression look vs 238 shipped (screenshots): Photoshop 2026 New Document canvas + panels, Premiere 2026 nv49 timeline +
+  Program monitor, Lightroom Classic Library + Develop, Illustrator 2026 Home: identical; 0 seh. Premiere's playback chain is
+  D3D12 and not copied; 20 s playback, n=2 per arm (clean): 30.0 fps both, median 34.5/34.6 ms vs 33.8/34.2 ms (kill switch),
+  p99 38.0/38.0 vs 38.6/38.4 ms, 0 intervals > 50 ms.
+
+---
+--- a/dlls/dcomp/device.c	2026-12-01 18:52:08.925558531 -0500
++++ b/dlls/dcomp/device.c	2026-12-01 18:52:08.925591444 -0500
+@@ -32,6 +32,7 @@
+ #include "objbase.h"
+ #include "dxgi.h"
+ #include "d3d11.h"
++#include "d3d11_4.h"
+ #include "dxgi1_4.h"
+ #include "d3d12.h"
+ #include "dcomp.h"
+@@ -141,6 +142,9 @@
+                          * sit over it (neutron_children_over_chain) */
+     BOOL   fallback; /* NEUTRON commit-rehome: registered by dcomp_register_external's null-hwnd fallback (a
+                       * composition chain that presented before any commit named its window) */
++    struct own_copy *own; /* NEUTRON dcomp-own-device: the bridge's copy of this chain's frames (see own_copy) */
++    BOOL   own_children; /* NEUTRON dcomp-own-device: a direct chain's window has child windows, so it may go below */
++    BOOL   own_reread;   /* NEUTRON dcomp-own-device: copy the frame on screen again (switched to the copy) */
+ };
+ 
+ /* NEUTRON children-over-chain (2026-11-07): winewayland marks a window __wine_dcomp_below while visible child
+@@ -1039,6 +1043,558 @@
+     return v;
+ }
+ 
++/* NEUTRON dcomp-own-device (2026-12-01). CapCut 9.7 on 11.10-238 crashed once in about 37 starts: an access violation
++ * in d3d11.dll (D3D11CommonContext::CopyImage) on this bridge's blit thread. The bridge read a chain's frame back
++ * through the APP's device and immediate context: it called SetMultithreadProtected(TRUE) on the app's device from
++ * its worker, Enter, CopyResource into a staging texture and Map, all on the app's immediate context. DXVK decides per
++ * call whether to take the context lock, so a call the app's thread had begun unprotected kept running unlocked while
++ * the worker emitted into the same context: two threads in EmitCs, a null CS chunk (cc238, dump + source).
++ *
++ * Windows: DWM composes a chain from the chain's surface on DWM's own device, in its own process. It never uses the
++ * application's device or immediate context and never changes the application's multithread protection
++ * (GetMultithreadProtected stays what the app set). We do the same within the process:
++ *  - inside the app's Present (dcomp_register_external runs at the top of DXGI's PresentBase, on the presenting
++ *    thread, where the app already expects work on its own context), the back buffer about to be presented is
++ *    copied on the GPU into one of two bridge-owned shared textures (D3D11_RESOURCE_MISC_SHARED_NTHANDLE), followed
++ *    by ID3D11DeviceContext4::Signal of a bridge-owned fence. No readback and no Map on the app's thread;
++ *  - the blit worker opens those textures on the bridge's OWN D3D11 device (one per adapter, used by the worker only)
++ *    and does the staging copy, Map and readback on that device's immediate context, once the fence shows the copy
++ *    has finished. The app's device protection is never touched; the worker never calls the app's context.
++ * Three slots (own_copy_on_present): the newest frame the GPU has finished is kept for the worker, the worker's slot is
++ * never written, and of the frames still queued on the GPU the older one is left to finish, so neither side ever waits
++ * for the other and the frame shown follows the app at the GPU's pace (DWM likewise shows a frame once it is done).
++ * A chain the bridge copies only while children sit over it (patch 150's direct chains, Lightroom) can switch to the
++ * copy without a Present; such a chain is therefore copied on every Present while its window has child windows, so
++ * the frame on screen is already in a slot when the switch comes. A direct chain of a window without children is
++ * never copied (no cost for games and other plain DXVK windows). D3D12 chains keep their own readback (a bridge-owned
++ * queue; it never used an app context). Not covered: a direct chain whose window gets its first child and goes
++ * below without presenting again is copied from its next Present (logged once per chain).
++ * Kill switch NEUTRON_DCOMP_OWN_DEVICE=0 (read back through the app's context again, as 238 did). */
++static BOOL neutron_dcomp_own_device(void)
++{
++    static int gate = -1;
++
++    if (gate < 0)
++    {
++        char b[8];
++        gate = (GetEnvironmentVariableA("NEUTRON_DCOMP_OWN_DEVICE", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        ERR("neutron-gateresolved: NEUTRON_DCOMP_OWN_DEVICE = %d\n", gate);
++    }
++    return gate;
++}
++
++#define NEUTRON_OWN_SLOTS 3
++struct own_copy
++{
++    LONG ref;
++    CRITICAL_SECTION cs;        /* guards the app-side fields; held only for bookkeeping, never across GPU work */
++    /* app side: (re)made on the app's presenting thread, on the app's device */
++    ID3D11Device *app_device;
++    IDXGIAdapter *adapter;      /* the app device's adapter: the bridge device is made on the same one */
++    ID3D11Fence *fence;         /* signalled on the app's context after each copy */
++    ID3D11Texture2D *slot[NEUTRON_OWN_SLOTS]; /* shared textures the frames are copied into */
++    HANDLE handle[NEUTRON_OWN_SLOTS]; /* their NT shared handles */
++    UINT64 slot_value[NEUTRON_OWN_SLOTS]; /* fence value that completes the latest copy into slot[i] (0 = none) */
++    LONG slot_seq[NEUTRON_OWN_SLOTS]; /* seq of the frame last copied into slot[i] */
++    UINT64 next_value;
++    D3D11_TEXTURE2D_DESC desc;  /* back buffer size/format the slots were made for */
++    LONG epoch;                 /* bumped whenever slot[] is remade */
++    int latest, busy;           /* slot written last / slot the worker is reading; -1 none */
++    LONG seq;                   /* bumped per committed copy */
++    BOOL not_d3d11;             /* the chain has no ID3D11Texture2D buffers (D3D12) */
++    /* worker side: only the blit worker touches these */
++    LONG w_epoch;
++    ID3D11Texture2D *w_slot[NEUTRON_OWN_SLOTS]; /* slot[] opened on the bridge device */
++    ID3D11Texture2D *w_staging;
++    D3D11_TEXTURE2D_DESC w_staging_desc;
++    LONG w_seq;                 /* seq of the frame last read */
++    BOOL w_logged_first, w_logged_none;
++};
++
++static LONG own_stat_copies, own_stat_reads, own_stat_notready;
++
++static struct own_copy *own_copy_create(void)
++{
++    struct own_copy *oc = calloc(1, sizeof(*oc));
++
++    if (!oc) return NULL;
++    oc->ref = 1;
++    InitializeCriticalSection(&oc->cs);
++    oc->latest = oc->busy = -1;
++    return oc;
++}
++
++static void own_copy_drop_slots(struct own_copy *oc)
++{
++    int i;
++
++    for (i = 0; i < NEUTRON_OWN_SLOTS; i++)
++    {
++        if (oc->slot[i]) ID3D11Texture2D_Release(oc->slot[i]);
++        if (oc->handle[i]) CloseHandle(oc->handle[i]);
++        oc->slot[i] = NULL;
++        oc->handle[i] = NULL;
++        oc->slot_value[i] = 0;
++        oc->slot_seq[i] = 0;
++    }
++    oc->latest = oc->busy = -1;
++}
++
++static void own_copy_release(struct own_copy *oc)
++{
++    int i;
++
++    if (!oc || InterlockedDecrement(&oc->ref)) return;
++    own_copy_drop_slots(oc);
++    for (i = 0; i < NEUTRON_OWN_SLOTS; i++) if (oc->w_slot[i]) ID3D11Texture2D_Release(oc->w_slot[i]);
++    if (oc->w_staging) ID3D11Texture2D_Release(oc->w_staging);
++    if (oc->fence) ID3D11Fence_Release(oc->fence);
++    if (oc->adapter) IDXGIAdapter_Release(oc->adapter);
++    if (oc->app_device) ID3D11Device_Release(oc->app_device);
++    DeleteCriticalSection(&oc->cs);
++    free(oc);
++}
++
++/* Called with presentations_cs held, for the presentation a Present just marked: the copy state to fill on this
++ * Present (a reference), or NULL when the bridge does not copy this chain. */
++static struct own_copy *own_copy_for_present(struct presentation *p)
++{
++    struct own_copy *oc;
++
++    if (!neutron_dcomp_own_device()) return NULL;
++    if (p->no_blit && !(p->hwnd_direct && p->own_children)) return NULL;
++    if (!(oc = p->own))
++    {
++        if (!(oc = own_copy_create())) return NULL;
++        InterlockedExchangePointer((void **)&p->own, oc);
++    }
++    InterlockedIncrement(&oc->ref);
++    return oc;
++}
++
++/* App's presenting thread, oc->cs held: (re)make the two shared slots (and, for a new device, the fence) for a back
++ * buffer of this size and format. FALSE: this device/size/format cannot be copied (logged; not retried until it
++ * changes). */
++static BOOL own_copy_rebuild(struct own_copy *oc, ID3D11Device *dev, const D3D11_TEXTURE2D_DESC *bd)
++{
++    static LONG nlog;
++    D3D11_TEXTURE2D_DESC d = *bd;
++    const char *what = NULL;
++    HRESULT hr = S_OK;
++    int i;
++
++    own_copy_drop_slots(oc);
++    if (oc->app_device != dev)
++    {
++        ID3D11Device5 *dev5 = NULL;
++        IDXGIDevice *xd = NULL;
++
++        if (oc->fence) ID3D11Fence_Release(oc->fence);
++        if (oc->adapter) IDXGIAdapter_Release(oc->adapter);
++        if (oc->app_device) ID3D11Device_Release(oc->app_device);
++        oc->fence = NULL; oc->adapter = NULL; oc->next_value = 0;
++        ID3D11Device_AddRef(oc->app_device = dev);
++        if (FAILED(hr = ID3D11Device_QueryInterface(dev, &IID_ID3D11Device5, (void **)&dev5)))
++            what = "QI ID3D11Device5";
++        /* flags 0 = D3D11_FENCE_FLAG_NONE in the Windows SDK (Wine's d3d11_3.idl says 0x1) */
++        else if (FAILED(hr = ID3D11Device5_CreateFence(dev5, 0, 0, &IID_ID3D11Fence, (void **)&oc->fence)))
++            what = "CreateFence";
++        else if (FAILED(hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd))
++                || FAILED(hr = IDXGIDevice_GetAdapter(xd, &oc->adapter)))
++            what = "GetAdapter";
++        if (dev5) ID3D11Device5_Release(dev5);
++        if (xd) IDXGIDevice_Release(xd);
++    }
++    oc->desc = *bd;
++    oc->epoch++;
++    if (!what && (!oc->fence || !oc->adapter)) what = "device setup";
++    d.MipLevels = 1;
++    d.ArraySize = 1;
++    d.SampleDesc.Count = 1;
++    d.SampleDesc.Quality = 0;
++    d.Usage = D3D11_USAGE_DEFAULT;
++    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++    d.CPUAccessFlags = 0;
++    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++    for (i = 0; !what && i < NEUTRON_OWN_SLOTS; i++)
++    {
++        IDXGIResource1 *res = NULL;
++
++        if (FAILED(hr = ID3D11Device_CreateTexture2D(dev, &d, NULL, &oc->slot[i])))
++            what = "CreateTexture2D(shared)";
++        else if (FAILED(hr = ID3D11Texture2D_QueryInterface(oc->slot[i], &IID_IDXGIResource1, (void **)&res))
++                || FAILED(hr = IDXGIResource1_CreateSharedHandle(res, NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
++                                                                 NULL, &oc->handle[i])))
++            what = "CreateSharedHandle";
++        if (res) IDXGIResource1_Release(res);
++    }
++    if (what)
++    {
++        own_copy_drop_slots(oc);
++        if (InterlockedIncrement(&nlog) <= 32)
++            ERR("neutron-own-device: device %p %ux%u format %u: %s failed hr %#lx -> this chain is not copied\n",
++                dev, bd->Width, bd->Height, bd->Format, what, hr);
++        return FALSE;
++    }
++    if (InterlockedIncrement(&nlog) <= 64)
++        ERR("neutron-own-device: slots %ux%u format %u made on device %p (epoch %ld, thread %04lx)\n",
++            bd->Width, bd->Height, bd->Format, dev, oc->epoch, GetCurrentThreadId());
++    return TRUE;
++}
++
++/* oc->cs held: the slot holding the newest copy the GPU has finished (the fence passed its value), or -1. */
++static int own_copy_newest_done(struct own_copy *oc)
++{
++    UINT64 done;
++    int i, r = -1;
++
++    if (!oc->fence) return -1;
++    done = ID3D11Fence_GetCompletedValue(oc->fence);
++    for (i = 0; i < NEUTRON_OWN_SLOTS; i++)
++        if (oc->slot[i] && oc->slot_value[i] && oc->slot_value[i] <= done
++                && (r < 0 || oc->slot_value[i] > oc->slot_value[r]))
++            r = i;
++    return r;
++}
++
++/* The app's presenting thread, inside its Present, before DXGI presents: copy the back buffer about to be presented
++ * into a free slot on the app's own immediate context and signal the fence. Releases the reference. */
++static void own_copy_on_present(struct own_copy *oc, IUnknown *content)
++{
++    IDXGISwapChain *sc = NULL;
++    ID3D11Texture2D *bb = NULL, *dst = NULL;
++    ID3D11Device *dev = NULL;
++    ID3D11DeviceContext *ctx = NULL;
++    ID3D11DeviceContext4 *ctx4 = NULL;
++    ID3D11Fence *fence = NULL;
++    D3D11_TEXTURE2D_DESC bd;
++    UINT64 value = 0;
++    HRESULT hr;
++    int w;
++
++    if (!oc) return;
++    if (oc->not_d3d11 || !content || FAILED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain, (void **)&sc)))
++        goto done;
++    if (FAILED(hr = IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&bb)))
++    {
++        if (hr == E_NOINTERFACE) oc->not_d3d11 = TRUE; /* D3D12: neutron_d3d12_readback, unchanged */
++        goto done;
++    }
++    ID3D11Texture2D_GetDevice(bb, &dev);
++    ID3D11Texture2D_GetDesc(bb, &bd);
++    if (!dev || bd.SampleDesc.Count != 1) goto done; /* the 238 readback could not copy multisampled buffers either */
++    ID3D11Device_GetImmediateContext(dev, &ctx);
++    if (!ctx || FAILED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext4, (void **)&ctx4))) goto done;
++
++    EnterCriticalSection(&oc->cs);
++    if (oc->app_device != dev || oc->desc.Width != bd.Width || oc->desc.Height != bd.Height || oc->desc.Format != bd.Format)
++        own_copy_rebuild(oc, dev, &bd);
++    if (oc->slot[NEUTRON_OWN_SLOTS - 1])
++    {
++        /* Never overwrite the newest frame the GPU has finished (while the app runs ahead of the GPU it is the one
++         * the worker can read) nor the slot the worker reads. Of the others, take a finished or unused one; when all
++         * are still queued on the GPU, overwrite the newest of them, so the older one completes and the frame the
++         * worker shows keeps moving at the GPU's pace. Every Present is copied: the last one is always shown. */
++        int r = own_copy_newest_done(oc), i;
++        UINT64 done = ID3D11Fence_GetCompletedValue(oc->fence);
++
++        w = -1;
++        for (i = 0; i < NEUTRON_OWN_SLOTS; i++)
++            if (i != r && i != oc->busy && oc->slot_value[i] <= done
++                    && (w < 0 || oc->slot_value[i] < oc->slot_value[w]))
++                w = i;
++        for (i = 0; w < 0 && i < NEUTRON_OWN_SLOTS; i++)
++            if (i != r && i != oc->busy) w = i;
++        for (i = 0; i < NEUTRON_OWN_SLOTS; i++)
++            if (i != r && i != oc->busy && oc->slot_value[i] > done && oc->slot_value[w] > done
++                    && oc->slot_value[i] > oc->slot_value[w])
++                w = i;
++        value = ++oc->next_value;
++        oc->slot_value[w] = value; /* the worker reads slot w only once the fence reaches this value */
++        oc->slot_seq[w] = ++oc->seq;
++        oc->latest = w;
++        ID3D11Texture2D_AddRef(dst = oc->slot[w]);
++        ID3D11Fence_AddRef(fence = oc->fence);
++    }
++    LeaveCriticalSection(&oc->cs);
++
++    if (dst)
++    {
++        ID3D11DeviceContext4_CopyResource(ctx4, (ID3D11Resource *)dst, (ID3D11Resource *)bb);
++        ID3D11DeviceContext4_Signal(ctx4, fence, value);
++        InterlockedIncrement(&own_stat_copies);
++        ID3D11Texture2D_Release(dst);
++        ID3D11Fence_Release(fence);
++    }
++done:
++    if (ctx4) ID3D11DeviceContext4_Release(ctx4);
++    if (ctx) ID3D11DeviceContext_Release(ctx);
++    if (dev) ID3D11Device_Release(dev);
++    if (bb) ID3D11Texture2D_Release(bb);
++    if (sc) IDXGISwapChain_Release(sc);
++    own_copy_release(oc);
++}
++
++/* The bridge's own D3D11 devices, one per adapter; made and used by the blit worker only. */
++typedef HRESULT (WINAPI *neutron_pfn_d3d11_create_device)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
++        const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
++static struct bridge_device
++{
++    LUID luid;
++    ID3D11Device1 *dev;
++    ID3D11DeviceContext *ctx;
++} bridge_devices[4];
++static unsigned int bridge_ndevices;
++
++static struct bridge_device *own_bridge_device(IDXGIAdapter *adapter)
++{
++    static neutron_pfn_d3d11_create_device create;
++    static BOOL failed_logged;
++    struct bridge_device *b;
++    DXGI_ADAPTER_DESC ad;
++    ID3D11Device *dev = NULL;
++    ID3D11DeviceContext *ctx = NULL;
++    D3D_FEATURE_LEVEL fl = 0;
++    HRESULT hr = E_FAIL;
++    unsigned int i;
++
++    if (!adapter || FAILED(IDXGIAdapter_GetDesc(adapter, &ad))) return NULL;
++    for (i = 0; i < bridge_ndevices; i++)
++        if (!memcmp(&bridge_devices[i].luid, &ad.AdapterLuid, sizeof(LUID))) return &bridge_devices[i];
++    if (bridge_ndevices == ARRAY_SIZE(bridge_devices)) return NULL;
++    if (!create)
++    {
++        HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
++        if (!d3d11) d3d11 = LoadLibraryW(L"d3d11.dll");
++        if (d3d11) create = (neutron_pfn_d3d11_create_device)GetProcAddress(d3d11, "D3D11CreateDevice");
++    }
++    if (create) hr = create(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
++    b = &bridge_devices[bridge_ndevices];
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = ID3D11Device_QueryInterface(dev, &IID_ID3D11Device1, (void **)&b->dev)))
++    {
++        b->luid = ad.AdapterLuid;
++        b->ctx = ctx;
++        ID3D11Device_Release(dev);
++        bridge_ndevices++;
++        ERR("neutron-own-device: bridge device %p (feature level %#x) on adapter %s, worker thread %04lx\n",
++            b->dev, fl, debugstr_w(ad.Description), GetCurrentThreadId());
++        return b;
++    }
++    if (ctx) ID3D11DeviceContext_Release(ctx);
++    if (dev) ID3D11Device_Release(dev);
++    if (!failed_logged)
++    {
++        failed_logged = TRUE;
++        ERR("neutron-own-device: no bridge device (D3D11CreateDevice %p hr %#lx) -> chains are not copied\n", create, hr);
++    }
++    return NULL;
++}
++
++/* Blit worker: map the newest finished copy, read on the bridge's own device (reread: also when it was read before).
++ * TRUE: *map is mapped from *out_staging (Unmap it on *out_ctx). FALSE: nothing new has finished on the GPU yet (the
++ * next tick retries while a newer copy is unread). */
++static BOOL own_copy_read(struct own_copy *oc, BOOL reread, ID3D11DeviceContext **out_ctx, ID3D11Texture2D **out_staging,
++                          D3D11_TEXTURE2D_DESC *out_desc, D3D11_MAPPED_SUBRESOURCE *map)
++{
++    static LONG nlog;
++    struct bridge_device *b;
++    IDXGIAdapter *adapter = NULL;
++    D3D11_TEXTURE2D_DESC sd;
++    HANDLE dup = NULL;
++    LONG epoch, seq;
++    HRESULT hr;
++    int s;
++
++    EnterCriticalSection(&oc->cs);
++    if (oc->adapter) IDXGIAdapter_AddRef(adapter = oc->adapter);
++    LeaveCriticalSection(&oc->cs);
++    if (!adapter) return FALSE;
++    b = own_bridge_device(adapter); /* outside oc->cs: the first call makes a device */
++    IDXGIAdapter_Release(adapter);
++    if (!b) return FALSE;
++
++    EnterCriticalSection(&oc->cs);
++    /* the newest finished frame; nothing to do when it is the one already read (newer copies still on the GPU) */
++    if ((s = own_copy_newest_done(oc)) < 0 || (!reread && oc->slot_seq[s] == oc->w_seq))
++    {
++        BOOL newer = oc->seq != oc->w_seq;
++        LeaveCriticalSection(&oc->cs);
++        if (newer) InterlockedIncrement(&own_stat_notready);
++        return FALSE;
++    }
++    epoch = oc->epoch;
++    seq = oc->slot_seq[s];
++    if (oc->w_epoch != epoch)
++    {
++        int i;
++        for (i = 0; i < NEUTRON_OWN_SLOTS; i++) if (oc->w_slot[i]) { ID3D11Texture2D_Release(oc->w_slot[i]); oc->w_slot[i] = NULL; }
++        oc->w_epoch = epoch;
++    }
++    if (!oc->w_slot[s] && !DuplicateHandle(GetCurrentProcess(), oc->handle[s], GetCurrentProcess(), &dup, 0, FALSE,
++                                           DUPLICATE_SAME_ACCESS))
++        dup = NULL;
++    sd = oc->desc;
++    oc->busy = s; /* the app now writes the other slot */
++    LeaveCriticalSection(&oc->cs);
++
++    if (dup)
++    {
++        hr = ID3D11Device1_OpenSharedResource1(b->dev, dup, &IID_ID3D11Texture2D, (void **)&oc->w_slot[s]);
++        CloseHandle(dup);
++        if (FAILED(hr))
++        {
++            oc->w_slot[s] = NULL;
++            if (InterlockedIncrement(&nlog) <= 16)
++                ERR("neutron-own-device: OpenSharedResource1 on the bridge device failed hr %#lx\n", hr);
++        }
++    }
++    hr = E_FAIL;
++    if (oc->w_slot[s])
++    {
++        sd.MipLevels = 1;
++        sd.ArraySize = 1;
++        sd.SampleDesc.Count = 1;
++        sd.SampleDesc.Quality = 0;
++        sd.Usage = D3D11_USAGE_STAGING;
++        sd.BindFlags = 0;
++        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        sd.MiscFlags = 0;
++        if (oc->w_staging && (oc->w_staging_desc.Width != sd.Width || oc->w_staging_desc.Height != sd.Height
++                || oc->w_staging_desc.Format != sd.Format))
++        {
++            ID3D11Texture2D_Release(oc->w_staging);
++            oc->w_staging = NULL;
++        }
++        if (!oc->w_staging && FAILED(hr = ID3D11Device1_CreateTexture2D(b->dev, &sd, NULL, &oc->w_staging)))
++            oc->w_staging = NULL;
++        else oc->w_staging_desc = sd;
++        if (oc->w_staging)
++        {
++            ID3D11DeviceContext_CopyResource(b->ctx, (ID3D11Resource *)oc->w_staging, (ID3D11Resource *)oc->w_slot[s]);
++            hr = ID3D11DeviceContext_Map(b->ctx, (ID3D11Resource *)oc->w_staging, 0, D3D11_MAP_READ, 0, map);
++        }
++    }
++    /* Map returned: the bridge device's copy out of slot s has finished */
++    EnterCriticalSection(&oc->cs);
++    if (oc->epoch == epoch && oc->busy == s) oc->busy = -1;
++    LeaveCriticalSection(&oc->cs);
++    if (FAILED(hr))
++    {
++        if (InterlockedIncrement(&nlog) <= 16) ERR("neutron-own-device: readback on the bridge device failed hr %#lx\n", hr);
++        return FALSE;
++    }
++    oc->w_seq = seq;
++    InterlockedIncrement(&own_stat_reads);
++    if (!oc->w_logged_first)
++    {
++        oc->w_logged_first = TRUE;
++        if (InterlockedIncrement(&nlog) <= 64)
++            ERR("neutron-own-device: first read %ux%u (slot %d, seq %ld) on the bridge device, worker thread %04lx\n",
++                sd.Width, sd.Height, s, seq, GetCurrentThreadId());
++    }
++    *out_ctx = b->ctx;
++    *out_staging = oc->w_staging;
++    *out_desc = sd;
++    return TRUE;
++}
++
++/* Hand a mapped frame on: straight into the cross-process shared pixel buffer (direct publish), or into a packed
++ * malloc'd copy for the publish / GDI paths below. Returns have_pixels. (Was inline in blit_swapchain_to_hwnd.) */
++static BOOL neutron_take_mapped(struct presentation *p, IDXGISwapChain *swapchain, HWND hwnd, const D3D11_TEXTURE2D_DESC *pdesc,
++                                const D3D11_MAPPED_SUBRESOURCE *pmap, struct neutron_px_shbuf *direct_sh, int min_dd,
++                                BOOL *direct_used, void **packed_out)
++{
++    D3D11_TEXTURE2D_DESC desc = *pdesc;
++    D3D11_MAPPED_SUBRESOURCE map = *pmap;
++    BOOL have_pixels = FALSE;
++    void *packed;
++    UINT y;
++
++    if (direct_sh && desc.Width <= NEUTRON_PX_MAXW
++            && desc.Height <= NEUTRON_PX_MAXH)
++    {
++        *direct_used = TRUE;
++        /* Sample the mapped texture, and only copy if the frame is
++         * real -- a blank flip-rotation must leave the last good
++         * frame alone, and now costs nothing but the sampling. */
++        volatile BOOL copy_ok = TRUE;
++        volatile int dd = 0;
++        __TRY
++        {
++            dd = neutron_px_variation(map.pData, map.RowPitch,
++                                      desc.Width, desc.Height);
++            if (dd >= min_dd)
++            {
++                BYTE *slot = (BYTE *)direct_sh->pixels
++                        + (direct_sh->active ? 0 : NEUTRON_PX_SLOT);
++                UINT yy;
++                for (yy = 0; yy < desc.Height; yy++)
++                    memcpy(slot + (SIZE_T)yy * desc.Width * 4,
++                           (BYTE *)map.pData + (SIZE_T)yy * map.RowPitch,
++                           (SIZE_T)desc.Width * 4);
++            }
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            static LONG raced_d;
++            LONG rn = InterlockedIncrement(&raced_d);
++            if (rn == 1 || !(rn % 240))
++                ERR("neutron dcomp: direct readback faulted (n=%ld), not publishing\n", rn);
++            copy_ok = FALSE;
++        }
++        __ENDTRY
++        if (copy_ok && dd >= min_dd)
++        {
++            direct_sh->width = desc.Width;
++            direct_sh->height = desc.Height;
++            /* Publish the slot BEFORE the seq bump: the consumer
++             * keys "is there a new frame" off seq, so it must never
++             * see a new seq pointing at the slot still being written. */
++            InterlockedExchange(&direct_sh->active, direct_sh->active ? 0 : 1);
++            InterlockedIncrement(&direct_sh->seq);
++            if (!p->t_first_deliver)
++            {
++                p->t_first_deliver = TRUE;
++                ERR("neutron-time: sc=%p host=%p FIRST-DELIVER(direct) tick=%llu dd=%d\n",
++                    swapchain, hwnd, GetTickCount64(), dd);
++            }
++        }
++        have_pixels = copy_ok;
++    }
++    else if ((*packed_out = packed = malloc((SIZE_T)desc.Width * 4 * desc.Height)))
++    {
++        /* volatile: its post-__TRY value must survive a fault */
++        volatile BOOL copy_ok = TRUE;
++        __TRY
++        {
++            /* TEST-ONLY fault injection (NEUTRON_BLIT_FAULT_INJECT=1):
++             * force a read fault inside the guarded copy region to
++             * prove the fault path releases the device lock (round-33
++             * offline validation). Inert unless the env var is set. */
++            {
++                static int inj = -1;
++                if (inj < 0) { char b[8]; inj = (GetEnvironmentVariableA("NEUTRON_BLIT_FAULT_INJECT", b, sizeof(b)) && b[0]=='1') ? 1 : 0; }
++                if (inj) { volatile const char *bad = (const char *)(ULONG_PTR)16; (void)*bad; }
++            }
++            for (y = 0; y < desc.Height; y++)
++                memcpy((BYTE *)packed + (SIZE_T)y * desc.Width * 4,
++                       (BYTE *)map.pData + (SIZE_T)y * map.RowPitch,
++                       (SIZE_T)desc.Width * 4);
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            static LONG raced_n;
++            LONG rn = InterlockedIncrement(&raced_n);
++            if (rn == 1 || !(rn % 240))
++                ERR("neutron dcomp: readback copy faulted (n=%ld), dropping frame (no lock held in guard)\n", rn);
++            copy_ok = FALSE;
++        }
++        __ENDTRY
++        have_pixels = copy_ok;
++    }
++    return have_pixels;
++}
++
+ static void blit_swapchain_to_hwnd(struct presentation *p)
+ {
+     /* NEUTRON DIAG: log entry once per (hwnd,cross_proc) — proves whether blit is
+@@ -1068,7 +1624,6 @@
+     void *packed = NULL;
+     HDC hdc;
+     RECT rc;
+-    UINT y;
+     HRESULT hr;
+     static LONG diag_n;
+     LONG n;
+@@ -1081,6 +1636,9 @@
+     BOOL direct_used = FALSE;
+     struct neutron_px_shbuf *direct_sh = NULL;
+     int min_dd = 2; /* NEUTRON uniform-frames: 0 = deliver flat frames too (read from the presented buffer) */
++    BOOL own_mode = neutron_dcomp_own_device(); /* NEUTRON dcomp-own-device */
++    ID3D11DeviceContext *own_ctx = NULL;        /* the bridge device's context (not ref-held) */
++    UINT index = 0;
+ 
+     n = InterlockedIncrement(&diag_n);
+     diag = (n % 120 == 1);
+@@ -1110,6 +1668,8 @@
+          * = the lag.) Skip the readback for any window that did NOT Present since our last
+          * blit. InterlockedExchange reads AND consumes the flag. */
+         BOOL do_blit = InterlockedExchange(&p->pending_blit, FALSE);
++        /* NEUTRON dcomp-own-device: a copy committed after the flag was consumed (or not finished last tick) */
++        if (own_mode && p->own && p->own->seq != p->own->w_seq) do_blit = TRUE;
+         /* stats: total/skip/blit, logged ~every 2s so we SEE the gate engage */
+         {
+             static LONG g_calls, g_skips, g_blits; static ULONGLONG g_t;
+@@ -1158,16 +1718,28 @@
+              * A FLIP_DISCARD chain has no such buffer: see neutron_presented_buffer. */
+             {
+                 DXGI_SWAP_CHAIN_DESC scd;
+-                UINT index = 0;
+                 if (SUCCEEDED(IDXGISwapChain_GetDesc(swapchain, &scd)))
+                 {
+                     index = neutron_presented_buffer(&scd);
+                     if ((index || scd.BufferCount <= 1) && neutron_uniform_frames()) min_dd = 0;
+                 }
+                 d3d_t0 = neutron_qpc_ms();
+-                hr = IDXGISwapChain_GetBuffer(swapchain, index, &IID_ID3D11Texture2D, (void **)&backbuffer);
+             }
+-            if (FAILED(hr))
++            /* NEUTRON dcomp-own-device: the newest frame the app's Present copied, read on the bridge's own device.
++             * When its copy has not finished on the GPU yet, nothing is read now; its seq stays unread and the next
++             * tick reads it. */
++            if (own_mode && p->own && p->own->seq)
++            {
++                BOOL reread = p->own_reread;
++
++                p->own_reread = FALSE;
++                if (own_copy_read(p->own, reread, &own_ctx, &staging, &desc, &map))
++                {
++                    have_pixels = neutron_take_mapped(p, swapchain, hwnd, &desc, &map, direct_sh, min_dd, &direct_used, &packed);
++                    ID3D11DeviceContext_Unmap(own_ctx, (ID3D11Resource *)staging, 0);
++                }
++            }
++            else if (FAILED(hr = IDXGISwapChain_GetBuffer(swapchain, index, &IID_ID3D11Texture2D, (void **)&backbuffer)))
+             {
+                 /* Neutron#58: a D3D12 chain has ID3D12Resource buffers (see neutron_d3d12_readback) */
+                 if (hr == E_NOINTERFACE && !p->cross_proc && neutron_d3d12_copy()
+@@ -1175,6 +1747,19 @@
+                     have_pixels = TRUE;
+                 else if (diag) ERR("diag: GetBuffer failed hr %#lx\n", hr);
+             }
++            else if (own_mode)
++            {
++                /* a D3D11 chain with no copy yet: the bridge started copying it after its last Present (a direct
++                 * chain that went below before presenting again) -> shown from its next Present */
++                static LONG nnone;
++                if (!p->own || !p->own->w_logged_none)
++                {
++                    if (p->own) p->own->w_logged_none = TRUE;
++                    if (InterlockedIncrement(&nnone) <= 32)
++                        ERR("neutron-own-device: hwnd %p swapchain %p has no bridge copy yet; shown from its next Present\n",
++                            hwnd, swapchain);
++                }
++            }
+             else
+             {
+                 ID3D11Texture2D_GetDevice(backbuffer, &d3d_device);
+@@ -1220,88 +1805,8 @@
+                         }
+                         else
+                         {
+-                            if (direct_sh && desc.Width <= NEUTRON_PX_MAXW
+-                                    && desc.Height <= NEUTRON_PX_MAXH)
+-                            {
+-                                direct_used = TRUE;
+-                                /* Sample the mapped texture, and only copy if the frame is
+-                                 * real -- a blank flip-rotation must leave the last good
+-                                 * frame alone, and now costs nothing but the sampling. */
+-                                volatile BOOL copy_ok = TRUE;
+-                                volatile int dd = 0;
+-                                __TRY
+-                                {
+-                                    dd = neutron_px_variation(map.pData, map.RowPitch,
+-                                                              desc.Width, desc.Height);
+-                                    if (dd >= min_dd)
+-                                    {
+-                                        BYTE *slot = (BYTE *)direct_sh->pixels
+-                                                + (direct_sh->active ? 0 : NEUTRON_PX_SLOT);
+-                                        UINT yy;
+-                                        for (yy = 0; yy < desc.Height; yy++)
+-                                            memcpy(slot + (SIZE_T)yy * desc.Width * 4,
+-                                                   (BYTE *)map.pData + (SIZE_T)yy * map.RowPitch,
+-                                                   (SIZE_T)desc.Width * 4);
+-                                    }
+-                                }
+-                                __EXCEPT_PAGE_FAULT
+-                                {
+-                                    static LONG raced_d;
+-                                    LONG rn = InterlockedIncrement(&raced_d);
+-                                    if (rn == 1 || !(rn % 240))
+-                                        ERR("neutron dcomp: direct readback faulted (n=%ld), not publishing\n", rn);
+-                                    copy_ok = FALSE;
+-                                }
+-                                __ENDTRY
+-                                if (copy_ok && dd >= min_dd)
+-                                {
+-                                    direct_sh->width = desc.Width;
+-                                    direct_sh->height = desc.Height;
+-                                    /* Publish the slot BEFORE the seq bump: the consumer
+-                                     * keys "is there a new frame" off seq, so it must never
+-                                     * see a new seq pointing at the slot still being written. */
+-                                    InterlockedExchange(&direct_sh->active, direct_sh->active ? 0 : 1);
+-                                    InterlockedIncrement(&direct_sh->seq);
+-                                    if (!p->t_first_deliver)
+-                                    {
+-                                        p->t_first_deliver = TRUE;
+-                                        ERR("neutron-time: sc=%p host=%p FIRST-DELIVER(direct) tick=%llu dd=%d\n",
+-                                            swapchain, hwnd, GetTickCount64(), dd);
+-                                    }
+-                                }
+-                                have_pixels = copy_ok;
+-                            }
+-                            else if ((packed = malloc((SIZE_T)desc.Width * 4 * desc.Height)))
+-                            {
+-                                /* volatile: its post-__TRY value must survive a fault */
+-                                volatile BOOL copy_ok = TRUE;
+-                                __TRY
+-                                {
+-                                    /* TEST-ONLY fault injection (NEUTRON_BLIT_FAULT_INJECT=1):
+-                                     * force a read fault inside the guarded copy region to
+-                                     * prove the fault path releases the device lock (round-33
+-                                     * offline validation). Inert unless the env var is set. */
+-                                    {
+-                                        static int inj = -1;
+-                                        if (inj < 0) { char b[8]; inj = (GetEnvironmentVariableA("NEUTRON_BLIT_FAULT_INJECT", b, sizeof(b)) && b[0]=='1') ? 1 : 0; }
+-                                        if (inj) { volatile const char *bad = (const char *)(ULONG_PTR)16; (void)*bad; }
+-                                    }
+-                                    for (y = 0; y < desc.Height; y++)
+-                                        memcpy((BYTE *)packed + (SIZE_T)y * desc.Width * 4,
+-                                               (BYTE *)map.pData + (SIZE_T)y * map.RowPitch,
+-                                               (SIZE_T)desc.Width * 4);
+-                                }
+-                                __EXCEPT_PAGE_FAULT
+-                                {
+-                                    static LONG raced_n;
+-                                    LONG rn = InterlockedIncrement(&raced_n);
+-                                    if (rn == 1 || !(rn % 240))
+-                                        ERR("neutron dcomp: readback copy faulted (n=%ld), dropping frame (no lock held in guard)\n", rn);
+-                                    copy_ok = FALSE;
+-                                }
+-                                __ENDTRY
+-                                have_pixels = copy_ok;
+-                            }
++                            have_pixels = neutron_take_mapped(p, swapchain, hwnd, &desc, &map, direct_sh, min_dd,
++                                                              &direct_used, &packed);
+                             /* outside the guard: runs on both the normal and fault path */
+                             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+                         }
+@@ -1680,12 +2185,17 @@
+                 {
+                     BOOL below = neutron_chain_below(p->hwnd);
+ 
++                    /* NEUTRON dcomp-own-device: while the window has children its chain may go below without a
++                     * Present, so its Presents are copied (own_copy_for_present) */
++                    p->own_children = GetWindow(p->hwnd, GW_CHILD) != NULL;
++
+                     if (below == p->no_blit)
+                     {
+                         static unsigned int nlog;
+ 
+                         p->no_blit = !below;
+                         if (below) InterlockedExchange(&p->pending_blit, TRUE);
++                        if (below) p->own_reread = TRUE; /* NEUTRON dcomp-own-device */
+                         if (nlog++ < 64)
+                             ERR("neutron-children-copy: hwnd=%p swapchain=%p %s\n", p->hwnd, p->swapchain,
+                                 below ? "children over it: copied through the window's DC" : "no children over it: direct");
+@@ -1749,6 +2259,7 @@
+             {
+                 list_remove(&dp->entry);
+                 release_swapchain_async(dp->swapchain, dp->staging);
++                own_copy_release(dp->own);
+                 if (dp->px_view) UnmapViewOfFile(dp->px_view);
+                 if (dp->px_map) CloseHandle(dp->px_map);
+                 free(dp);
+@@ -1772,6 +2283,18 @@
+             if (nlive != reg_last || neutron_dcomp_diag_periodic())
+                 ERR("neutron-reg: %d live registrations\n", nlive);
+             reg_last = nlive;
++            /* NEUTRON dcomp-own-device: running totals, every 10 s while they move (at most 90 lines) */
++            {
++                static LONG last_copies = -1, nown;
++                static unsigned int nown_tick;
++                if (!(++nown_tick % 5) && own_stat_copies != last_copies && nown < 90)
++                {
++                    nown++;
++                    last_copies = own_stat_copies;
++                    ERR("neutron-own-device: totals copies=%ld reads=%ld notready=%ld\n",
++                        own_stat_copies, own_stat_reads, own_stat_notready);
++                }
++            }
+         }
+         /* NEUTRON round-34 ztree diag: dump the real win32 z-order every ~5s */
+         if (neutron_ztree_diag())
+@@ -1882,12 +2405,12 @@
+     return TRUE;
+ }
+ 
+-static void register_presentation(HWND hwnd, IUnknown *content)
++static void register_presentation(HWND hwnd, IUnknown *content, struct own_copy **own_out)
+ {
+     IDXGISwapChain *swapchain = NULL;
+     struct presentation *p;
+     HWND host, target;
+-    BOOL target_cross_proc = FALSE, hwnd_direct, hwnd_copied;
++    BOOL target_cross_proc = FALSE, hwnd_direct, hwnd_copied, own_children;
+ 
+     if (!hwnd || !content)
+         return;
+@@ -1920,6 +2443,7 @@
+             {
+                 /* fast path: same window, same content -> nothing else to update; skip the
+                  * expensive QI + find_cef_panel_host ancestor walk + logging. */
++                if (own_out) *own_out = own_copy_for_present(p); /* NEUTRON dcomp-own-device */
+                 LeaveCriticalSection(&presentations_cs);
+                 return;
+             }
+@@ -2072,6 +2596,7 @@
+     /* NEUTRON children-over-chain: such a chain is still copied while children sit over it */
+     if (hwnd_direct && neutron_dcomp_native()) hwnd_direct = FALSE;
+     hwnd_copied = hwnd_direct && neutron_chain_below(hwnd);
++    own_children = hwnd_direct && GetWindow(hwnd, GW_CHILD) != NULL; /* NEUTRON dcomp-own-device */
+ 
+     InitOnceExecuteOnce(&presentations_once, presentations_init, NULL, NULL);
+ 
+@@ -2085,6 +2610,7 @@
+             p->cross_proc = target_cross_proc;
+             p->no_blit = (neutron_dcomp_native() && !target_cross_proc) || (hwnd_direct && !hwnd_copied); /* round-35 native */
+             p->hwnd_direct = hwnd_direct;
++            p->own_children = own_children;
+             /* NEUTRON M4: this function is the per-Present hook -> mark a blit pending so
+              * the 16ms blit thread only reads back windows that actually presented. */
+             InterlockedExchange(&p->pending_blit, TRUE);
+@@ -2095,18 +2621,25 @@
+                  * forever in DXVK's Presenter::destroyResources (see reaper above). */
+                 IDXGISwapChain *old_swapchain = p->swapchain;
+                 ID3D11Texture2D *old_staging = p->staging;
++                struct own_copy *old_own;
+                 p->swapchain = swapchain; /* take QI ref */
+                 p->content_id = content; /* NEUTRON M4: update fast-path identity */
+                 /* NEUTRON M1a: swapchain (and possibly its D3D device) changed -> drop the cached staging. */
+                 p->staging = NULL; p->staging_w = p->staging_h = 0;
+                 /* NEUTRON perf gate: force a fresh present-count comparison on the new swapchain. */
+                 p->have_present_count = FALSE;
++                /* NEUTRON dcomp-own-device: the copies belong to the old chain (maybe another device) */
++                old_own = p->own;
++                p->own = NULL;
++                if (own_out) *own_out = own_copy_for_present(p);
+                 LeaveCriticalSection(&presentations_cs);
+                 LeaveCriticalSection(&blit_cs);
+                 release_swapchain_async(old_swapchain, old_staging);
++                own_copy_release(old_own);
+                 return;
+             }
+             else IDXGISwapChain_Release(swapchain);
++            if (own_out) *own_out = own_copy_for_present(p); /* NEUTRON dcomp-own-device */
+             LeaveCriticalSection(&presentations_cs);
+             LeaveCriticalSection(&blit_cs);
+             return;
+@@ -2124,7 +2657,9 @@
+         p->content_id = content; /* NEUTRON M4: fast-path identity */
+         p->pending_blit = TRUE; /* NEUTRON M4: fresh present -> blit once */
+         p->last_black = -1; /* NEUTRON round-34 ztree diag: content unknown yet */
++        p->own_children = own_children;
+         list_add_tail(&presentations, &p->entry);
++        if (own_out) *own_out = own_copy_for_present(p); /* NEUTRON dcomp-own-device */
+         TRACE("registered presentation hwnd %p (blit target %p) swapchain %p.\n", hwnd, target, swapchain);
+     }
+     else IDXGISwapChain_Release(swapchain);
+@@ -2162,6 +2697,7 @@
+     {
+         list_remove(&p->entry);
+         release_swapchain_async(p->swapchain, p->staging);
++        own_copy_release(p->own);
+         if (p->px_view) UnmapViewOfFile(p->px_view);
+         if (p->px_map) CloseHandle(p->px_map);
+         free(p);
+@@ -2222,6 +2758,7 @@
+     {
+         list_remove(&p->entry);
+         release_swapchain_async(p->swapchain, p->staging);
++        own_copy_release(p->own);
+         if (p->px_view) UnmapViewOfFile(p->px_view);
+         if (p->px_map) CloseHandle(p->px_map);
+         free(p);
+@@ -2236,7 +2773,7 @@
+     if (visual->content)
+     {
+         drop_fallback_presentations(visual->content, hwnd);
+-        register_presentation(hwnd, visual->content);
++        register_presentation(hwnd, visual->content, NULL);
+     }
+ 
+     LIST_FOR_EACH_ENTRY(child, &visual->children, struct composition_visual, entry)
+@@ -3072,7 +3609,7 @@
+ 
+ /* A Present on a composition swapchain that a committed visual already registered against a window:
+  * mark that presentation for the blit worker and report TRUE. */
+-static BOOL mark_present_for_swapchain(IUnknown *swapchain)
++static BOOL mark_present_for_swapchain(IUnknown *swapchain, struct own_copy **own_out)
+ {
+     struct presentation *p;
+     void *want;
+@@ -3087,6 +3624,7 @@
+         if (p->swapchain && swapchain_identity((IUnknown *)p->swapchain) == want)
+         {
+             InterlockedExchange(&p->pending_blit, TRUE);
++            if (own_out) *own_out = own_copy_for_present(p); /* NEUTRON dcomp-own-device */
+             found = TRUE;
+             break;
+         }
+@@ -3095,9 +3633,32 @@
+     return found;
+ }
+ 
++/* LAB (NEUTRON_DCOMP_PRESENT_TIMES=1, dcomp-own-device A/B): one line per Present (this hook runs on every DXVK Present)
++ * with a QPC timestamp in microseconds, for frame timing in lab runs. Inert unless set. */
++static int neutron_present_times(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        char b[8];
++        v = (GetEnvironmentVariableA("NEUTRON_DCOMP_PRESENT_TIMES", b, sizeof(b)) && b[0] == '1') ? 1 : 0;
++        if (v) ERR("neutron-gateresolved: NEUTRON_DCOMP_PRESENT_TIMES = 1\n");
++    }
++    return v;
++}
++
+ void dcomp_register_external(HWND hwnd, IUnknown *swapchain)
+ {
+     BOOL fell_back = FALSE;
++    struct own_copy *own = NULL; /* NEUTRON dcomp-own-device: filled by the presentation this Present marks */
++
++    if (neutron_present_times())
++    {
++        LARGE_INTEGER c, f;
++        QueryPerformanceCounter(&c);
++        QueryPerformanceFrequency(&f);
++        ERR("neutron-present-time: sc=%p hwnd=%p us=%lld\n", swapchain, hwnd, c.QuadPart / (f.QuadPart / 1000000));
++    }
+ 
+     /* gluon-register-fallback: composition swapchains present with m_window == 0.
+      * Fall back to the pending hwnd (set by the surface factory) so the blit
+@@ -3108,7 +3669,11 @@
+          * to a target belongs to THAT target's window: this Present is for it. The pending hwnd is the window
+          * DXVK last built a surface for -- for a dummy composition swapchain, DXVK's own hidden 320x240
+          * DXVKDUMMYWINDOW, so every WebView2 frame went to a window nobody sees. */
+-        if (mark_present_for_swapchain(swapchain)) return;
++        if (mark_present_for_swapchain(swapchain, &own))
++        {
++            own_copy_on_present(own, swapchain);
++            return;
++        }
+         hwnd = pending_hwnd;
+         ERR("gluon-register-fallback: null hwnd -> using pending_hwnd %p for swapchain %p\n",
+             hwnd, swapchain);
+@@ -3136,7 +3701,7 @@
+         }
+     }
+     TRACE("%p, %p.\n", hwnd, swapchain);
+-    register_presentation(hwnd, swapchain);
++    register_presentation(hwnd, swapchain, &own);
+     /* NEUTRON commit-rehome: a fallback binding is provisional until a commit names the chain's window
+      * (drop_fallback_presentations) */
+     if (fell_back && hwnd && neutron_commit_rehome())
+@@ -3148,6 +3713,8 @@
+             if (p->hwnd == hwnd) { p->fallback = TRUE; break; }
+         LeaveCriticalSection(&presentations_cs);
+     }
++    /* NEUTRON dcomp-own-device: still inside the app's Present, on its presenting thread, outside our locks */
++    own_copy_on_present(own, swapchain);
+ }
+ 
+ HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, void **device)
