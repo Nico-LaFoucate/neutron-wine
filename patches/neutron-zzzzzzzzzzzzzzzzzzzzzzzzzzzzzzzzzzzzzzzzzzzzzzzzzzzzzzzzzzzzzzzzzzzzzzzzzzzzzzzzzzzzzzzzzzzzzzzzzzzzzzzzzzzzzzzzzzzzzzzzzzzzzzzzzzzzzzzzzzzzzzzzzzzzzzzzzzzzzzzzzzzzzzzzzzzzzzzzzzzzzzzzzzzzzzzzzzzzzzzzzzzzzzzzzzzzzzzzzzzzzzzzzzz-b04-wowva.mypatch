@@ -1,0 +1,573 @@
+From: Neutron lab agent laa3 (11-30), replaces laa2's wow64-addr-space.mypatch
+Subject: [PATCH] ntdll, preloader: a 32-bit program gets Windows' address space: host side packed low (bottom-up exec
+ layout, vDSO kept), the high 2 GB one free block, VirtualQuery reads it free fast, WoW64 CPU-area stack 256 KB,
+ host malloc arenas capped at 8, the native-views retry searches a range
+
+Owner's words: "do it before. It's better to do it right while it's still fresh in our memory" and "We're going
+the whole way. If beta 2 isn't useful for end users when it ships then what's the point". Goal: a 32-bit program
+under our runtime gets the usable address space Windows gives it, so vMix's 32-bit streaming\ffmpeg2.exe (vMix runs
+every non-NVENC FFMPEG format through it) records 4K ProRes at 24 threads as on Windows.
+
+Mechanism (lab laa/laa2/laa3, SOLID from /proc maps of held probes): our runtime runs 32-bit programs as 32-bit
+Linux processes (old-style WoW64), so the host side (ld.so, libc, ntdll.so, drivers, malloc arenas, thread kernel
+stacks, vDSO) lives inside the program's 4 GB. With the kernel's default top-down layout the host libraries and
+vDSO sit at mmap_base, ~128 MB below the stack, in the MIDDLE of the high 2 GB: free space 0x80000000-0xf7b7d000
+(1915 MB) + a separate ~124 MB block. 4K ProRes at 24 threads needs one 134.6 MB packet per thread; the split
+left no room (ff2 "Failed to allocate packet"). Windows (his Windows 11 box, laprobe/vaprobe/vamap, probe64/65):
+one free block 0x7ffe5000-0xff150000 (2033 MB), 4071 MB reservable, 24 threads + 29 x 135 MB blocks.
+
+Parts, each with its own kill switch (=0 restores the old behavior):
+5. NEUTRON_WOW64_LAYOUT (new; ntdll loader.c + loader/preloader.c). ntdll's loader_exec sets ADDR_COMPAT_LAYOUT
+   (bottom-up mmap layout) before exec'ing the i386 loader/preloader, so host mappings pack upwards from the end of
+   Wine's low memory area (0x68000000) and the high 2 GB stays one block up to the stack. The kernel then places the
+   vDSO inside the low area that the preloader reserves; the preloader moves [vvar]+[vvar_vclock]+[vdso] as one
+   block (mremap, same offsets) just above that area and fixes AT_SYSINFO/AT_SYSINFO_EHDR (without this, glibc falls
+   back to int $0x80 and real clock_gettime syscalls: QPC 68 -> 365 ns, SwitchToThread 427 -> 1030 ns, measured).
+   The preloader clears the flag again, so processes we start do not inherit it; if the move fails nothing changes
+   (the vDSO is dropped as before). 64-bit processes untouched.
+4. NEUTRON_WOW64_HIGH_FREE (laa2's, now fast): VirtualQuery (i386, LAA) reads space outside Wine's views/reserved
+   areas that no host mapping covers as MEM_FREE (Windows' answer), host mappings keep MEM_RESERVE. Host mappings
+   are found with one PROCMAP_QUERY ioctl (Linux 6.11+, fd kept, re-opened in a fork child) instead of reading
+   /proc/self/maps (that read stays as the fallback on older kernels).
+3. NEUTRON_WOW64_UNIX_ARENAS (laa2's, cap 2 -> 8): 32-bit host processes cap glibc malloc arenas at 8 (glibc's
+   32-bit default is 2 x CPUs, 1 MB of address space each; small allocations stay in glibc's lock-free per-thread
+   cache), unless the user set MALLOC_ARENA_MAX.
+2. NEUTRON_WOW64_CPU_STACK (laa2's, unchanged): the i386 WoW64 CPU-area "64-bit stack" is reserved at the 256 KB
+   asked for (Windows' size) instead of the 1 MB minimum meant for stacks code runs on: 0.75 MB per thread.
+1. NEUTRON_VIRTUAL_RETRY_FIX (laa2's, unchanged): map_view's retry after "clearing native views" searched (nil)-(nil)
+   for calls with no upper limit; it now searches up to the first pass's end. Calls with a limit retry as before.
+
+Lab (runtime 11.10-236lc = 236ff + this ntdll.so x2 + i386 wine-preloader; laa/NOTES.md "laa3"):
+- Windows vs 236ff vs 236lc (n=2 each, logs/probes-lc.txt; Windows = probe64/65): largest free at start 2045 MB @7ffe5000 |
+  1653 @00abd000 (high 2 GB read reserved) | 2041-2043 @80000000. Reservable 4071 | 4060-4061 | 4064-4065 MB. 25 MB blocks 160 | 158 |
+  158-159; with 48 threads 156 | 149 | 152. 24 threads + 135 MB blocks 29+1x33 | 27+5x33 | 28+2x33 (3935 | 3798 | 3833 MB).
+- vMix ffmpeg2.exe 4K, n=2 per cell (logs/ffsweep3.txt): ProRes 24 threads and auto: 236ff FAIL 2/2, 236lc PASS 2/2 (peak 3989 MB),
+  236lc NEUTRON_WOW64_LAYOUT=0 FAIL 2/2. x264 27: FAIL -> pass; x264 28 fails on both (needs > 4.07 GB, more than Windows' 4071 MB).
+- vMix FFMPEG page, 4K ProRes, signed-in copy, no CPU pin (24 CPUs): 236lc records (300 frames 3840x2160 Proxy + pcm, decode rc 0);
+  236ff (vffm p1) failed after 21 frames. n=1.
+- Costs (logs/qpc.txt, n=2): QueryPerformanceCounter 68 ns and SwitchToThread 427 ns on both 236ff and 236lc (vDSO kept; the same
+  layout with the vDSO dropped: 365 / 1030 ns). VirtualQuery outside views: 236ff 0.27 us (fake reserve), laa2's maps read 19.8-20.6 us,
+  236lc 0.52 us; inside views 0.27 us on all.
+- Kill switches on the final build (logs/ks-lc.txt, n=1 each): LAYOUT=0 -> host libs back at 0xf7c3b000, 27 blocks; HIGH_FREE=0 -> high
+  2 GB reads reserved; UNIX_ARENAS=0 -> 23 arenas, 27 blocks; CPU_STACK=0 -> 1 MB CPU stacks (laa2: 150 vs 151 blocks in thr).
+- Arena cap 2 / 8 / none (logs/arena.txt, n=2): ProRes 24 threads 87-89 fps on all three; blocks 28 / 28 / 27.
+- 32-bit OpenGL (llvmpipe) + Direct3D 9 (DXVK, NVIDIA) probe: correct pixels on both; reservable after both APIs loaded 2630 -> 2840 MB.
+- No inheritance: in a 236lc After Effects run the 32-bit start.exe/mscorsvw load libc at 0x68084000 and their 64-bit children
+  (AfterFX.exe, crashpad) at 0x7f..., top-down as before.
+- Wine tests (standalone builds): ntdll virtual i386 2208 -> 2243 executed, 0 failures (normal + LAA exe); wow64 2 failures and kernel32
+  virtual 688 failures on both, identical lines; x86_64 ntdll / kernel32 virtual identical.
+- Regression 236ff vs 236lc, n=1 per arm, same result: fresh prefix wineboot + `prefix provision` (vc2022-x86 ran, 33/34 s); Mud Hut
+  offline LrC install (32-bit HDPIM, 147/145 s, 14408 files, 0 faults); Premiere / Photoshop / After Effects / Illustrator 2026 start
+  with their 32-bit helpers, 0 unhandled; Premiere main window +5.8-8.7 vs +6.2-6.8 s (n=4 interleaved); vMix MP4 / AVI / FFMPEG
+  takes; Resolve Deliver H.264 (150 frames, decode rc 0); VEGAS 2027 start (Boris FX Direct + 32-bit start.exe). CapCut 9.7 start: 236lc 2/2 window, 236lc with
+  every kill switch =0 1/1 window, 236ff 0/2 (exits silently, no fault) => not caused by this patch; base-arm issue for the coordinator.
+
+Not covered / stays different (named):
+- Old-style WoW64 keeps the host inside the 4 GB: 1 MB host kernel stack + 64 KB signal stack per thread (host code runs on them),
+  host libraries (packed at 0x68000000), arenas (<= 8 MB), Wine's PE DLLs at 0x7b9f0000 and its 0x7f000000 area. That is the last
+  135 MB block in the 24-thread probe (28 vs 29) and 4 x 25 MB with 48 threads. Full parity = new-style WoW64 (64-bit host process),
+  a separate rebuild of every 32-bit path (named for after beta 2).
+- Host libraries of a 32-bit process now load at a fixed address (0x68000000 upward; bottom-up search) instead of a randomized one.
+- A 32-bit program with a big host footprint (GL drivers) keeps a split high block, now at its bottom instead of its middle.
+- VirtualQuery's answer can go stale a moment later when the host maps something (as before); on kernels without PROCMAP_QUERY
+  (< 6.11) it falls back to reading /proc/self/maps (~20 us per query outside views).
+- AllocationBase of a host mapping read as reserved is now its own VMA's start, not the start of a run of adjacent mappings.
+
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -321,6 +321,8 @@
+ extern NTSTATUS virtual_set_tls_info( PROCESS_TLS_INFORMATION *info, ULONG size );
+ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
+                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
++extern NTSTATUS virtual_alloc_thread_stack_min( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
++                                                SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page, SIZE_T min_size );
+ extern void virtual_map_user_shared_data(void);
+ extern void virtual_init_user_shared_data(void);
+ extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1174,6 +1174,16 @@
+ }
+ 
+ 
++#ifndef _WIN64
++/* neutron: NEUTRON_WOW64_CPU_STACK=0 -> the CPU-area "64-bit stack" of a WoW64 thread is 1 MB, as before. */
++static BOOL neutron_wow64_cpu_stack(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_WOW64_CPU_STACK" ); on = !(e && e[0] == '0'); }
++    return on;
++}
++#endif
++
+ /***********************************************************************
+  *           init_thread_stack
+  */
+@@ -1190,7 +1200,16 @@
+             ((get_machine_context_size( main_image_info.Machine ) + 7) & ~7) + sizeof(ULONG64);
+ 
+         /* 64-bit stack */
+-        if ((status = virtual_alloc_thread_stack( &stack, limit_4g, 0, 0x40000, 0x40000, TRUE ))) return status;
++#ifndef _WIN64
++        /* neutron: on a 32-bit host nothing runs on this "64-bit stack"; it holds only the CPU area at its top. Reserve
++         * the 256 KB asked for (Windows' WoW64 64-bit stack), not the 1 MB minimum of the stacks code runs on, which
++         * cost every thread 0.75 MB of the 4 GB. NEUTRON_WOW64_CPU_STACK=0: 1 MB as before. */
++        if (neutron_wow64_cpu_stack())
++            status = virtual_alloc_thread_stack_min( &stack, limit_4g, 0, 0x40000, 0x40000, TRUE, 0x40000 );
++        else
++#endif
++        status = virtual_alloc_thread_stack( &stack, limit_4g, 0, 0x40000, 0x40000, TRUE );
++        if (status) return status;
+         cpu = (WOW64_CPURESERVED *)(((ULONG_PTR)stack.StackBase - cpusize) & ~15);
+         cpu->Machine = main_image_info.Machine;
+ 
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -36,6 +36,9 @@
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/mman.h>
++#if defined(__i386__) && defined(__GLIBC__)
++#include <malloc.h>  /* neutron: mallopt( M_ARENA_MAX ) */
++#endif
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_SYSINFO_H
+ # include <sys/sysinfo.h>
+@@ -2303,6 +2306,14 @@
+     return status;
+ }
+ 
++/* neutron: NEUTRON_VIRTUAL_RETRY_FIX=0 -> map_view's retry after clearing native views searches (limit_low, limit_high) as before. */
++static BOOL neutron_virtual_retry_fix(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_VIRTUAL_RETRY_FIX" ); on = !(e && e[0] == '0'); }
++    return on;
++}
++
+ static void clear_native_views(void)
+ {
+     struct file_view *view, *next_view;
+@@ -2385,7 +2396,13 @@
+ 
+             clear_native_views();
+             if (!is_win64) increase_try_map_step = FALSE;
+-            ptr = alloc_free_area( (void *)limit_low, (void *)limit_high, size, top_down, unix_prot, align_mask );
++            /* neutron: limit_high is 0 when the caller gave no upper limit, and alloc_free_area( .., 0 ) searched
++             * nothing: the retry failed at once. Search up to the same end as the first pass then; calls with a
++             * limit retry exactly as before. NEUTRON_VIRTUAL_RETRY_FIX=0: as before. */
++            if (!limit_high && neutron_virtual_retry_fix())
++                ptr = alloc_free_area( (void *)limit_low, end, size, top_down, unix_prot, align_mask );
++            else
++                ptr = alloc_free_area( (void *)limit_low, (void *)limit_high, size, top_down, unix_prot, align_mask );
+             if (!is_win64) increase_try_map_step = TRUE;
+             if (!ptr) return STATUS_NO_MEMORY;
+         }
+@@ -4544,6 +4561,18 @@
+ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
+                                      SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page )
+ {
++    return virtual_alloc_thread_stack_min( stack, limit_low, limit_high, reserve_size, commit_size, guard_page,
++                                           1024 * 1024 /* Xlib needs a large stack */ );
++}
++
++/***********************************************************************
++ *           virtual_alloc_thread_stack_min
++ *
++ * neutron: virtual_alloc_thread_stack with the minimum reservation given by the caller (min_size).
++ */
++NTSTATUS virtual_alloc_thread_stack_min( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
++                                         SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page, SIZE_T min_size )
++{
+     struct file_view *view;
+     NTSTATUS status;
+     sigset_t sigset;
+@@ -4553,7 +4582,7 @@
+     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
+ 
+     size = max( reserve_size, commit_size );
+-    if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
++    if (size < min_size) size = min_size;
+     size = ROUND_SIZE( 0, size, granularity_mask );
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+@@ -5266,6 +5295,20 @@
+     {
+         if (!is_large_address_aware()) return;
+         free_reserved_memory( (char *)0x80000000, address_space_limit );
++#if defined(__i386__) && defined(__GLIBC__) && defined(M_ARENA_MAX)
++        /* neutron: glibc gives every new thread its own malloc arena (1 MB of address space each on 32-bit, up to
++         * 2 x CPUs = 48 MB on a 24-CPU box) inside the 4 GB this program has; Windows keeps no host heap there. Cap
++         * the host side at 8 arenas (8 MB; small allocations stay lock-free in glibc's per-thread cache) unless the
++         * user set MALLOC_ARENA_MAX. NEUTRON_WOW64_UNIX_ARENAS=0: glibc's default. */
++        {
++            const char *e = getenv( "NEUTRON_WOW64_UNIX_ARENAS" );
++            if (!(e && e[0] == '0') && !getenv( "MALLOC_ARENA_MAX" ))
++            {
++                mallopt( M_ARENA_MAX, 8 );
++                TRACE( "neutron-wow64-arenas: host malloc arenas capped at 8\n" );
++            }
++        }
++#endif
+     }
+     user_space_limit = working_set_limit = address_space_limit;
+ }
+@@ -5767,6 +5810,151 @@
+ }
+ 
+ 
++#ifdef __i386__
++/* neutron: NEUTRON_WOW64_HIGH_FREE=0 -> VirtualQuery reads all space outside Wine's areas as reserved, as before. */
++static BOOL neutron_wow64_high_free(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_WOW64_HIGH_FREE" ); on = !(e && e[0] == '0'); }
++    return on;
++}
++
++/***********************************************************************
++ *           host_mapping_around
++ *
++ * neutron: from /proc/self/maps, narrow [*start, *end) (which holds addr) to the run of adjacent host mappings
++ * holding addr (returns TRUE) or to the unmapped gap holding addr (returns FALSE). On a read error the range is
++ * left as it is and TRUE is returned (reads reserved, as before).
++ * virtual_mutex must be held by caller.
++ */
++/* PROCMAP_QUERY (Linux 6.11+): the VMA covering an address or the next one, one ioctl on /proc/self/maps */
++struct neutron_procmap_query
++{
++    UINT64 size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode;
++    UINT dev_major, dev_minor, vma_name_size, build_id_size;
++    UINT64 vma_name_addr, build_id_addr;
++};
++#define NEUTRON_PROCMAP_QUERY _IOWR( 'f', 17, struct neutron_procmap_query )
++
++/* 1: [*s, *e) is the host mapping covering addr or the next one; 0: none at or above addr; -1: no PROCMAP_QUERY */
++static int host_mapping_query( UINT_PTR addr, UINT_PTR *s, UINT_PTR *e )
++{
++    static int maps_fd = -1, failed;
++    static pid_t maps_pid;
++    struct neutron_procmap_query q;
++
++    if (failed) return -1;
++    if (maps_fd == -1 || maps_pid != getpid())  /* a fork child must not read its parent's maps */
++    {
++        if (maps_fd != -1) close( maps_fd );
++        maps_pid = getpid();
++        if ((maps_fd = open( "/proc/self/maps", O_RDONLY | O_CLOEXEC )) == -1) { failed = 1; return -1; }
++    }
++    memset( &q, 0, sizeof(q) );
++    q.size = sizeof(q);
++    q.query_flags = 0x10;  /* PROCMAP_QUERY_COVERING_OR_NEXT_VMA */
++    q.query_addr = addr;
++    if (ioctl( maps_fd, NEUTRON_PROCMAP_QUERY, &q ) == -1)
++    {
++        if (errno == ENOENT) return 0;
++        failed = 1;
++        close( maps_fd );
++        maps_fd = -1;
++        return -1;
++    }
++    *s = q.vma_start;
++    *e = q.vma_end;
++    return 1;
++}
++
++static BOOL host_mapping_around( char *addr, char **start, char **end )
++{
++    char buf[8192];
++    size_t len = 0;
++    ssize_t got;
++    UINT_PTR a = (UINT_PTR)addr, lo = (UINT_PTR)*start, hi = (UINT_PTR)*end;
++    UINT_PTR gap_start = lo, run_start = 0, last_end = 0;
++    BOOL in_run = FALSE, eof = FALSE;
++    UINT_PTR s, e, s2, e2;
++    int fd, ret;
++
++    /* fast path: one or a few PROCMAP_QUERY ioctls (~1 us each) instead of reading the whole maps file */
++    if ((ret = host_mapping_query( a, &s, &e )) == 0)
++    {
++        *end = (char *)hi;
++        return FALSE;
++    }
++    if (ret == 1)
++    {
++        if (s > a)
++        {
++            *end = (char *)min( s, hi );
++            return FALSE;
++        }
++        while (e < hi && host_mapping_query( e, &s2, &e2 ) == 1 && s2 == e) e = e2;
++        *start = (char *)max( s, lo );
++        *end = (char *)min( e, hi );
++        return TRUE;
++    }
++
++    if ((fd = open( "/proc/self/maps", O_RDONLY | O_CLOEXEC )) == -1) return TRUE;
++    for (;;)
++    {
++        char *line = buf, *nl;
++
++        if (!eof && len < sizeof(buf) - 1)
++        {
++            if ((got = read( fd, buf + len, sizeof(buf) - 1 - len )) < 0) { if (errno == EINTR) continue; close( fd ); return TRUE; }
++            if (!got) eof = TRUE;
++            len += got;
++        }
++        buf[len] = 0;
++        while ((nl = strchr( line, '\n' )) || (eof && *line))
++        {
++            UINT_PTR s, e;
++            char *p;
++
++            if (!nl) nl = line + strlen( line );
++            s = strtoul( line, &p, 16 );
++            e = (*p == '-') ? strtoul( p + 1, NULL, 16 ) : s;
++            line = *nl ? nl + 1 : nl;
++            if (e <= s) continue;
++            if (in_run)
++            {
++                if (s != last_end || s >= hi) goto done_run;
++                last_end = e;
++                continue;
++            }
++            if (s != last_end) run_start = s;
++            last_end = e;
++            if (e <= a) { if (e > gap_start) gap_start = e; continue; }
++            if (s <= a) { in_run = TRUE; continue; }
++            /* addr lies in the gap before this mapping */
++            close( fd );
++            *start = (char *)gap_start;
++            *end = (char *)min( s, hi );
++            return FALSE;
++        }
++        if (eof) break;
++        len -= line - buf;
++        memmove( buf, line, len );
++        if (len == sizeof(buf) - 1) len = 0;  /* overlong line: drop it */
++    }
++    close( fd );
++    if (in_run) goto run_end;
++    *start = (char *)gap_start;
++    *end = (char *)hi;
++    return FALSE;
++
++done_run:
++    close( fd );
++run_end:
++    *start = (char *)max( run_start, lo );
++    *end = (char *)min( last_end, hi );
++    return TRUE;
++}
++#endif
++
+ static struct file_view *get_memory_region_size( char *base, char **region_start, char **region_end,
+                                                  BOOL *fake_reserved )
+ {
+@@ -5835,6 +6023,21 @@
+             if (area_start < *region_end) *region_end = area_start;
+             break;
+         }
++        /* neutron: in a large-address-aware program, space no host mapping covers reads free (Windows' answer for
++         * the high 2 GB); host mappings keep reading reserved. NEUTRON_WOW64_HIGH_FREE=0: all of it reads reserved. */
++        if (user_space_limit > (void *)limit_2g && neutron_wow64_high_free())
++        {
++            char *start = *region_start, *end = *region_end;
++
++            if (!host_mapping_around( base, &start, &end ))
++            {
++                *region_start = start;
++                *region_end = end;
++                return NULL;
++            }
++            *region_start = start;
++            *region_end = end;
++        }
+         *fake_reserved = TRUE;
+     }
+ #endif
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -37,6 +37,9 @@
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <sys/wait.h>
++#ifdef __linux__
++# include <sys/personality.h>  /* neutron: WoW64 address-space layout */
++#endif
+ #include <unistd.h>
+ #include <dlfcn.h>
+ #ifdef HAVE_PWD_H
+@@ -475,14 +478,41 @@
+     execv( argv[1], argv + 1 );
+ }
+ 
++/* neutron: a 32-bit process runs its host side (ntdll.so, libc, drivers, malloc arenas, thread kernel stacks) inside
++ * its own 4 GB. With the kernel's default top-down layout the host libraries sit just below the 128 MB stack gap,
++ * splitting the high 2 GB of a large-address-aware program in two (0x80000000-~0xf7b00000 + ~124 MB). Windows gives
++ * a 32-bit program one free block 0x7ffe5000-0xff150000. Exec the 32-bit loader with the bottom-up layout
++ * (ADDR_COMPAT_LAYOUT): host mappings then pack upwards from the end of the low memory area (0x68000000) and the
++ * high 2 GB stays one block up to the stack. The preloader moves the vDSO out of the low memory area and clears the
++ * flag again, so nothing we start inherits it. NEUTRON_WOW64_LAYOUT=0: the kernel's default layout, as before. */
++static int neutron_wow64_layout( WORD machine )
++{
++#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
++    const char *e = getenv( "NEUTRON_WOW64_LAYOUT" );
++    int pers;
++
++    if (machine != IMAGE_FILE_MACHINE_I386 || (e && e[0] == '0')) return -1;
++    if ((pers = personality( 0xffffffff )) == -1 || (pers & ADDR_COMPAT_LAYOUT)) return -1;
++    personality( pers | ADDR_COMPAT_LAYOUT );
++    return pers;
++#else
++    return -1;
++#endif
++}
++
+ /* exec the appropriate wine loader for the specified machine */
+ static NTSTATUS loader_exec( char **argv, WORD machine )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
++    int old_pers;
+ 
+     putenv( noexec );
++    old_pers = neutron_wow64_layout( machine );
+ 
+     if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv );
++#ifdef __linux__
++    if (old_pers != -1 && argv[1]) personality( old_pers );  /* the fallback below is this process' own loader */
++#endif
+ 
+     argv[1] = strdup( wineloader );
+     preloader_exec( argv );
+--- a/loader/preloader.c
++++ b/loader/preloader.c
+@@ -333,6 +333,32 @@
+     return SYSCALL_RET(ret);
+ }
+ 
++/* neutron: helpers for the WoW64 address-space layout (see move_vdso) */
++static inline int wld_munmap( void *addr, size_t len )
++{
++    int ret;
++    __asm__ __volatile__( "pushl %%ebx; movl %2,%%ebx; int $0x80; popl %%ebx"
++                          : "=a" (ret) : "0" (91 /* SYS_munmap */), "r" (addr), "c" (len) : "memory" );
++    return SYSCALL_RET(ret);
++}
++
++static inline void *wld_mremap( void *old_addr, size_t old_len, size_t new_len, int flags, void *new_addr )
++{
++    int ret;
++    __asm__ __volatile__( "pushl %%ebx; movl %2,%%ebx; int $0x80; popl %%ebx"
++                          : "=a" (ret) : "0" (163 /* SYS_mremap */), "r" (old_addr), "c" (old_len), "d" (new_len),
++                            "S" (flags), "D" (new_addr) : "memory" );
++    return (void *)SYSCALL_RET(ret);
++}
++
++static inline int wld_personality( unsigned int persona )
++{
++    int ret;
++    __asm__ __volatile__( "pushl %%ebx; movl %2,%%ebx; int $0x80; popl %%ebx"
++                          : "=a" (ret) : "0" (136 /* SYS_personality */), "r" (persona) );
++    return SYSCALL_RET(ret);
++}
++
+ #elif defined(__x86_64__)
+ 
+ void *thread_data[256];
+@@ -1390,6 +1416,85 @@
+ }
+ 
+ 
++#ifdef __i386__
++/*
++ *  move_vdso
++ *
++ * neutron (WoW64 address-space layout): ntdll.so starts a 32-bit process with the kernel's bottom-up
++ * ("legacy", ADDR_COMPAT_LAYOUT) mmap layout so that host libraries, the vDSO and later host mappings pack
++ * upwards from the end of the low memory area instead of sitting below the 128 MB stack gap in the middle of
++ * the high 2 GB. The kernel then puts the vDSO (and its [vvar] data pages) inside the low memory area that
++ * we are about to reserve; move them as one block (same relative offsets) just above the area they overlap
++ * and fix up the auxiliary vector, instead of losing the vDSO (glibc would then fall back to int $0x80 and
++ * real clock_gettime syscalls). On any failure nothing changes: the overlap test below drops the vDSO as before.
++ * Also clear ADDR_COMPAT_LAYOUT again: it only has to shape this exec, not the processes we start.
++ */
++static void move_vdso( struct wld_auxv *av )
++{
++    char buf[4096];
++    struct { unsigned long start, end; } maps[8];
++    unsigned long span_start = ~0UL, span_end = 0, target, delta;
++    unsigned int count = 0, len = 0, i, j;
++    int fd, n, pers;
++    char *p, *end, *name;
++
++    if ((pers = wld_personality( 0xffffffff )) != -1 && (pers & 0x0200000 /* ADDR_COMPAT_LAYOUT */))
++        wld_personality( pers & ~0x0200000 );
++
++    if (!get_auxiliary( av, AT_SYSINFO_EHDR, 0 )) return;
++    if ((fd = wld_open( "/proc/self/maps", O_RDONLY )) == -1) return;
++    while (len < sizeof(buf) - 1 && (n = wld_read( fd, buf + len, sizeof(buf) - 1 - len )) > 0) len += n;
++    wld_close( fd );
++    buf[len] = 0;
++
++    for (p = buf; *p && count < 8; p = *end ? end + 1 : end)
++    {
++        unsigned long s = 0, e = 0;
++
++        for (end = p; *end && *end != '\n'; end++) ;
++        for (; *p != '-' && p < end; p++) s = s * 16 + (*p >= 'a' ? *p - 'a' + 10 : *p - '0');
++        for (p++; *p != ' ' && p < end; p++) e = e * 16 + (*p >= 'a' ? *p - 'a' + 10 : *p - '0');
++        for (name = p; name < end && *name != '['; name++) ;
++        if (end - name < 6) continue;
++        if (wld_strncmp( name, "[vvar", 5 ) && wld_strncmp( name, "[vdso]", 6 )) continue;
++        maps[count].start = s;
++        maps[count].end = e;
++        count++;
++        if (s < span_start) span_start = s;
++        if (e > span_end) span_end = e;
++    }
++    if (!count) return;
++
++    for (i = 0; preload_info[i].size; i++)
++        if ((unsigned long)preload_info[i].addr < span_end &&
++            (unsigned long)preload_info[i].addr + preload_info[i].size > span_start) break;
++    if (!preload_info[i].size) return;  /* no overlap, nothing to do */
++
++    target = (unsigned long)wld_mmap( (char *)preload_info[i].addr + preload_info[i].size, span_end - span_start,
++                                      PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0 );
++    if (target == (unsigned long)-1) return;
++    for (j = 0; preload_info[j].size; j++)
++    {
++        if ((unsigned long)preload_info[j].addr < target + (span_end - span_start) &&
++            (unsigned long)preload_info[j].addr + preload_info[j].size > target)
++        {
++            wld_munmap( (void *)target, span_end - span_start );
++            return;
++        }
++    }
++
++    /* /proc/self/maps lists them in address order: the [vvar] pages first, the vDSO last */
++    for (j = 0; j < count; j++)
++        if (wld_mremap( (void *)maps[j].start, maps[j].end - maps[j].start, maps[j].end - maps[j].start,
++                        1 /* MREMAP_MAYMOVE */ | 2 /* MREMAP_FIXED */,
++                        (void *)(target + (maps[j].start - span_start)) ) == (void *)-1) return;
++
++    delta = target - span_start;
++    for (; av->a_type != AT_NULL; av++)
++        if (av->a_type == AT_SYSINFO || av->a_type == AT_SYSINFO_EHDR) av->a_un.a_val += delta;
++}
++#endif
++
+ /*
+  *  wld_start
+  *
+@@ -1436,6 +1541,9 @@
+ 
+     /* reserve memory that Wine needs */
+     if (reserve) preload_reserve( reserve );
++#ifdef __i386__
++    move_vdso( av );  /* neutron: WoW64 address-space layout */
++#endif
+     for (i = 0; preload_info[i].size; i++)
+     {
+         if ((char *)av >= (char *)preload_info[i].addr &&
