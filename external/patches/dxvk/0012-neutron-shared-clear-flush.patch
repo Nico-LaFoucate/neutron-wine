@@ -1,0 +1,119 @@
+From: Neutron
+Subject: [PATCH] dxvk: a clear on a shared image is submitted with the flush (and before a keyed-mutex release)
+
+What was seen (vMix GT titles, agent gtshare; his Windows 11 run of shr9c, step C1): a D3D11 shared texture that is only
+CLEARED (ClearRenderTargetView, never drawn to), then Flush()ed, reads as the clear color (ff407fbf) when another device
+opens it on Windows, and as 00000000 under Neutron. Same for a second D3D11 device, D3D9Ex, an NT handle, and a
+keyed-mutex texture handed over with ReleaseSync.
+
+Mechanism (SOLID, source + lab probe): DxvkContext::clearRenderTarget always defers a clear (m_deferredClears) so it can
+be folded into the next render pass. At submit, endCurrentCommands -> prepareSharedImages flushed deferred clears only for
+images in m_nonDefaultLayoutImages; a shared image lives in GENERAL, its default layout, so it is never in that list and
+its clear stayed pending past the submit. The other device read the old memory. On the same device any read flushes the
+clear first, so nothing looked wrong there. A CopyResource whose source has a pending clear becomes a deferred clear of
+the destination, so copying a cleared-only render target into a shared texture hit the same thing. Keyed mutex:
+ReleaseSync -> WaitForResource saw an idle image (a deferred clear does not track it), did not flush, and the acquiring
+device read the contents from before the clear.
+
+Fix:
+1. prepareSharedImages flushes every pending clear whose image is shared (info().shared, the predicate upstream already
+   uses in this function), whatever its layout. (The old loop also overwrote hasSharedClear instead of or-ing it.)
+2. D3D11DXGIKeyedMutex::ReleaseSync submits pending work before WaitForResource, so the release follows the clear.
+The first 4 and every 1000th flushed clear log one info line "NEUTRON_D3D11_SHARED_CLEAR_FLUSH: ..." (lab evidence).
+
+Windows: after Flush (or ReleaseSync) the recorded work, clears included, is on the GPU and every device that opens the
+resource sees it (his shr9c C1: ff407fbf).
+
+Not covered: x86 d3d11 (dxvk-stock, unpatched: same upstream code). Swap-chain back buffers are also info().shared: a
+clear still pending on one at a flush is now done as an explicit clear instead of being folded into the next render pass
+(correct output, a small cost only if an app flushes between clear and draw). Regression pass INCOMPLETE (see NOTES).
+
+Lab (agent dxclr, lab runtime 11.10-236dc = 236gs + this d3d11, same build both arms; probe dxc.exe, n=2 identical per arm):
+- fix: 2nd D3D11 device, D3D9Ex (C1 shape), bound-RT clear, two clears (second wins), keyed mutex clear + ReleaseSync,
+  keyed mutex CopyResource from a cleared texture, NT handle: all the clear color.
+- NEUTRON_D3D11_SHARED_CLEAR_FLUSH=0, 236gs, 236: 00000000 in every one of those cases (236: D3D9Ex refuses the open).
+- same-device controls identical in every arm.
+- gtshare's shr9c n=2: C1 now ff407fbf = Windows; every other line identical to gtshare's last run.
+- vMix 29 GT "The Classic Blue" over green (copy of his signed-in vMix) n=1: Program green 75.7 % red 9.5 % blue 9.5 %
+  light 4.7 % = gtshare's 236gs runs.
+- Premiere 2026 playback + H.264 NVENC export n=1: 4496 frames, 382022787 B (= 235/236); path not reached in that flow.
+
+Kill switch: NEUTRON_D3D11_SHARED_CLEAR_FLUSH=0.
+
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -9488,12 +9488,49 @@
+ 
+ 
+   void DxvkContext::prepareSharedImages() {
++    // NEUTRON (2026-11-30, vMix GT titles): a clear on a shared image must be in the command
++    // list this flush submits. On Windows, ClearRenderTargetView + Flush makes the cleared
++    // contents visible to every other device that opens the resource (his Windows 11 run:
++    // a cleared-only BGRA texture opened in D3D9Ex reads the clear color). Clears are deferred
++    // here (folded into the next render pass), and this function only flushed the ones on
++    // images in m_nonDefaultLayoutImages; a shared image lives in GENERAL layout and is never
++    // in that list, so its clear stayed pending past the submit and other devices read the
++    // old contents (zeros). Flush every pending clear on a shared image instead.
++    // Kill switch: NEUTRON_D3D11_SHARED_CLEAR_FLUSH=0.
++    static const bool neutronSharedClearFlush = env::getEnvVar("NEUTRON_D3D11_SHARED_CLEAR_FLUSH") != "0";
++
+     // Only flush clears for shared images, and restore layouts
+     bool hasSharedClear = false;
+ 
+-    for (const auto& image : m_nonDefaultLayoutImages) {
+-      if (image->info().shared)
+-        hasSharedClear = flushDeferredClear(*image, image->getAvailableSubresources());
++    if (likely(neutronSharedClearFlush)) {
++      size_t i = 0u;
++
++      while (i < m_deferredClears.size()) {
++        Rc<DxvkImage> image = m_deferredClears[i].imageView->image();
++
++        if (image->info().shared && flushDeferredClear(*image, image->getAvailableSubresources())) {
++          // The list shrank; start over
++          hasSharedClear = true;
++          i = 0u;
++
++          // Lab evidence that the path runs: the first few, then every 1000th
++          static std::atomic<uint32_t> s_count = { 0u };
++          uint32_t n = ++s_count;
++
++          if (n <= 4u || !(n % 1000u)) {
++            Logger::info(str::format("NEUTRON_D3D11_SHARED_CLEAR_FLUSH: pending clear on a shared image submitted (#", n,
++              ", ", image->info().extent.width, "x", image->info().extent.height, " fmt ", image->info().format,
++              ", sharing ", uint32_t(image->info().sharing.mode), ")"));
++          }
++        } else {
++          i += 1u;
++        }
++      }
++    } else {
++      for (const auto& image : m_nonDefaultLayoutImages) {
++        if (image->info().shared)
++          hasSharedClear = flushDeferredClear(*image, image->getAvailableSubresources());
++      }
+     }
+ 
+     if (hasSharedClear)
+--- a/src/d3d11/d3d11_resource.cpp
++++ b/src/d3d11/d3d11_resource.cpp
+@@ -128,6 +128,19 @@
+         Logger::warn("D3D11DXGIKeyedMutex::ReleaseSync: Called without context locking enabled.");
+ 
+       D3D10DeviceLock lock = context->LockContext();
++
++      // NEUTRON (2026-11-30): ReleaseSync hands the texture to the device that acquires the
++      // next key, so the work recorded on it must be submitted first, as on Windows. A clear is
++      // deferred and does not mark the image in use, so WaitForResource saw an idle image, did
++      // not flush, and the acquiring device read the contents from before the clear. Submit
++      // first; the flush now carries pending clears on shared images (DxvkContext::
++      // prepareSharedImages) and WaitForResource then waits for them.
++      // Kill switch: NEUTRON_D3D11_SHARED_CLEAR_FLUSH=0.
++      static const bool neutronSharedClearFlush = env::getEnvVar("NEUTRON_D3D11_SHARED_CLEAR_FLUSH") != "0";
++
++      if (likely(neutronSharedClearFlush))
++        context->ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
++
+       context->WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll, D3D11_MAP_READ_WRITE, 0);
+     }
+ 

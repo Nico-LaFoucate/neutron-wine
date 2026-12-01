@@ -235,7 +235,8 @@ must = {
                                       b"NEUTRON_DXVK_COMPOSITION_PRESENT",    # 0007, 11.10-185
                                       b"NEUTRON_DISABLE_INLINE_COPY_SKIP",    # 0008, 11.10-185
                                       b"NEUTRON_DXVK_SWAPSTATE_UNLOCKED",     # 0009, 11.10-190
-                                      b"NEUTRON_DXVK_INTEL_DEVINFO"],         # 0010, released in 11.10-206.1/207 as 0009 (#53)
+                                      b"NEUTRON_DXVK_INTEL_DEVINFO",          # 0010, released in 11.10-206.1/207 as 0009 (#53)
+                                      b"NEUTRON_D3D11_SHARED_CLEAR_FLUSH"],   # 0012: clears on shared images go out with the flush
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
                                      b"NEUTRON_DXVK_HIDE_NVIDIA"],            # dxvk-dxgi 0007: the real GPU vendor
     # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.
