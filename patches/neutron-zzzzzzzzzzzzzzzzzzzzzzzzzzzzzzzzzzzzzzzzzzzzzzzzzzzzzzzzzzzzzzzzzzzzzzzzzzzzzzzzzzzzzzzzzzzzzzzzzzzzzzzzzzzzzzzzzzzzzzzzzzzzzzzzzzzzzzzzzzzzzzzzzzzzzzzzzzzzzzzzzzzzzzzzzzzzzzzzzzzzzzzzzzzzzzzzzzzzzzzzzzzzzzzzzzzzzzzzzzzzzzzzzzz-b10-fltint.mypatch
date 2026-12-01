@@ -1,0 +1,238 @@
+d2d1: keep effect intermediates in the buffer precision the app asks for (float / half), as Windows does (NEUTRON)
+
+On top of gttd's d2d1-gt-effects, gtfill's d2d1-transformed-live-source, d2dblur's d2d1-blur-windows,
+d2d1-affine-exact-translate and d2d1-blur-grid.
+
+What we found (lab, Windows parity; no user report): every intermediate our effect graph makes
+(d2d_effect_create_target) was B8G8R8A8, so an app that asks for float precision still got 8-bit
+intermediates: a Gaussian blur of a faint or float source quantized to n/255, faint tails were cut, and a
+1 px dot blurred at sigma 10 came out EMPTY where Windows keeps it. Set/GetRenderingControls were stubs
+(Get left the caller's struct unwritten).
+
+Windows behavior (his Windows 11 probe70 run, "F" rows, WARP; 1 px 8-bit dot and a 16 x 16 R32G32B32A32
+source of alpha 0.001, blurred at sigma 1 / 3 / 10 onto a float target):
+- the effect's PRECISION property wins when set: 32f with the context at 8bpc keeps floats;
+- else the context's rendering-controls precision: 8bpc forces 8-bit even for the float source (empty),
+  16f gives half floats (0.0009994507 = half of 0.001), 32f gives floats;
+- else (unknown, the default) the effect's inputs decide: the 8-bit dot stays 8-bit (empty at sigma 10), the
+  32f source keeps floats.
+- GetRenderingControls before any Set: precision unknown, tile size 1024 x 1024.
+This patch picks the precision per effect draw in that order (inputs: the highest of the inputs' formats,
+so a float result keeps feeding the next effect in float) and makes the intermediates R32G32B32A32_FLOAT,
+R16G16B16A16_FLOAT, R16G16B16A16_UNORM or B8G8R8A8 to match. Shaders are format-agnostic. The default path
+(precision unknown everywhere, 8-bit inputs) creates exactly the B8G8R8A8 targets it did before.
+
+Not covered / not settled by the data: (1) 8bpc sRGB precision stays B8G8R8A8 (no sRGB intermediates).
+(2) "Highest input precision" with MIXED inputs (composite of an 8-bit and a float input) is inferred
+from the docs, not measured. (3) SetRenderingControls stores the values as given; Windows' validation of a
+bad precision or tile size is not measured. (4) Windows' last pass writes straight into the target: at 8bpc
+its result on a float target still has non-n/255 values and longer tails (dot sigma 1: 49 nonzero px vs our
+25); ours draws the 8-bit intermediate, so at 8bpc we stay quantized. (5) VRAM: a 32f intermediate is
+16 B/px, 4x the 8-bit one.
+
+Kill switch: NEUTRON_D2D_FLOAT_INTERMEDIATES=0 (8-bit intermediates always and the old rendering-controls
+stubs).
+
+Lab evidence (runtime 11.10-236bl3 = 236bl2 + this d2d1; every run a guarded GPU run under gpu.lock; probes n=2
+byte-identical apart from probe70's timing line; kill switch NEUTRON_D2D_FLOAT_INTERMEDIATES=0 on the same build is
+byte-identical to 236bl2 for probe70 and all four other probes):
+| vs Windows                                   | 236bl2 / kill switch | 236bl3 (this) |
+| probe70 F rows: float source kept vs empty   | 3/15                 | 15/15 |
+| probe70 F rows: dot empty vs non-empty       | 12/15                | 15/15 |
+| probe70 F s1 center (f32 0.001 / f16 0.0009994507) | 0/4            | 4/4 |
+| probe70 GetRenderingControls default          | unwritten (0x0)      | unknown 1024x1024 (= Windows) |
+| probe70 dot nonzero extents (rc 32f sweep)   | 0/95                 | 77/95 |
+| probe70 dot rows median max|diff| (1e5 peak)  | 14281 (36 comparable) | 2766 (95 comparable) |
+| bounds: probe70 1038+102+102, d2dblur2 510, d2dblurpx 198 + 22/24, d2dblurpx3 48 + 61/63, d2dbounds 0 differing | unchanged | unchanged |
+| d2dblurpx / d2dblurpx3 pixel extents         | 51/198, 4/48         | 150/198, 21/48 |
+Remaining F deltas: the 8bpc rows (ctx 8bpc, or unknown with the 8-bit dot) -- Windows' last pass writes into
+the float target (not covered (4) above). 13 d2dblurpx(3) cases (speed sigma 20, all modes sigma 50, k 6.5 / 14)
+are EMPTY on Windows and now non-empty here: Windows' downscale tap misses a 1 px dot at those k (blur-grid's
+named pixel residual: our downscale is a tent); they matched before only because 8-bit cut the image to nothing.
+BAR1 (nvidia-smi, one reading before and one after each run, app gone): 48 MiB before and after on all 15 runs,
+float-on and kill switch alike.
+
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -686,6 +686,12 @@
+ 
+     D2D1_RENDER_TARGET_PROPERTIES desc;
+     D2D1_SIZE_U pixel_size;
++    /* NEUTRON FLOAT INTERMEDIATES (device.c): the rendering controls SetRenderingControls stored
++     * (rendering_controls_set FALSE = never set, Windows' defaults apply), and the buffer precision of
++     * the effect being drawn right now, which picks the format of every intermediate it creates. */
++    D2D1_RENDERING_CONTROLS rendering_controls;
++    BOOL rendering_controls_set;
++    D2D1_BUFFER_PRECISION effect_precision;
+     struct d2d_clip_stack clip_stack;
+     /* NEUTRON LAYER-CLIP: Wine's PushLayer is a stub, so a layer's bounds were ignored
+      * entirely. Apps push a layer to BOUND a repaint and then fill inside it; unbounded,
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -5647,18 +5647,64 @@
+         ID2D1Image_AddRef(*target);
+ }
+ 
++/* NEUTRON FLOAT INTERMEDIATES: Windows keeps an effect's intermediates in the buffer precision the
++ * app asks for -- the effect's PRECISION property, else the context's rendering controls, else the
++ * precision of the effect's inputs (D2D1_BUFFER_PRECISION_UNKNOWN, the default) -- and our effect
++ * graph always made B8G8R8A8 intermediates, so a blur of a faint or float source lost everything
++ * below 1/255 (empty at sigma 10 where Windows keeps the image). Set/GetRenderingControls were
++ * stubs (Get left the struct unwritten). Kill switch NEUTRON_D2D_FLOAT_INTERMEDIATES=0 restores
++ * both: 8-bit intermediates always, and the stubs. */
++static BOOL neutron_d2d_float_intermediates(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        const char *e = getenv("NEUTRON_D2D_FLOAT_INTERMEDIATES");
++        enabled = !(e && e[0] == '0');
++        ERR("neutron-d2d-float-intermediates: gate NEUTRON_D2D_FLOAT_INTERMEDIATES resolved to %d\n", enabled);
++    }
++    return enabled;
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_SetRenderingControls(ID2D1DeviceContext6 *iface,
+         const D2D1_RENDERING_CONTROLS *rendering_controls)
+ {
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++
+     NEUTRON_API_TIME();
+-    FIXME("iface %p, rendering_controls %p stub!\n", iface, rendering_controls);
++    if (!neutron_d2d_float_intermediates())
++    {
++        FIXME("iface %p, rendering_controls %p stub!\n", iface, rendering_controls);
++        return;
++    }
++    TRACE("iface %p, rendering_controls %p.\n", iface, rendering_controls);
++    /* Not settled against Windows: validation of the precision value and of the tile size. Stored as given. */
++    context->rendering_controls = *rendering_controls;
++    context->rendering_controls_set = TRUE;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_GetRenderingControls(ID2D1DeviceContext6 *iface,
+         D2D1_RENDERING_CONTROLS *rendering_controls)
+ {
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++
+     NEUTRON_API_TIME();
+-    FIXME("iface %p, rendering_controls %p stub!\n", iface, rendering_controls);
++    if (!neutron_d2d_float_intermediates())
++    {
++        FIXME("iface %p, rendering_controls %p stub!\n", iface, rendering_controls);
++        return;
++    }
++    TRACE("iface %p, rendering_controls %p.\n", iface, rendering_controls);
++    if (context->rendering_controls_set)
++    {
++        *rendering_controls = context->rendering_controls;
++        return;
++    }
++    /* Windows' defaults (probe70, WARP): precision unknown, tiles 1024 x 1024. */
++    rendering_controls->bufferPrecision = D2D1_BUFFER_PRECISION_UNKNOWN;
++    rendering_controls->tileSize.width = 1024;
++    rendering_controls->tileSize.height = 1024;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_SetPrimitiveBlend(ID2D1DeviceContext6 *iface,
+@@ -6154,6 +6200,45 @@
+     output->bitmap = NULL;
+ }
+ 
++/* NEUTRON FLOAT INTERMEDIATES: the precision an effect draws in, the way Windows picks it (probe70 F rows,
++ * WARP): the effect's PRECISION property wins when set (32f beats a context set to 8bpc); else the
++ * context's rendering-controls precision (8bpc forces 8-bit even for a float source, 16f gives half
++ * floats, 32f floats); else (unknown, the default) the highest precision among the effect's inputs
++ * (an 8-bit bitmap stays 8-bit, a 32f bitmap keeps floats). UNKNOWN out = today's 8-bit path. */
++static D2D1_BUFFER_PRECISION d2d_effect_format_precision(DXGI_FORMAT format)
++{
++    switch (format)
++    {
++        case DXGI_FORMAT_R32G32B32A32_FLOAT: return D2D1_BUFFER_PRECISION_32BPC_FLOAT;
++        case DXGI_FORMAT_R16G16B16A16_FLOAT: return D2D1_BUFFER_PRECISION_16BPC_FLOAT;
++        case DXGI_FORMAT_R16G16B16A16_UNORM: return D2D1_BUFFER_PRECISION_16BPC_UNORM;
++        default: return D2D1_BUFFER_PRECISION_8BPC_UNORM;
++    }
++}
++
++static D2D1_BUFFER_PRECISION d2d_effect_precision(struct d2d_device_context *context, struct d2d_effect *effect,
++        const struct d2d_effect_output *inputs, unsigned int count)
++{
++    D2D1_BUFFER_PRECISION precision = D2D1_BUFFER_PRECISION_UNKNOWN, p;
++    unsigned int i;
++
++    if (!neutron_d2d_float_intermediates())
++        return D2D1_BUFFER_PRECISION_UNKNOWN;
++    if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE_ENUM,
++            (BYTE *)&precision, sizeof(precision))))
++        precision = D2D1_BUFFER_PRECISION_UNKNOWN;
++    if (precision != D2D1_BUFFER_PRECISION_UNKNOWN)
++        return precision;
++    if (context->rendering_controls_set && context->rendering_controls.bufferPrecision != D2D1_BUFFER_PRECISION_UNKNOWN)
++        return context->rendering_controls.bufferPrecision;
++    for (i = 0; i < count; ++i)
++    {
++        if (inputs[i].bitmap && (p = d2d_effect_format_precision(inputs[i].bitmap->format.format)) > precision)
++            precision = p;
++    }
++    return precision;
++}
++
+ static HRESULT d2d_effect_create_target(struct d2d_device_context *context, const struct d2d_bitmap *like,
+         unsigned int width, unsigned int height, struct d2d_bitmap **bitmap)
+ {
+@@ -6162,7 +6247,15 @@
+ 
+     if (!width || !height || width > D2D_EFFECT_MAX_SIZE || height > D2D_EFFECT_MAX_SIZE)
+         return E_FAIL;
+-    desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    /* NEUTRON FLOAT INTERMEDIATES: the precision of the effect being drawn. Not covered: 8bpc sRGB
++     * (kept as B8G8R8A8, as before). */
++    switch (context->effect_precision)
++    {
++        case D2D1_BUFFER_PRECISION_32BPC_FLOAT: desc.pixelFormat.format = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
++        case D2D1_BUFFER_PRECISION_16BPC_FLOAT: desc.pixelFormat.format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
++        case D2D1_BUFFER_PRECISION_16BPC_UNORM: desc.pixelFormat.format = DXGI_FORMAT_R16G16B16A16_UNORM; break;
++        default: desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
++    }
+     desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+     desc.dpiX = like->dpi_x;
+     desc.dpiY = like->dpi_y;
+@@ -6916,6 +7009,7 @@
+ static HRESULT d2d_device_context_render_effect(struct d2d_device_context *context, ID2D1Image *image,
+         struct d2d_effect_output *out, unsigned int depth)
+ {
++    D2D1_BUFFER_PRECISION prev_precision;
+     struct d2d_effect_resources *res;
+     struct d2d_effect_output in;
+     struct d2d_effect *effect;
+@@ -6976,7 +7070,11 @@
+         }
+         if (SUCCEEDED(hr) && count && SUCCEEDED(hr = d2d_effect_resources_get(context, &res)))
+         {
++            D2D1_BUFFER_PRECISION prev_precision = context->effect_precision;
++
++            context->effect_precision = d2d_effect_precision(context, effect, inputs, count);
+             hr = d2d_effect_render_composite(context, res, inputs, count, out);
++            context->effect_precision = prev_precision;
+             IUnknown_Release(&res->IUnknown_iface);
+         }
+         else if (SUCCEEDED(hr))
+@@ -6997,6 +7095,8 @@
+         d2d_effect_output_release(&in);
+         return hr;
+     }
++    prev_precision = context->effect_precision;
++    context->effect_precision = d2d_effect_precision(context, effect, &in, 1);
+     if (IsEqualGUID(&id, &CLSID_D2D1GaussianBlur))
+         hr = d2d_effect_render_blur(context, res, effect, &in, out);
+     else if (IsEqualGUID(&id, &CLSID_D2D1Shadow))
+@@ -7005,6 +7105,7 @@
+         hr = d2d_effect_render_3d(context, res, effect, &in, out);
+     else
+         hr = d2d_effect_render_affine(context, res, effect, &in, out);
++    context->effect_precision = prev_precision;
+     IUnknown_Release(&res->IUnknown_iface);
+     d2d_effect_output_release(&in);
+     return hr;

@@ -1,0 +1,424 @@
+d2d1: Gaussian Blur / Shadow with Direct2D's own structure (radius, downscale grid, bounds) (NEUTRON)
+
+On top of gttd's d2d1-gt-effects.mypatch and gtfill's d2d1-transformed-live-source.mypatch.
+
+What he saw: vMix 29's GT Title Designer sizes every effect surface from GetImageLocalBounds and draws
+drop shadows (Shadow effect, balanced, sigma 3 / 5 / 9 in the shipped templates) through our d2d1. gttd's
+blur grew every side by ceil(3 sigma) and blurred at full resolution; Windows' bounds and pixels differ.
+
+Windows behavior (measured on his Windows 11 box with the d2dblurpx / d2dblurpx3 probes, WARP, float target):
+- sigma < 1/6 px: no blur. Full resolution while the kernel fits: taps = Gaussian of sigma normalised over an
+  odd radius R = odd >= ceil(c sigma) - 1 (texel-pair bilinear taps), c = 3 quality (R <= 5, sigma <= 2),
+  c = 2.5 speed/balanced (R <= 3, sigma < 1.6).
+- Above that the image is downscaled by k = max(2, (sigma + 6) / D) (D = 6 quality, 4 speed/balanced),
+  blurred with r = ceil(c sigma / k) - 1 low-resolution taps, and interpolated back up. The low-resolution
+  samples sit on a grid fixed in the image's local space (sample j centered on pixel position k j), which is
+  why the left/top growth depends only on sigma and mode while the right/bottom growth varies with where the
+  input ends (and with an integer translation of the input).
+- Balanced (trilinear) reaches one more low-resolution sample per side when k is fractional.
+- Shadow alpha == Gaussian Blur alpha in every case.
+
+Implementation: d2d_blur_windows_plan / _span give k, r and the output rect for drawing and for
+GetImageLocalBounds alike; drawing = downscale (tent filter of half-width k, one new pixel shader),
+blur on the low-resolution texture (existing blur shader), upscale (same new shader, linear; balanced at a
+fractional k blends a half-width-2 tent by frac(log2 k), INFERRED from the mip level blend).
+
+Not covered (residuals, see d2dblur/NOTES.md): at a fractional k the right/bottom edge can still differ by
+1-3 px, and sigma >= 15 differs by a few px (exact grid phase there unknown); hard border mode keeps gttd's
+path; our intermediates are 8-bit, so very faint tails (below 1/255) are cut where a float target keeps them.
+
+Lab evidence (runtime 11.10-236bl = 236gf + this d2d1, n=2 identical runs each, kill switch on the same build
+== 236gf exactly):
+- gttd's d2dblur2 (510 Windows rows): 378 equal (kill switch: 128); sigma <= 2: 255/255.
+- d2dblurpx: GetImageLocalBounds 129/198 cases equal (kill: 40); d2dblurpx3 width/translation tables 25/63
+  (kill: 1). d2dbounds: 28 Windows lines differ (kill: 40); the blur ones left are sigma 2.5/3/10 bottom edges.
+- Pixel rows (k = 1 and 2) match Windows within 8-bit quantisation.
+
+Kill switch: NEUTRON_D2D_BLUR_WINDOWS=0 (gttd's 3-sigma blur and bounds).
+
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -5806,6 +5806,41 @@
+     "    return sum;\n"
+     "}\n";
+ 
++/* NEUTRON: one direction of the Windows blur's resampling (NEUTRON_D2D_BLUR_WINDOWS): output texel o along
++ * the axis reads around input texel coordinate c = a.x * o + a.y with a triangle (tent) filter of half-width
++ * a.w input texels, normalised over the whole tent so the image's edges fade out. a.z = 0 for x, 1 for y.
++ * Downscale: a.x = a.w = k, b.x = 1. Upscale: a.x = 1 / k, a.w = 1 (linear interpolation) or 2 (trilinear
++ * reach); the result is the half-width-1 tent blended with the a.w tent by b.x. */
++static const char d2d_effect_down_ps_code[] =
++    "Texture2D t : register(t0);\n"
++    "cbuffer cb : register(b0)\n"
++    "{\n"
++    "    float4 a;\n"
++    "    float4 b;\n"
++    "};\n"
++    "float4 main(float4 position : SV_Position) : SV_Target\n"
++    "{\n"
++    "    int2 o = int2(position.xy);\n"
++    "    float c = a.x * (a.z > 0.5 ? o.y : o.x) + a.y;\n"
++    "    int lo = (int)ceil(c - a.w + 1e-4), hi = (int)floor(c + a.w - 1e-4), i;\n"
++    "    float4 sum = 0.0, sum1 = 0.0;\n"
++    "    float total = 0.0, total1 = 0.0;\n"
++    "    [loop] for (i = lo; i <= hi && i < lo + 256; ++i)\n"
++    "    {\n"
++    "        float w = 1.0 - abs(i - c) / a.w;\n"
++    "        int2 p = a.z > 0.5 ? int2(o.x, i) : int2(i, o.y);\n"
++    "        float w1 = max(1.0 - abs(i - c), 0.0);\n"
++    "        float4 v = t.Load(int3(p, 0));\n"
++    "        sum += v * w;\n"
++    "        total += w;\n"
++    "        sum1 += v * w1;\n"
++    "        total1 += w1;\n"
++    "    }\n"
++    "    sum = total > 0.0 ? sum / total : sum;\n"
++    "    sum1 = total1 > 0.0 ? sum1 / total1 : sum1;\n"
++    "    return lerp(sum1, sum, b.x);\n"
++    "}\n";
++
+ /* NEUTRON: Source-over of two positioned images (Composite effect, D2D1_COMPOSITE_MODE_SOURCE_OVER):
+  * t0 is the destination, t1 the source drawn over it. xform0/xform1.xy are added to the output pixel to
+  * give each input's pixel, .zw are one over that input's size; outside an input is transparent. */
+@@ -5885,6 +5920,7 @@
+ 
+ static ID3D10Blob *d2d_cached_effect_vs, *d2d_cached_effect_affine_ps, *d2d_cached_effect_blur_ps;
+ static ID3D10Blob *d2d_cached_effect_composite_ps, *d2d_cached_effect_tint_ps, *d2d_cached_effect_persp_ps;
++static ID3D10Blob *d2d_cached_effect_down_ps;
+ 
+ static CRITICAL_SECTION d2d_effect_cache_cs;
+ static CRITICAL_SECTION_DEBUG d2d_effect_cache_cs_debug =
+@@ -5912,6 +5948,7 @@
+         {d2d_effect_composite_ps_code, sizeof(d2d_effect_composite_ps_code) - 1, "ps_4_0", &d2d_cached_effect_composite_ps},
+         {d2d_effect_tint_ps_code, sizeof(d2d_effect_tint_ps_code) - 1, "ps_4_0", &d2d_cached_effect_tint_ps},
+         {d2d_effect_persp_ps_code, sizeof(d2d_effect_persp_ps_code) - 1, "ps_4_0", &d2d_cached_effect_persp_ps},
++        {d2d_effect_down_ps_code, sizeof(d2d_effect_down_ps_code) - 1, "ps_4_0", &d2d_cached_effect_down_ps},
+     };
+     ID3D10Blob *compiled, *errors;
+     HRESULT hr = S_OK;
+@@ -5948,7 +5985,7 @@
+ 
+     ID3DDeviceContextState *state;
+     ID3D11VertexShader *vs;
+-    ID3D11PixelShader *affine_ps, *blur_ps, *composite_ps, *tint_ps, *persp_ps;
++    ID3D11PixelShader *affine_ps, *blur_ps, *composite_ps, *tint_ps, *persp_ps, *down_ps;
+     ID3D11Buffer *cb;
+     ID3D11RasterizerState *rs;
+     ID3D11SamplerState *samplers[2][2]; /* [linear][clamp]: point or linear, transparent border or clamp */
+@@ -5993,6 +6030,7 @@
+         if (res->composite_ps) ID3D11PixelShader_Release(res->composite_ps);
+         if (res->tint_ps) ID3D11PixelShader_Release(res->tint_ps);
+         if (res->persp_ps) ID3D11PixelShader_Release(res->persp_ps);
++        if (res->down_ps) ID3D11PixelShader_Release(res->down_ps);
+         if (res->cb) ID3D11Buffer_Release(res->cb);
+         if (res->rs) ID3D11RasterizerState_Release(res->rs);
+         for (i = 0; i < 2; ++i)
+@@ -6056,6 +6094,9 @@
+     if (FAILED(hr = ID3D11Device1_CreatePixelShader(device, ID3D10Blob_GetBufferPointer(d2d_cached_effect_persp_ps),
+             ID3D10Blob_GetBufferSize(d2d_cached_effect_persp_ps), NULL, &res->persp_ps)))
+         goto fail;
++    if (FAILED(hr = ID3D11Device1_CreatePixelShader(device, ID3D10Blob_GetBufferPointer(d2d_cached_effect_down_ps),
++            ID3D10Blob_GetBufferSize(d2d_cached_effect_down_ps), NULL, &res->down_ps)))
++        goto fail;
+ 
+     cb_desc.ByteWidth = sizeof(struct d2d_effect_cb);
+     cb_desc.Usage = D3D11_USAGE_DEFAULT;
+@@ -6395,6 +6436,101 @@
+     cb->v[1][3] = (count + 3) / 4;
+ }
+ 
++/* NEUTRON: Direct2D's Gaussian blur structure, measured on Windows 11 (d2dblur probes, WARP, pixels + bounds):
++ * - sigma below 1/6 px: no blur.
++ * - Full resolution while the kernel fits: taps = Gaussian of sigma normalised over a radius R that is odd
++ *   (Direct2D samples texel pairs with bilinear taps), R = the odd number >= ceil(c sigma) - 1, at least 1;
++ *   c = 3 for D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY (R up to 5, sigma up to 2), c = 2.5 for SPEED and
++ *   BALANCED (R up to 3, sigma below 1.6).
++ * - Larger sigma: the image is downscaled by k = max(2, (sigma + 6) / D) (D = 6 quality, 4 speed/balanced),
++ *   blurred there with r = ceil(c sigma / k) - 1 low-resolution taps each side and scaled back up with linear
++ *   interpolation. The low-resolution samples sit on a grid fixed in the image's own (local) space: sample j
++ *   is centered on full-resolution pixel position k j (pixel centers), so the right/bottom growth depends on
++ *   where the input ends on that grid while the left/top growth depends only on sigma and the mode.
++ * The bounds of k = 1 and k = 2 match every Windows measurement. For a fractional k (speed/balanced above
++ * sigma 2, quality above 6) the left/top growth matches up to sigma 12 (balanced reads one more sample, see
++ * d2d_blur_windows_plan); the right/bottom edge and sigma >= 15 can still differ by a few pixels (Windows'
++ * exact grid phase there is not known). Kill switch NEUTRON_D2D_BLUR_WINDOWS=0 (keeps the 3-sigma blur). */
++static BOOL neutron_d2d_blur_windows(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        const char *e = getenv("NEUTRON_D2D_BLUR_WINDOWS");
++        enabled = !(e && e[0] == '0');
++        ERR("neutron-blur-windows: gate NEUTRON_D2D_BLUR_WINDOWS resolved to %d\n", enabled);
++    }
++    return enabled;
++}
++
++/* sigma in pixels -> downscale k (1 = full resolution) and the tap radius r at that resolution; FALSE = no blur. */
++static BOOL d2d_blur_windows_plan(float sigma, UINT32 optimization, float *k, unsigned int *r, unsigned int *extra)
++{
++    BOOL quality = optimization == D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY;
++    float c = quality ? 3.0f : 2.5f;
++    unsigned int full, max_full = quality ? 5 : 3;
++    int n;
++
++    *extra = 0;
++    if (!(sigma >= 1.0f / 6.0f))
++        return FALSE;
++    n = (int)ceilf(c * sigma) - 1;
++    full = n < 1 ? 1 : (n | 1);
++    /* Measured switch to the downscaled path: quality 2.0 full / 2.05 downscaled, speed and balanced
++     * 1.5 full / 1.6 downscaled (there with r = 1, the same 3 px left growth). */
++    if (full <= max_full && (quality ? sigma <= 2.0f : sigma < 1.6f))
++    {
++        *k = 1.0f;
++        *r = full;
++        return TRUE;
++    }
++    *k = max(2.0f, (sigma + 6.0f) / (quality ? 6.0f : 4.0f));
++    n = (int)ceilf(c * sigma / *k) - 1;
++    *r = n < 1 ? 1 : n;
++    /* Balanced samples trilinearly: at a fractional factor the next mip level is blended in and the result
++     * reaches one more low-resolution sample on each side (Windows' left growth matches this for every sigma
++     * from 2.25 to 12). At k = 2 the level is exact and nothing extra is read. */
++    if (optimization == D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED && *k > 2.0f)
++        *extra = 1;
++    return TRUE;
++}
++
++/* One axis: input pixels [p0, p1) in local pixel space -> output pixels [*x0, *x1) and the low-resolution sample
++ * range [*j0, *j1] that holds the input (before the r-tap spread). */
++static void d2d_blur_windows_span(float k, unsigned int r, unsigned int extra, int p0, int p1,
++        int *x0, int *x1, int *j0, int *j1)
++{
++    if (k == 1.0f)
++    {
++        *x0 = p0 - (int)r;
++        *x1 = p1 + (int)r;
++        *j0 = p0;
++        *j1 = p1 - 1;
++        return;
++    }
++    /* Sample j (center k j + 0.5) sees input pixel p (center p + 0.5) when |p - k j| < k. */
++    *j0 = (int)floorf(p0 / k);
++    *j1 = (int)ceilf((p1 - 1) / k);
++    /* Output pixel x is interpolated from sample j when |x - k j| < k (2 k with the trilinear reach). Windows'
++     * right/bottom edge is exclusive at k = 2 and inclusive for a fractional factor (measured; it only matters
++     * where k (j1 + r + 1) lands on a whole pixel). */
++    *x0 = (int)floorf(k * (*j0 - (int)(r + extra) - 1)) + 1;
++    if (k == 2.0f)
++        *x1 = (int)ceilf(k * (*j1 + (int)(r + extra) + 1));
++    else
++        *x1 = (int)floorf(k * (*j1 + (int)(r + extra) + 1)) + 1;
++}
++
++/* The input's pixel span on one axis, rounded out to whole pixels of its grid. */
++static void d2d_blur_windows_input_span(float lo, float hi, float s, int *p0, int *p1)
++{
++    *p0 = (int)floorf(lo * s + 1e-3f);
++    *p1 = (int)ceilf(hi * s - 1e-3f);
++    if (*p1 <= *p0)
++        *p1 = *p0 + 1;
++}
++
+ /* How many whole pixels a blur of sigma DIPs at scale s spreads the image on each side; 0 = no blur at all.
+  * One rule for drawing (d2d_effect_blur) and for GetImageLocalBounds (d2d_effect_image_bounds). */
+ static BOOL d2d_effect_blur_extent(float sigma, float sx, float sy, D2D1_BORDER_MODE border,
+@@ -6413,8 +6549,67 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON: one axis of the Windows-structured blur (see neutron_d2d_blur_windows): downscale by k into
++ * low-resolution samples, blur there with r taps, interpolate back up. src is the input on its own grid,
++ * p0 its first pixel on the local grid; *dst gets the output, whose first pixel is x0. */
++static HRESULT d2d_blur_windows_axis(struct d2d_device_context *context, struct d2d_effect_resources *res,
++        struct d2d_bitmap *src, BOOL vertical, float sigma, float k, unsigned int r, unsigned int extra,
++        int p0, int x0, int x1, int j0, int j1, struct d2d_bitmap **dst)
++{
++    unsigned int w = src->pixel_size.width, h = src->pixel_size.height;
++    unsigned int n = j1 - j0 + 1 + 2 * r;
++    struct d2d_bitmap *low, *blurred;
++    struct d2d_effect_cb cb;
++    HRESULT hr;
++
++    if (FAILED(hr = d2d_effect_create_target(context, src, vertical ? w : n, vertical ? n : h, &low)))
++        return hr;
++    if (FAILED(hr = d2d_effect_create_target(context, src, vertical ? w : n, vertical ? n : h, &blurred)))
++    {
++        ID2D1Bitmap1_Release(&low->ID2D1Bitmap1_iface);
++        return hr;
++    }
++    if (FAILED(hr = d2d_effect_create_target(context, src, vertical ? w : (unsigned int)(x1 - x0),
++            vertical ? (unsigned int)(x1 - x0) : h, dst)))
++    {
++        ID2D1Bitmap1_Release(&blurred->ID2D1Bitmap1_iface);
++        ID2D1Bitmap1_Release(&low->ID2D1Bitmap1_iface);
++        return hr;
++    }
++
++    /* Low-resolution texel o is sample j = o + j0 - r, centered on input texel k j - p0. */
++    memset(&cb, 0, sizeof(cb));
++    cb.v[0][0] = k;
++    cb.v[0][1] = k * (j0 - (int)r) - p0;
++    cb.v[0][2] = vertical ? 1.0f : 0.0f;
++    cb.v[0][3] = k;
++    cb.v[1][0] = 1.0f;
++    d2d_effect_pass(context, res, res->down_ps, res->samplers[0][0], &cb, src, NULL, low);
++
++    memset(&cb, 0, sizeof(cb));
++    cb.v[0][2] = 1.0f / low->pixel_size.width;
++    cb.v[0][3] = 1.0f / low->pixel_size.height;
++    d2d_effect_blur_kernel(&cb, sigma / k, r, vertical ? 0.0f : 1.0f, vertical ? 1.0f : 0.0f);
++    d2d_effect_pass(context, res, res->blur_ps, res->samplers[1][0], &cb, low, NULL, blurred);
++
++    /* Output pixel x reads the samples around x / k: low texel x / k - (j0 - r). */
++    memset(&cb, 0, sizeof(cb));
++    cb.v[0][0] = 1.0f / k;
++    cb.v[0][1] = x0 / k - (j0 - (int)r);
++    cb.v[0][2] = vertical ? 1.0f : 0.0f;
++    cb.v[0][3] = 1.0f + extra;
++    /* INFERRED: the trilinear level blend; log2(k) past its whole part is the coarser level's weight. */
++    cb.v[1][0] = extra ? log2f(k) - floorf(log2f(k)) : 1.0f;
++    d2d_effect_pass(context, res, res->down_ps, res->samplers[0][0], &cb, blurred, NULL, *dst);
++
++    ID2D1Bitmap1_Release(&blurred->ID2D1Bitmap1_iface);
++    ID2D1Bitmap1_Release(&low->ID2D1Bitmap1_iface);
++    return S_OK;
++}
++
+ static HRESULT d2d_effect_blur(struct d2d_device_context *context, struct d2d_effect_resources *res,
+-        float sigma, D2D1_BORDER_MODE border, const struct d2d_effect_output *in, struct d2d_effect_output *out)
++        float sigma, UINT32 optimization, D2D1_BORDER_MODE border, const struct d2d_effect_output *in,
++        struct d2d_effect_output *out)
+ {
+     float sx = in->bitmap->dpi_x / 96.0f, sy = in->bitmap->dpi_y / 96.0f;
+     unsigned int width, height, rx, ry, grow_x, grow_y;
+@@ -6422,7 +6617,45 @@
+     struct d2d_effect_cb cb;
+     HRESULT hr;
+ 
+-    if (!d2d_effect_blur_extent(sigma, sx, sy, border, &rx, &ry, &grow_x, &grow_y))
++    if (neutron_d2d_blur_windows() && border == D2D1_BORDER_MODE_SOFT)
++    {
++        int px0, px1, py0, py1, x0, x1, y0, y1, jx0, jx1, jy0, jy1;
++        unsigned int r, extra;
++        float k;
++
++        if (!d2d_blur_windows_plan(sigma * max(sx, sy), optimization, &k, &r, &extra))
++        {
++            *out = *in;
++            ID2D1Bitmap1_AddRef(&out->bitmap->ID2D1Bitmap1_iface);
++            return S_OK;
++        }
++        WARN("neutron-blur-windows: sigma %.3f optimization %u -> k %.4f r %u.\n", sigma, optimization, k, r);
++        if (k > 1.0f)
++        {
++            d2d_blur_windows_input_span(in->rect.left, in->rect.right, sx, &px0, &px1);
++            d2d_blur_windows_input_span(in->rect.top, in->rect.bottom, sy, &py0, &py1);
++            px1 = px0 + in->bitmap->pixel_size.width;
++            py1 = py0 + in->bitmap->pixel_size.height;
++            d2d_blur_windows_span(k, r, extra, px0, px1, &x0, &x1, &jx0, &jx1);
++            d2d_blur_windows_span(k, r, extra, py0, py1, &y0, &y1, &jy0, &jy1);
++            if (FAILED(hr = d2d_blur_windows_axis(context, res, in->bitmap, FALSE, sigma * sx, k, r, extra,
++                    px0, x0, x1, jx0, jx1, &tmp)))
++                return hr;
++            hr = d2d_blur_windows_axis(context, res, tmp, TRUE, sigma * sy, k, r, extra, py0, y0, y1, jy0, jy1,
++                    &out->bitmap);
++            ID2D1Bitmap1_Release(&tmp->ID2D1Bitmap1_iface);
++            if (FAILED(hr))
++                return hr;
++            out->rect.left = x0 / sx;
++            out->rect.top = y0 / sy;
++            out->rect.right = x1 / sx;
++            out->rect.bottom = y1 / sy;
++            return S_OK;
++        }
++        /* Full resolution: the existing two passes with Windows' radius. */
++        rx = ry = grow_x = grow_y = r;
++    }
++    else if (!d2d_effect_blur_extent(sigma, sx, sy, border, &rx, &ry, &grow_x, &grow_y))
+     {
+         *out = *in;
+         ID2D1Bitmap1_AddRef(&out->bitmap->ID2D1Bitmap1_iface);
+@@ -6469,13 +6702,16 @@
+         struct d2d_effect *effect, const struct d2d_effect_output *in, struct d2d_effect_output *out)
+ {
+     D2D1_BORDER_MODE border = D2D1_BORDER_MODE_SOFT;
++    UINT32 optimization = D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED;
+     float sigma = 3.0f;
+ 
+     ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+             D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
+     ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+             D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&border, sizeof(border));
+-    return d2d_effect_blur(context, res, sigma, border, in, out);
++    ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
++            D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&optimization, sizeof(optimization));
++    return d2d_effect_blur(context, res, sigma, optimization, border, in, out);
+ }
+ 
+ /* NEUTRON: Shadow = the input's alpha, blurred (soft border, as Windows' shadow spreads past its input),
+@@ -6486,6 +6722,7 @@
+     D2D_VECTOR_4F color = {0.0f, 0.0f, 0.0f, 1.0f};
+     struct d2d_effect_output blurred;
+     struct d2d_effect_cb cb;
++    UINT32 optimization = D2D1_SHADOW_OPTIMIZATION_BALANCED;
+     float sigma = 3.0f;
+     HRESULT hr;
+ 
+@@ -6493,8 +6730,10 @@
+             D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
+     ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_COLOR,
+             D2D1_PROPERTY_TYPE_VECTOR4, (BYTE *)&color, sizeof(color));
++    ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_OPTIMIZATION,
++            D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&optimization, sizeof(optimization));
+ 
+-    if (FAILED(hr = d2d_effect_blur(context, res, sigma, D2D1_BORDER_MODE_SOFT, in, &blurred)))
++    if (FAILED(hr = d2d_effect_blur(context, res, sigma, optimization, D2D1_BORDER_MODE_SOFT, in, &blurred)))
+         return hr;
+     if (FAILED(hr = d2d_effect_create_target(context, blurred.bitmap, blurred.bitmap->pixel_size.width,
+             blurred.bitmap->pixel_size.height, &out->bitmap)))
+@@ -6776,6 +7015,7 @@
+     if (IsEqualGUID(&id, &CLSID_D2D1GaussianBlur) || IsEqualGUID(&id, &CLSID_D2D1Shadow))
+     {
+         D2D1_BORDER_MODE border = D2D1_BORDER_MODE_SOFT;
++        UINT32 optimization = D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED;
+         float sigma = 3.0f;
+ 
+         if (IsEqualGUID(&id, &CLSID_D2D1GaussianBlur))
+@@ -6784,11 +7024,34 @@
+                     D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
+             ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+                     D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&border, sizeof(border));
++            ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
++                    D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&optimization, sizeof(optimization));
+         }
+         else
+         {
+             ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
+                     D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++            ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_OPTIMIZATION,
++                    D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&optimization, sizeof(optimization));
++        }
++        if (neutron_d2d_blur_windows() && border == D2D1_BORDER_MODE_SOFT)
++        {
++            int p0, p1, q0, q1, x0, x1, y0, y1, j0, j1;
++            unsigned int r, extra;
++            float k;
++
++            *rect = in;
++            if (!d2d_blur_windows_plan(sigma * max(*sx, *sy), optimization, &k, &r, &extra))
++                return S_OK;
++            d2d_blur_windows_input_span(in.left, in.right, *sx, &p0, &p1);
++            d2d_blur_windows_input_span(in.top, in.bottom, *sy, &q0, &q1);
++            d2d_blur_windows_span(k, r, extra, p0, p1, &x0, &x1, &j0, &j1);
++            d2d_blur_windows_span(k, r, extra, q0, q1, &y0, &y1, &j0, &j1);
++            rect->left = x0 / *sx;
++            rect->top = y0 / *sy;
++            rect->right = x1 / *sx;
++            rect->bottom = y1 / *sy;
++            return S_OK;
+         }
+         d2d_effect_blur_extent(sigma, *sx, *sy, border, &rx, &ry, &grow_x, &grow_y);
+         rect->left = in.left - grow_x / *sx;
