@@ -1,0 +1,195 @@
+d2d1: a transformed geometry made over a path that is not closed yet stays bound to that path
+
+What he saw (vMix 29, GT Title Designer, found in the lab after the GT start fix): a title template's
+text draws as an outline only. "Title 0- The Classic Blue": "HEADLINE" (white fill + 1 px black
+stroke) shows only its stroke, "DESCRIPTION" (black fill, no stroke) is missing, while the
+template's own Windows-made thumbnail shows both filled. Bars and gradients match.
+
+Mechanism: GT builds text from glyph outlines as CreatePathGeometry -> Open -> SetFillMode(WINDING)
+-> figures -> CreateTransformedGeometry(path) -> sink Close -> FillGeometry/DrawGeometry on the
+transformed geometry. The transformed geometry is created while its source path is still OPEN.
+d2d_transformed_geometry_init took a by-value copy of the source's fill and outline at creation.
+An open path has no fill yet (it is triangulated after Close; with our lazy tessellation the
+source is only marked pending at Close, so the transformed geometry was never marked pending),
+so the text's fill stayed empty forever. The outline is built per EndFigure and happened to be
+complete, so only the stroke showed. A source that still grows after the copy also left the
+copied outline pointing at arrays d2d_array_reserve() may have reallocated.
+
+Windows: an ID2D1TransformedGeometry is a reference to its source plus a matrix and draws what
+the source holds when it is drawn (GT's own Windows thumbnail, made by the same call order,
+shows the fill).
+
+Fix: a transformed geometry created over a path that is not closed yet (or over a chain of
+transformed geometries ending in one) stays bound to it: its fill is pending, and at draw time
+(require_tessellation for fills, require_outline for strokes) the outline is copied from the
+source again and, once the source is closed, the source's fill is resolved and copied. While the
+source is still open a fill draws nothing and stays pending. After Close the copy is final.
+Transformed geometries over closed sources (the usual order) take the unchanged path.
+
+Not covered: geometry groups keep their snapshot semantics (an open member counts as empty, as
+the existing group note says). Font: the template asks for "Century Gothic" Bold, which is not in
+the prefix, not shipped by vMix/GT, and (INFERRED) not part of a default Windows 11 install
+(Microsoft Office ships it); GT shows a fallback face -- a separate delta, no font is installed.
+
+Lab evidence (runtime 11.10-236gf = 236gt + this d2d1, same build for the kill-switch arms):
+- Probe (D3D11 + ID2D1DeviceContext on a DXGI surface, as GT; 8 cases incl. GT's order, gradient
+  brush, transformed-of-transformed, transform made mid-path): base 236gt 2/2 and kill 2/2 -> the 5
+  transform-before-Close fills EMPTY; fix 2/2 -> all FILLED, winding hole kept clear, strokes same.
+- GT Designer with the template: see the lab notes (fix n=2 filled like the thumbnail, kill n=1
+  and base n=1 outline only).
+- Wine d2d1 tests: no new real failures (see notes).
+
+Kill switch: NEUTRON_D2D_TRANSFORMED_FILL=0 (restores the snapshot taken at creation).
+
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -1300,6 +1300,10 @@
+         {
+             ID2D1Geometry *src_geometry;
+             D2D_MATRIX_3X2_F transform;
++            /* NEUTRON TRANSFORMED LIVE SOURCE: TRUE while the source path (or the path under a
++             * chain of transformed geometries) was not closed yet when this geometry was made.
++             * The fill and outline copies are then refreshed from the source at draw time. */
++            LONG src_live;
+         } transformed;
+         struct
+         {
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -4513,6 +4513,7 @@
+ 
+ static const struct ID2D1GeometryGroupVtbl d2d_geometry_group_vtbl;
+ static const struct ID2D1TransformedGeometryVtbl d2d_transformed_geometry_vtbl;
++static const struct ID2D1PathGeometry1Vtbl d2d_path_geometry_vtbl;
+ 
+ /* NEUTRON LAZY TESSELLATION: run the work Close used to do, once, on first fill.
+  *
+@@ -4592,9 +4593,74 @@
+ /* NEUTRON LAZY GROUP PATH: defined below, next to d2d_geometry_group_init. */
+ static HRESULT d2d_geometry_group_require_path(struct d2d_geometry *geometry);
+ 
++/* NEUTRON TRANSFORMED LIVE SOURCE (kill switch NEUTRON_D2D_TRANSFORMED_FILL=0).
++ *
++ * What he saw: vMix GT Title Designer draws a title's text as an outline only -- "HEADLINE"
++ * shows its 1 px stroke but no white fill, "DESCRIPTION" (fill, no stroke) is missing --
++ * while the template's own Windows-made thumbnail shows filled text.
++ *
++ * GT builds text as CreatePathGeometry -> Open -> glyph figures -> CreateTransformedGeometry
++ * -> Close -> FillGeometry/DrawGeometry(transformed). The transformed geometry is created
++ * while its source path is still OPEN. On Windows an ID2D1TransformedGeometry is a reference
++ * to its source plus a matrix: it draws whatever the source holds when it is drawn. Ours took
++ * a by-value copy of the source's fill and outline at creation. The fill of an open path is
++ * empty (it is only triangulated after Close), so the text's fill stayed empty forever; the
++ * outline happened to be complete (built per figure), so only the stroke showed. A source
++ * that still grows after the copy also leaves the copied outline pointing at arrays that
++ * d2d_array_reserve() may have reallocated.
++ *
++ * Mirror Windows: such a transformed geometry stays bound to its source -- at draw time its
++ * outline and fill are taken from the source again, until the source is closed (a closed
++ * path never changes, so the last copy after Close is final). Sources closed before
++ * CreateTransformedGeometry (the usual order) are unaffected: their copy is already final. */
++static BOOL neutron_transformed_live(void)
++{
++    static int v = -1;
++
++    if (v < 0)
++    {
++        char buf[8];
++
++        v = !(GetEnvironmentVariableA("NEUTRON_D2D_TRANSFORMED_FILL", buf, sizeof(buf)) && buf[0] == '0');
++        if (!v)
++            ERR("neutron-transformed-live: off (NEUTRON_D2D_TRANSFORMED_FILL=0) -- a transformed geometry made "
++                "over an open path keeps the empty fill it was created with\n");
++    }
++    return v;
++}
++
++/* TRUE while the path under a (chain of) transformed geometry can still change. */
++static BOOL d2d_geometry_source_open(struct d2d_geometry *geometry)
++{
++    while (geometry->ID2D1Geometry_iface.lpVtbl == (const ID2D1GeometryVtbl *)&d2d_transformed_geometry_vtbl)
++        geometry = unsafe_impl_from_ID2D1Geometry(geometry->u.transformed.src_geometry);
++    return geometry->ID2D1Geometry_iface.lpVtbl == (const ID2D1GeometryVtbl *)&d2d_path_geometry_vtbl
++            && geometry->u.path.state != D2D_GEOMETRY_STATE_CLOSED
++            && geometry->u.path.state != D2D_GEOMETRY_STATE_ERROR;
++}
++
++/* Refresh a live transformed geometry's outline from its source; returns TRUE while the
++ * source is still open (the fill must stay pending then). */
++static BOOL d2d_transformed_geometry_sync_outline(struct d2d_geometry *geometry)
++{
++    struct d2d_geometry *src_impl;
++    BOOL open;
++
++    if (!InterlockedCompareExchange(&geometry->u.transformed.src_live, 0, 0))
++        return FALSE;
++    src_impl = unsafe_impl_from_ID2D1Geometry(geometry->u.transformed.src_geometry);
++    if (src_impl->ID2D1Geometry_iface.lpVtbl == (const ID2D1GeometryVtbl *)&d2d_transformed_geometry_vtbl)
++        d2d_transformed_geometry_sync_outline(src_impl);
++    open = d2d_geometry_source_open(src_impl);
++    geometry->outline = src_impl->outline;
++    if (!open)
++        InterlockedExchange(&geometry->u.transformed.src_live, 0);
++    return open;
++}
++
+ HRESULT d2d_geometry_require_tessellation(struct d2d_geometry *geometry)
+ {
+-    LONG prev;
++    LONG prev, rearm = 0;
+ 
+     if (!InterlockedCompareExchange(&geometry->tess_pending, 0, 0))
+         return geometry->tess_hr;
+@@ -4626,7 +4692,14 @@
+         /* Same by-value copy as a group, from the geometry it wraps. */
+         struct d2d_geometry *src_impl = unsafe_impl_from_ID2D1Geometry(geometry->u.transformed.src_geometry);
+ 
+-        if (SUCCEEDED(geometry->tess_hr = d2d_geometry_require_tessellation(src_impl)))
++        /* NEUTRON TRANSFORMED LIVE SOURCE: a source that is still open has no fill yet --
++         * draw nothing now and resolve again on the next fill. */
++        if (d2d_transformed_geometry_sync_outline(geometry))
++        {
++            geometry->tess_hr = S_OK;
++            rearm = 1;
++        }
++        else if (SUCCEEDED(geometry->tess_hr = d2d_geometry_require_tessellation(src_impl)))
+             geometry->fill = src_impl->fill;
+     }
+     else
+@@ -4634,7 +4707,7 @@
+         geometry->tess_hr = d2d_geometry_tessellate_now(geometry);
+     }
+ 
+-    InterlockedExchange(&geometry->tess_pending, 0);   /* publishes the result to waiters */
++    InterlockedExchange(&geometry->tess_pending, rearm);   /* publishes the result to waiters */
+     return geometry->tess_hr;
+ }
+ 
+@@ -7417,6 +7490,14 @@
+      * copying that without following up made a transformed path draw nothing. */
+     if (InterlockedCompareExchange(&src_impl->tess_pending, 0, 0))
+         InterlockedExchange(&geometry->tess_pending, 1);
++    /* NEUTRON TRANSFORMED LIVE SOURCE: the source is not closed yet (GT Title Designer makes
++     * its text's transformed geometry before closing the glyph path): stay bound to it. */
++    geometry->u.transformed.src_live = 0;
++    if (neutron_transformed_live() && d2d_geometry_source_open(src_impl))
++    {
++        InterlockedExchange(&geometry->u.transformed.src_live, 1);
++        InterlockedExchange(&geometry->tess_pending, 1);
++    }
+ }
+ 
+ static inline struct d2d_geometry *impl_from_ID2D1GeometryGroup(ID2D1GeometryGroup *iface)
+@@ -7940,6 +8021,12 @@
+  * outside geometry.c (d2d_device_context_draw_geometry) go through this. */
+ HRESULT d2d_geometry_require_outline(struct d2d_geometry *geometry)
+ {
++    /* NEUTRON TRANSFORMED LIVE SOURCE: strokes read the outline copy, refresh it first. */
++    if (geometry->ID2D1Geometry_iface.lpVtbl == (const ID2D1GeometryVtbl *)&d2d_transformed_geometry_vtbl)
++    {
++        d2d_transformed_geometry_sync_outline(geometry);
++        return S_OK;
++    }
+     if (geometry->ID2D1Geometry_iface.lpVtbl != (const ID2D1GeometryVtbl *)&d2d_geometry_group_vtbl)
+         return S_OK;
+     return d2d_geometry_group_require_path(geometry);
