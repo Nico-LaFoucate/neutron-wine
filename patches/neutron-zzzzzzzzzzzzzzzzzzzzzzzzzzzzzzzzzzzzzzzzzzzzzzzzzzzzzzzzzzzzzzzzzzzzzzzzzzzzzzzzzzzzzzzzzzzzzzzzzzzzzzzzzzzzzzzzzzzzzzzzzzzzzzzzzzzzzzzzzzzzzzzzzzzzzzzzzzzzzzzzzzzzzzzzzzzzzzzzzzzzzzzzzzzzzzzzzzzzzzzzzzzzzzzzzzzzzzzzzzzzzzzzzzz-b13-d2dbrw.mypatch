@@ -1,0 +1,128 @@
+From: Neutron lab (dcblit2)
+Subject: [PATCH] d2d1: devices borrow the process shader cache's blobs; never AddRef/Release the compiler's blob per device
+
+What was seen (238 regression pass, reg238b, 12-01): Wine's d2d1 conformance test (d2d1_test.exe) died at ~17-30 s with
+"Fatal glibc error: pthread_mutex_lock.c:436 ... FUTEX_OWNER_DIED" (t1 t2 own-device ON, k2 with NEUTRON_DCOMP_OWN_DEVICE=0).
+The glibc abort is a side effect: the test dereferenced NULL after "Failed to create render target", the unhandled access
+violation terminated the process, and threads killed inside NVIDIA's libnvidia-glsi PI mutex left a waiter with
+FUTEX_OWNER_DIED (cores of t1/t2: main thread in NtTerminateProcess with an EXCEPTION_RECORD on its stack).
+
+Mechanism (lab, SOLID for the memory, INFERRED for the refcount): d2d1's NEUTRON SHADER CACHE compiles the shape shaders
+once per process and every ID2D1Device took and dropped a reference on the SAME ID3D10Blob objects, from whatever thread
+created or released it. `neutron prefix provision` installs Microsoft's d3dcompiler_47 natively; with it, a cached blob's
+buffer was freed while the cache still held it: a lab d2d1 that keeps a copy of each cached blob logged "shape_vs 0 (2408
+bytes) CHANGED bytes +0x960..+0x963: now d8937c00 was 00000000" -- the last slot of a freed Wine heap block, pointing at the
+block's own header 0x7c93d8, i.e. the blob's memory was on the free list -- then DXVK "D3D11: Shader hash validation
+failed", "Failed to create render target" and the test's NULL dereference. With Wine's builtin d3dcompiler (atomic
+reference count) no blob ever changed.
+
+Windows: d2d1's shaders are compiled bytecode inside d2d1.dll's own image, owned by d2d1 and never reference counted per
+device or per thread.
+
+Fix (same structure): the process cache keeps the one reference it took when it compiled the shaders (never released,
+like static bytecode); a device only borrows the blobs and never calls AddRef/Release on them. The effect-shader cache
+already worked this way (no per-device references).
+
+Not covered (separate failures seen in the same runs, not fixed here):
+- dwrite factory_get_system_collection reads factory->system_collections[] again after dropping its own reference; a
+  concurrent release can NULL it -> access violation reading 0 (fm3 with this fix, am1 without it).
+- intermittent "Failed to create Vulkan device: VK_ERROR_INITIALIZATION_FAILED" under the test's device churn (usually
+  recovered by DXVK's safe-mode retry; t2 died on it).
+- DXVK d3d11+0x4e485 access violation reading 0x44 (t1, dgm1); cause not identified (possibly another freed blob).
+
+Kill switch: NEUTRON_D2D_SHADER_BORROW=0 (per-device AddRef/Release of the cached blobs, as 238). Log: "neutron-gateresolved:
+NEUTRON_D2D_SHADER_BORROW".
+
+Lab evidence (12-01, lab prefixes on runtime 238 builds; d2d1_test.exe, BAR cap on, guard on, one run at a time):
+- Fresh wineboot prefix, Wine's builtin d3dcompiler: 238 x3 + 238dg (blob diagnostic) x2: 5/5 ran to the end
+  (17153 tests, 66 failures = the known todo set), 0 hash failures, 0 blob changes.
+- Same prefix + Microsoft's d3dcompiler_47 (copied from a lab prefix the CLI provisioned) + "*d3dcompiler_47"=native,builtin:
+  without the fix (238 x3, 238dg x4, this build with NEUTRON_D2D_SHADER_BORROW=0 x3): 5/10 died; 3 of them on the
+  shader-hash failure (dgm3 logged the blob change), 1 dwrite AV, 1 DXVK AV.
+  with the fix: see the results block appended below (fm*).
+  with the fix (runtime 11.10-238d2s = 238 + this d2d1 x64, fm1-fm7, alternated with the kill switch km1-km5 on the same
+  build and prefix): fix 7 runs, 0 shader-hash failures, 5 ran to the end (17153/66), 2 died of the dwrite AV above
+  (fm3, fm5). Kill switch 5 runs: 2 shader-hash deaths (km2, km3), 3 ran to the end. n is small: the hash failure is
+  intermittent (3 of 12 runs without the fix); the memory evidence (dgm3) carries the mechanism.
+- Not checked: the i386 d2d1 (built and tested x64 only); apps (Premiere/Photoshop use d2d1 heavily -- a regression look
+  is still needed); a Windows probe was not needed (Windows has no such cache).
+---
+--- a/dlls/d2d1/device.c	2026-12-01 22:39:47.340118339 -0500
++++ b/dlls/d2d1/device.c	2026-12-01 23:02:15.684825110 -0500
+@@ -23,6 +23,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
+ 
++static BOOL d2d_shader_borrow(void);
++
+ /* NEUTRON: per-phase timing of render-target creation. Creating one takes ~60ms (measured
+  * 2026-07-27) and Premiere creates hundreds while scrubbing -- 95% of the frame. */
+ #define NP_PHASE(name) do { if (neutron_perf()) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); \
+@@ -9441,13 +9443,17 @@
+         IDXGIDevice_Release(device->dxgi_device);
+         ID2D1Factory1_Release(device->factory);
+         d2d_device_indexed_objects_clear(&device->shaders);
+-        for (unsigned int i = 0; i < D2D_SHAPE_TYPE_COUNT; ++i)
++        /* NEUTRON d2d-shader-borrow: the process cache owns the blobs; a device only borrows them */
++        if (!d2d_shader_borrow())
+         {
+-            if (device->precompiled_shape_vs[i])
+-                ID3D10Blob_Release(device->precompiled_shape_vs[i]);
++            for (unsigned int i = 0; i < D2D_SHAPE_TYPE_COUNT; ++i)
++            {
++                if (device->precompiled_shape_vs[i])
++                    ID3D10Blob_Release(device->precompiled_shape_vs[i]);
++            }
++            if (device->precompiled_shape_ps)
++                ID3D10Blob_Release(device->precompiled_shape_ps);
+         }
+-        if (device->precompiled_shape_ps)
+-            ID3D10Blob_Release(device->precompiled_shape_ps);
+         free(device);
+     }
+ 
+@@ -9681,6 +9687,31 @@
+     return CONTAINING_RECORD(iface, struct d2d_device, ID2D1Device6_iface);
+ }
+ 
++/* NEUTRON d2d-shader-borrow (2026-12-01): the shader cache below hands every device the SAME blob objects, and each
++ * device took and dropped a reference on them -- from whatever thread creates or releases a device. The blob is the
++ * HLSL compiler's object, not ours: with Microsoft's d3dcompiler_47 (installed natively by `neutron prefix provision`)
++ * its reference count is not safe against concurrent AddRef/Release, so devices created and released on several
++ * threads at once (Wine's d2d1 tests: multi-threaded factories) dropped it to zero while the cache still held it. The
++ * cached shape vertex shader's buffer was freed and its memory reused (lab: 4 bytes at the end of the 2408-byte
++ * buffer became a heap free-list pointer), DXVK rejected it ("Shader hash validation failed"), and every later render
++ * target failed. Windows: d2d1's shaders are compiled bytecode inside d2d1.dll's own image -- immutable, owned by
++ * d2d1, never reference counted per device. Same here: the process cache keeps the one reference it took when it
++ * compiled the shaders (never released, like static bytecode), and a device only borrows the blobs, so no device ever
++ * touches the compiler's reference count. Kill switch NEUTRON_D2D_SHADER_BORROW=0 (per-device AddRef/Release again). */
++static BOOL d2d_shader_borrow(void)
++{
++    static LONG gate = -1;
++
++    if (gate < 0)
++    {
++        char b[8];
++        LONG v = (GetEnvironmentVariableA("NEUTRON_D2D_SHADER_BORROW", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++        if (InterlockedCompareExchange(&gate, v, -1) == -1)
++            ERR("neutron-gateresolved: NEUTRON_D2D_SHADER_BORROW = %ld\n", v);
++    }
++    return gate;
++}
++
+ /* NEUTRON SHADER CACHE.
+  *
+  * d2d_device_init ran the HLSL compiler (D3DCompile) over the shape vertex shaders and the
+@@ -9773,10 +9804,10 @@
+     for (i = 0; i < ARRAY_SIZE(shape_info); ++i)
+     {
+         device->precompiled_shape_vs[i] = d2d_cached_shape_vs[i];
+-        ID3D10Blob_AddRef(device->precompiled_shape_vs[i]);
++        if (!d2d_shader_borrow()) ID3D10Blob_AddRef(device->precompiled_shape_vs[i]);
+     }
+     device->precompiled_shape_ps = d2d_cached_shape_ps;
+-    ID3D10Blob_AddRef(device->precompiled_shape_ps);
++    if (!d2d_shader_borrow()) ID3D10Blob_AddRef(device->precompiled_shape_ps);
+ 
+     return S_OK;
+ }
