@@ -237,7 +237,8 @@ must = {
                                       b"NEUTRON_DXVK_SWAPSTATE_UNLOCKED",     # 0009, 11.10-190
                                       b"NEUTRON_DXVK_INTEL_DEVINFO",          # 0010, released in 11.10-206.1/207 as 0009 (#53)
                                       b"NEUTRON_D3D11_SHARED_CLEAR_FLUSH",    # 0012: clears on shared images go out with the flush
-                                      b"NEUTRON_DXVK_BAR_BUDGET"],            # 0013: per-process share of a small (non-ReBAR) BAR
+                                      b"NEUTRON_DXVK_BAR_BUDGET",             # 0013: per-process share of a small (non-ReBAR) BAR
+                                      b"NEUTRON_DXVK_PRESENT_INCOMPLETE"],    # 0014: format-count retry; present only an acquired image
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
                                      b"NEUTRON_DXVK_HIDE_NVIDIA"],            # dxvk-dxgi 0007: the real GPU vendor
     # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.

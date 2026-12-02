@@ -1,0 +1,147 @@
+From: Neutron lab (dcblit2)
+Subject: [PATCH] dxvk: retry the surface format query on VK_INCOMPLETE; present only an image that was acquired
+
+What was seen (lab, 12-01/12-02): Wine's d2d1 conformance test (d2d1_test.exe) on 238 died now and then with an access
+violation reading 0x44 at d3d11.dll+0x4e485 on the thread presenting a swap chain (12-01 dgm1; 12-02 b4, b9), then the
+glibc FUTEX_OWNER_DIED abort that follows any unhandled exception in that test.
+
+Mechanism (SOLID: code + log): d3d11.dll+0x4e485 is D3D11SwapChain::PresentImage reading backBuffer->info() right after
+Presenter::acquireNextImage. Every crash is preceded by "Presenter: Failed to query surface formats: VK_INCOMPLETE".
+getSupportedFormats asks the driver for the format count, then fills the list; with the NVIDIA driver and a Wayland
+surface the count can grow in between, so the fill returns VK_INCOMPLETE -- a SUCCESS code (> 0). DXVK treated it as a
+failure and returned it; recreateSwapChain passed it up, softError() passes positive codes through, and
+acquireNextImage returned VK_INCOMPLETE with no image. PresentImage only rejects status < 0 and VK_NOT_READY, so it
+went on with a null back buffer. VK_INCOMPLETE shows 16-57 times in every d2d1_test run (all arms); it kills the run
+only when it lands in the acquire path. Why the driver's count changes between the two calls is INFERRED (the WSI's
+format list for a Wayland surface follows compositor events), and it does not matter for the fix.
+
+Windows: DXGI never hands Present an image that was not acquired; the Vulkan spec's two-call pattern repeats the query
+while it returns VK_INCOMPLETE.
+
+Fix (src/dxvk/dxvk_presenter.cpp/.h, src/d3d11/d3d11_swapchain.cpp):
+- getSupportedFormats repeats count + fill while the fill returns VK_INCOMPLETE (up to 16 times; if it is still
+  changing, it keeps the list the fill returned, which is valid) and trims the list to the count the fill returned.
+- D3D11SwapChain::PresentImage presents only when acquire returned VK_SUCCESS / VK_SUBOPTIMAL_KHR with an image; any
+  other non-negative status, or no image, is handled like VK_NOT_READY (DXGI_STATUS_OCCLUDED, frame skipped).
+
+Not covered: the x64/x86 d3d9 swap chain (d3d9_swapchain.cpp has the same acquire pattern; our d3d9 comes from
+dxvk-stock) and dxvk-dxgi's presenter copy; the driver-side count change itself.
+
+Kill switch: NEUTRON_DXVK_PRESENT_INCOMPLETE=0 (old behavior). Marker/log: "NEUTRON_DXVK_PRESENT_INCOMPLETE = 1" (info,
+once per process, the first time a swap chain queries formats or presents); "...: surface format count changed, retry
+N (n=..)" and "...: acquire returned S without an image, frame skipped (n=..)" at the 1st-10th and every 1000th.
+build-external.sh: add b"NEUTRON_DXVK_PRESENT_INCOMPLETE" to must["dxvk/x86_64-windows/d3d11.dll"]
+(dcblit2/build-external-marker-0014.diff).
+Lab evidence: see dcblit2/NOTES.md 12-02 (q9 + q6-q8 base rate).
+---
+--- a/src/dxvk/dxvk_presenter.h
++++ b/src/dxvk/dxvk_presenter.h
+@@ -87,6 +87,15 @@
+    * more complicated aspects of Vulkan's
+    * window system integration.
+    */
++  /**
++   * \brief NEUTRON_DXVK_PRESENT_INCOMPLETE gate (default on)
++   *
++   * On: the surface format query retries when the format count changes
++   * between its two calls (VK_INCOMPLETE), and a swap chain only presents
++   * an image that was actually acquired. Off (=0): the old behavior.
++   */
++  bool neutronPresentIncomplete();
++
+   class Presenter : public RcObject {
+ 
+   public:
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -1044,6 +1044,28 @@
+   }
+ 
+ 
++  /* NEUTRON present-incomplete (2026-12-02): the surface format list is a
++   * count query followed by a fill. On the NVIDIA driver with a Wayland
++   * surface the count can grow in between, so the fill returns VK_INCOMPLETE
++   * (a SUCCESS code, > 0). DXVK treated it as a failure and passed it up:
++   * recreateSwapChain -> acquireNextImage returned VK_INCOMPLETE without an
++   * image, and D3D11SwapChain::PresentImage (which only rejects < 0 and
++   * VK_NOT_READY) read the null back buffer (lab: Wine's d2d1 tests died with
++   * an access violation reading 0x44 at d3d11.dll+0x4e485, after "Presenter:
++   * Failed to query surface formats: VK_INCOMPLETE"). The Vulkan two-call
++   * pattern repeats while the call returns VK_INCOMPLETE; we do the same
++   * (capped) and keep the formats the fill returned. Windows: DXGI never hands
++   * Present an unacquired buffer. Kill switch NEUTRON_DXVK_PRESENT_INCOMPLETE=0. */
++  bool neutronPresentIncomplete() {
++    static const bool s_on = [] {
++      bool on = env::getEnvVar("NEUTRON_DXVK_PRESENT_INCOMPLETE") != "0";
++      Logger::info(str::format("NEUTRON_DXVK_PRESENT_INCOMPLETE = ", on ? 1 : 0));
++      return on;
++    } ();
++    return s_on;
++  }
++
++
+   VkResult Presenter::getSupportedFormats(std::vector<VkSurfaceFormatKHR>& formats) const {
+     uint32_t numFormats = 0;
+ 
+@@ -1054,7 +1076,11 @@
+     surfaceInfo.surface = m_surface;
+ 
+     VkResult status;
+-    
++    uint32_t neutronTries = 0;
++
++  neutron_retry:
++    numFormats = 0;
++
+     if (m_device->features().extFullScreenExclusive) {
+       status = m_vki->vkGetPhysicalDeviceSurfaceFormats2KHR(
+         m_device->adapter()->handle(), &surfaceInfo, &numFormats, nullptr);
+@@ -1084,6 +1110,23 @@
+         m_device->adapter()->handle(), m_surface, &numFormats, formats.data());
+     }
+ 
++    if (status == VK_INCOMPLETE && neutronPresentIncomplete()) {
++      static std::atomic<uint32_t> s_retries = { 0u };
++      uint32_t n = ++s_retries;
++
++      if (n <= 10u || !(n % 1000u))
++        Logger::warn(str::format("NEUTRON_DXVK_PRESENT_INCOMPLETE: surface format count changed, retry ", neutronTries + 1u, " (n=", n, ")"));
++
++      if (++neutronTries < 16u)
++        goto neutron_retry;
++
++      /* still changing: keep what the fill returned, that list is valid */
++      formats.resize(numFormats);
++      status = VK_SUCCESS;
++    } else if (status == VK_SUCCESS && neutronPresentIncomplete()) {
++      formats.resize(numFormats);
++    }
++
+     if (status != VK_SUCCESS)
+       Logger::err(str::format("Presenter: Failed to query surface formats: ", status));
+ 
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -814,6 +814,22 @@
+ 
+     VkResult status = m_presenter->acquireNextImage(sync, backBuffer);
+ 
++    /* NEUTRON present-incomplete: only present an image that was acquired. A
++     * non-negative status other than VK_SUCCESS / VK_SUBOPTIMAL_KHR (e.g. a
++     * VK_INCOMPLETE passed up from swap chain recreation) or a missing image
++     * means nothing was acquired: report it like VK_NOT_READY (occluded)
++     * instead of reading a null back buffer. See dxvk_presenter.cpp. */
++    if (neutronPresentIncomplete() && status >= 0 && status != VK_NOT_READY
++     && ((status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) || backBuffer == nullptr)) {
++      static std::atomic<uint32_t> s_skips = { 0u };
++      uint32_t n = ++s_skips;
++
++      if (n <= 10u || !(n % 1000u))
++        Logger::warn(str::format("NEUTRON_DXVK_PRESENT_INCOMPLETE: acquire returned ", status, " without an image, frame skipped (n=", n, ")"));
++
++      status = VK_NOT_READY;
++    }
++
+     if (status != VK_SUCCESS && m_latency)
+       m_latency->discardTimings();
+ 
