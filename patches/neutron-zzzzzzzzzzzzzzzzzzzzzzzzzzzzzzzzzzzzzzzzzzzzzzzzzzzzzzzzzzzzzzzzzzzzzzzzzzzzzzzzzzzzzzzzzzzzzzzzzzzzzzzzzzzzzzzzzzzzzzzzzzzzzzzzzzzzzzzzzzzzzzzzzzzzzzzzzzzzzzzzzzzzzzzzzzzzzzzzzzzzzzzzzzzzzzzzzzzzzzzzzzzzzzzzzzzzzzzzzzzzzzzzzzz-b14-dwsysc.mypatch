@@ -1,0 +1,172 @@
+From: Neutron lab (dcblit2)
+Subject: [PATCH] dwrite: look up and store the system font collection under the factory lock; never call through the weak slot
+
+What was seen (238 regression pass, 12-01): Wine's d2d1 conformance test (d2d1_test.exe) died with an access violation reading
+address 0 inside dwrite.dll (fm3, fm5 with the d2d1 shader-borrow fix, am1 without it), then the glibc FUTEX_OWNER_DIED abort
+that follows any unhandled exception in that test (threads killed inside NVIDIA's PI mutex).
+
+Mechanism (SOLID): the faulting instruction is dwrite.dll+0x2a20f in shipped 238 (x64) = factory_get_system_collection
+reloading factory->system_collections[family_model] after its InterlockedCompareExchangePointer (+0x2a200) and calling
+QueryInterface through it (+0x2a20f reads the vtable of NULL). That slot is WEAK: the collection holds the factory, the factory
+holds no reference on the collection, and the collection's last Release clears the slot (factory_detach_fontcollection). When
+two threads build the collection at once, the loser releases its own copy and then calls QI through the slot again; the
+winner's caller may already have released the last reference, so the slot is NULL (crash) or points at a collection whose count
+reached zero (use after free). The unlocked fast path ("if (slot) return QI(slot)") has the same window. This is upstream Wine
+code (identical at the 11.10 tag); none of our dwrite patches touch it. A shared factory used from many threads at once
+(d2d1_test's multi-threaded factories drawing text) hits it.
+
+Windows: GetSystemFontCollection hands out a reference the caller owns; nothing it returns can be freed under the caller.
+
+Fix (same structure as our gdiinterop-lock and fontface_addref_if_alive): look up and store the slot under factory->cs, take a
+reference only on a collection that is still alive (fontcollection_addref_if_alive, count > 0 via compare-exchange), call QI
+on the reference this thread holds -- never through the slot -- and release it after the QI. The collection is built outside
+the lock; if another thread stored a live one first, that one is used and ours released (its slot is not ours, so its detach
+is a no-op). factory_detach_fontcollection clears the slots under the same lock, so a lookup holding the lock never reads the
+count of a collection that is being freed.
+
+Not covered: the EUDC collection slot (GetEudcFontCollection; the factory holds a strong reference there, but its CAS-winner
+path returns the factory's reference without an AddRef -- an upstream refcount bug, not seen in the lab).
+
+Kill switch: NEUTRON_DWRITE_SYSCOLL_LOCK=0 (upstream behavior). Log: "neutron-gateresolved: NEUTRON_DWRITE_SYSCOLL_LOCK = 1".
+Lab evidence: see dcblit2/NOTES.md 12-02 (q6-q9 tables).
+---
+--- a/dlls/dwrite/dwrite_private.h
++++ b/dlls/dwrite/dwrite_private.h
+@@ -461,6 +461,7 @@
+ extern BOOL gdiinterop_addref_if_alive(IDWriteGdiInterop1 *iface);
+ extern void fontface_detach_from_cache(IDWriteFontFace5 *fontface);
+ extern BOOL fontface_addref_if_alive(IDWriteFontFace5 *fontface);
++extern BOOL fontcollection_addref_if_alive(IDWriteFontCollection *collection);
+ extern void factory_lock(IDWriteFactory7 *factory);
+ extern void factory_unlock(IDWriteFactory7 *factory);
+ extern HRESULT create_inmemory_fileloader(IDWriteInMemoryFontFileLoader **loader);
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -3483,6 +3483,26 @@
+     return refcount;
+ }
+ 
++/* NEUTRON dwrite-syscoll-race: take a reference on a cached system collection only while it is
++ * still alive (see factory_get_system_collection). Returns FALSE (no reference taken) for a
++ * collection whose last Release already dropped the count to zero. The caller holds the factory
++ * lock, and factory_detach_fontcollection() takes that lock before the dying collection is freed,
++ * so the count read here is never read from freed memory. */
++BOOL fontcollection_addref_if_alive(IDWriteFontCollection *iface)
++{
++    struct dwrite_fontcollection *collection = impl_from_IDWriteFontCollection3((IDWriteFontCollection3 *)iface);
++    LONG refcount = ReadNoFence(&collection->refcount);
++
++    for (;;)
++    {
++        LONG prev;
++        if (refcount <= 0) return FALSE;
++        prev = InterlockedCompareExchange(&collection->refcount, refcount + 1, refcount);
++        if (prev == refcount) return TRUE;
++        refcount = prev;
++    }
++}
++
+ static ULONG WINAPI dwritefontcollection_Release(IDWriteFontCollection3 *iface)
+ {
+     struct dwrite_fontcollection *collection = impl_from_IDWriteFontCollection3(iface);
+--- a/dlls/dwrite/main.c
++++ b/dlls/dwrite/main.c
+@@ -754,6 +754,21 @@
+     return found;
+ }
+ 
++/* NEUTRON: kill switch NEUTRON_DWRITE_SYSCOLL_LOCK=0 (see factory_get_system_collection) */
++static BOOL neutron_syscoll_lock(void)
++{
++    static LONG v = -1;
++    if (v < 0)
++    {
++        char buf[8];
++        DWORD n = GetEnvironmentVariableA("NEUTRON_DWRITE_SYSCOLL_LOCK", buf, sizeof(buf));
++        LONG val = (n && n < sizeof(buf) && buf[0] == '0') ? 0 : 1;
++        if (InterlockedCompareExchange(&v, val, -1) == -1)
++            ERR("neutron-gateresolved: NEUTRON_DWRITE_SYSCOLL_LOCK = %ld\n", val);
++    }
++    return v;
++}
++
+ static HRESULT factory_get_system_collection(struct dwritefactory *factory,
+         DWRITE_FONT_FAMILY_MODEL family_model, REFIID riid, void **out)
+ {
+@@ -768,6 +783,60 @@
+         return E_INVALIDARG;
+     }
+ 
++    /* NEUTRON dwrite-syscoll-race (2026-12-02): factory->system_collections[] is a WEAK slot -- the
++     * collection holds the factory, the factory holds no reference on it, and the collection's last
++     * Release clears the slot (factory_detach_fontcollection). The code below (upstream) re-read the
++     * slot after the point where it held no reference of its own: the fast path calls QI through
++     * the slot, and when another thread stored its collection first, this thread released its own
++     * copy and then called QI through the slot again. A shared factory is used from many threads at
++     * once (Wine's d2d1 tests: multi-threaded D2D factories drawing text); the other caller's last
++     * Release cleared the slot in between, and the QI read the vtable of NULL (lab: access
++     * violation reading 0 at dwrite.dll+0x2a20f = that reload, d2d1_test died). It can also hand out
++     * a collection whose count already reached zero (use after free).
++     * Windows: GetSystemFontCollection returns a reference the caller owns; nothing it hands out can
++     * be freed under it. Same here: look the slot up and store it under factory->cs, take a
++     * reference only on a collection that is still alive, and call QI on the reference this thread
++     * holds -- never through the slot. A dying collection clears the slot under the same lock, and
++     * only while the slot is still its own. Kill switch NEUTRON_DWRITE_SYSCOLL_LOCK=0. */
++    if (neutron_syscoll_lock())
++    {
++        IDWriteFontCollection *cached;
++
++        EnterCriticalSection(&factory->cs);
++        if ((cached = factory->system_collections[family_model]) && !fontcollection_addref_if_alive(cached))
++            cached = NULL;
++        LeaveCriticalSection(&factory->cs);
++
++        if (!cached)
++        {
++            if (FAILED(hr = get_system_fontcollection(&factory->IDWriteFactory7_iface, family_model, &collection)))
++            {
++                WARN("Failed to create system font collection, hr %#lx.\n", hr);
++                return hr;
++            }
++
++            EnterCriticalSection(&factory->cs);
++            if ((cached = factory->system_collections[family_model]) && !fontcollection_addref_if_alive(cached))
++                cached = NULL;
++            if (!cached)
++                factory->system_collections[family_model] = collection;
++            LeaveCriticalSection(&factory->cs);
++
++            if (cached)
++            {
++                /* another thread stored a live one first: use it, drop ours (its slot is not ours) */
++                IDWriteFontCollection_Release(collection);
++                collection = cached;
++            }
++        }
++        else
++            collection = cached;
++
++        hr = IDWriteFontCollection_QueryInterface(collection, riid, out);
++        IDWriteFontCollection_Release(collection);
++        return hr;
++    }
++
+     if (factory->system_collections[family_model])
+         return IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
+ 
+@@ -2755,9 +2824,15 @@
+     struct dwritefactory *factory = impl_from_IDWriteFactory7(iface);
+     unsigned int i;
+ 
++    /* NEUTRON dwrite-syscoll-race: clear under factory->cs, so a lookup that holds the lock never
++     * reads the count of a collection that is being freed (see factory_get_system_collection). */
++    if (neutron_syscoll_lock())
++        EnterCriticalSection(&factory->cs);
+     for (i = 0; i < ARRAY_SIZE(factory->system_collections); ++i)
+         InterlockedCompareExchangePointer((void **)&factory->system_collections[i], NULL, collection);
+     InterlockedCompareExchangePointer((void **)&factory->eudc_collection, NULL, collection);
++    if (neutron_syscoll_lock())
++        LeaveCriticalSection(&factory->cs);
+     IDWriteFactory7_Release(iface);
+ }
+ 
