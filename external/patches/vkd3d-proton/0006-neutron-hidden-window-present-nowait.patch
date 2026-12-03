@@ -1,0 +1,98 @@
+# Photoshop 2026 froze on Filter > Liquify ("liquify hangs on my desktop too. MY 2026 copy is currently hung", 12-02): no Liquify
+# dialog, keys ignored, ctrl+q ignored. Photoshop renders Liquify's first frames into its D3D12 child window Liquify_D3D12Window
+# (style 56000000) BEFORE it shows the dialog that holds it (PSFilter_WindowClass, 04c40000, not yet WS_VISIBLE). winewayland keeps a
+# hidden window's surface unmapped, so the compositor never sends it a frame callback or presentation feedback: the first FIFO
+# present's present ID never completes. vkd3d's vkd3d-swapchain-sync worker polls vkWaitForPresentKHR for it forever, so it never
+# releases the swap chain's internal frame-latency semaphore (created with count 2); Photoshop's third Present() blocks in it, on
+# the main thread (lab log: Present x3 at +0/+10/+15 ms, one vkQueuePresentKHR, then nothing; Main Thread in ntsync_schedule, the
+# sync worker in hrtimer_nanosleep, 7 ticks/3 s).
+# Windows: a present to a window that is not visible does not wait on anything; DWM retires it and the frame-latency waitable keeps
+# being signaled. Here, while the target window is not visible (IsWindowVisible, so a hidden ancestor counts), the present uses the
+# swap chain's unlocked mode (IMMEDIATE/MAILBOX, via the VK_EXT_swapchain_maintenance1 per-present mode vkd3d already uses for sync
+# interval 0), which carries no present ID, so latency is paced by GPU completion instead of the compositor. The first present after
+# the window is shown goes back to FIFO + present-wait. Same rule as winewayland patch 90 for GL (NEUTRON_GL_HIDDEN_NOWAIT).
+# Not covered: swap chains without a compatible unlocked mode (no swapchain_maintenance1) keep FIFO and can still stall (logged
+# 'switchable 0'); DXVK (D3D11/DXGI) presents to hidden windows are not changed; hidden presents are unpaced (as patch 90).
+# Lab (runtime 11.10-238lq = 238 + this d3d12core, Photoshop 2026, same binary both arms): ON f1/f2/f3 = Liquify opens (11-14
+# presents in 30 s: 4 hidden presents in IMMEDIATE, then FIFO once the dialog is shown); f2/f3 warp stroke drawn, OK applies it to the
+# document, ctrl+q quits in 6 s. OFF (kill switch) k1/k2 = 1 present, main thread blocked = 238 lq1 and reg238a ps2/ps3/pf1 (237, 238).
+# Unchanged on 238lq: Camera Raw filter + canvas + new document (a1, no hidden presents), Premiere 2026 playback 29.9/s med 34 p99 39
+# CPU 15.8 s (p1 = 238 s1-s5, no hidden presents), Illustrator GPU preview + Image Trace pathItems=186 (ai2; its document view presents
+# 2 frames before it is shown and 1 during the Ctrl+E switch: now IMMEDIATE, no visible difference).
+# Kill switch NEUTRON_D3D12_HIDDEN_NOWAIT=0. Applies after 0001-neutron.patch .. 0005.
+--- a/libs/vkd3d/swapchain.c	2026-12-02 20:13:18.769458695 -0500
++++ b/libs/vkd3d/swapchain.c	2026-12-02 20:13:18.769458695 -0500
+@@ -40,6 +40,23 @@
+     return v;
+ }
+ 
++/* NEUTRON (12-02, Photoshop Liquify freeze): a present to a window that is not visible must not wait on the
++   compositor. Windows' DWM completes (discards) such a present at vblank, so the frame-latency waitable and the
++   queue keep moving. Under winewayland a hidden window's surface is unmapped (detached, or a subsurface of an unmapped
++   toplevel): the compositor sends it no frame callbacks and no presentation feedback, so a FIFO present / present-wait
++   on it never completes and the D3D12 queue thread (and every app thread waiting on its fences) blocks for good.
++   Photoshop renders Liquify's first frames into Liquify_D3D12Window before it shows the PSFilter dialog.
++   While the target window is hidden we present with the unlocked mode (IMMEDIATE/MAILBOX, no present ID); FIFO and
++   present-wait come back on the first present after it is shown. Same rule as winewayland's patch 90 for GL
++   (NEUTRON_GL_HIDDEN_NOWAIT). Kill switch NEUTRON_D3D12_HIDDEN_NOWAIT=0. Read once. */
++static int neutron_hidden_nowait(void)
++{
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("NEUTRON_D3D12_HIDDEN_NOWAIT"); v = (e && *e == '0') ? 0 : 1;
++                 ERR("neutron-gate: NEUTRON_D3D12_HIDDEN_NOWAIT = %d%s\n", v, (e && *e) ? "" : " (default)"); }
++    return v;
++}
++
+ /* NEUTRON diag: NEUTRON_SC_TRACE=1 traces app calls on the swapchain frame-latency
+    interfaces (paired with the DXVK dxgi-side trace) -- inert by default. */
+ static int neutron_sc_trace(void)
+@@ -313,6 +330,8 @@
+         struct vkd3d_swapchain_info pipeline;
+ 
+         uint32_t is_occlusion_state; /* Updated atomically. */
++        bool neutron_hidden_logged; /* NEUTRON: last hidden state logged (neutron_hidden_nowait) */
++        unsigned int neutron_hidden_lognum;
+ 
+         /* State tracking in present tasks on how to deal with swapchain recreation. */
+         bool force_swapchain_recreation;
+@@ -3178,10 +3197,14 @@
+     bool use_present_id;
+     VkResult vk_result;
+     VkQueue vk_queue;
++    bool hidden_target;
+     VkResult vr;
+ 
+     VKD3D_REGION_DECL(queue_present);
+ 
++    /* NEUTRON: see neutron_hidden_nowait() */
++    hidden_target = chain->user_hwnd && neutron_hidden_nowait() && !IsWindowVisible(chain->user_hwnd);
++
+     dxgi_vk_swap_chain_present_recreate_swapchain_if_required(chain);
+     if (!chain->present.vk_swapchain)
+         return;
+@@ -3249,12 +3272,24 @@
+             present_mode_info.pNext = NULL;
+             present_mode_info.swapchainCount = 1;
+             present_mode_info.pPresentModes = &chain->present.selected_present_mode;
+-            chain->present.selected_present_mode = chain->request.swap_interval > 0 ?
++            chain->present.selected_present_mode = chain->request.swap_interval > 0 && !hidden_target ?
+                     VK_PRESENT_MODE_FIFO_KHR : chain->present.unlocked_present_mode;
+             vk_prepend_struct(&present_info, &present_mode_info);
+         }
+     }
+ 
++    if (hidden_target != chain->present.neutron_hidden_logged && chain->present.neutron_hidden_lognum < 32)
++    {
++        /* NEUTRON: log each hidden <-> shown transition of the target window (capped) */
++        chain->present.neutron_hidden_lognum++;
++        ERR("neutron-hidden-present: hwnd=%p %s, present mode %d (unlocked %d, switchable %d) count=%llu\n",
++            chain->user_hwnd, hidden_target ? "HIDDEN: no FIFO/present-wait" : "shown: normal pacing",
++            chain->present.selected_present_mode, chain->present.unlocked_present_mode,
++            chain->swapchain_maintenance1 && chain->present.compatible_unlocked_present_mode,
++            (unsigned long long)present_count);
++    }
++    chain->present.neutron_hidden_logged = hidden_target;
++
+     pacing_should_wait = present_mode_pacing_should_wait(chain->present.selected_present_mode);
+ 
+     /* Only bother with present-wait path for capped swapchains like FIFO and FIFO Relaxed.
