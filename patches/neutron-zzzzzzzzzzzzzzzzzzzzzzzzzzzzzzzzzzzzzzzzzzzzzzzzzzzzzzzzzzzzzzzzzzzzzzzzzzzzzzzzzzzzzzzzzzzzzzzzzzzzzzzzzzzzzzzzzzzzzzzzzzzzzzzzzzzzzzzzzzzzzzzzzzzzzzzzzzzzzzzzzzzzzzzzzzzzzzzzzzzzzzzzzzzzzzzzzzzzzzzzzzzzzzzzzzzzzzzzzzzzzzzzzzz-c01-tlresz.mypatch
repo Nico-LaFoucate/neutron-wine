@@ -1,0 +1,501 @@
+From: Neutron lab (tlresize, tlresize2)
+Subject: [PATCH] winewayland, win32u: resize from the left/top edge anchors the far edge (design step 2, c01 folded in), a
+ top-level window keeps its contents across an SWP_NOCOPYBITS resize, resize trace (design step 0)
+
+What was seen (238, beta 2, his KDE Plasma desktop, an Adobe app): asked to drag the top-left corner outward and let go,
+"it jumps back". On the first test runtime (c01 only), Photoshop 2027: "it stays put now. But the top edge is not grabbable
+and the window flickers during the resize"; with that fix switched off: "It does not flicker like on the test runtime".
+
+1. Anchor (docs/wiki/WINDOW-RESIZE-DESIGN.md step 2; first lab tlresize = c01). KWin runs the resize and moved the
+frame's top-left, but every configure resized the Win32 rect in place (SWP_NOMOVE), so Win32 kept the pre-resize origin
+and kwin-place's size-change placement pushed it back ("jumps back"). Windows: an interactive resize from the left or top
+edge moves the origin with that edge every step; the opposite edge stays. Now WAYLAND_SysCommand stores the SC_SIZE edge;
+a configure of that drag keeps the right/bottom edge and moves the origin; after the application's own clamp
+(WM_GETMINMAXINFO/WM_WINDOWPOSCHANGING) the rect is re-anchored so the dragged edge stops, not the far one;
+WM_EXITSIZEMOVE is sent after the final SetWindowPos (Windows' order). The anchor no longer depends on kwin-place. On KDE
+the read-back of KWin's place at the end (kwin-place) stays: a mid-resize read-back keeps the "user moved it" mark, the
+first commit after the resize posts the read-back ahead of the size-change placement.
+
+2. Flicker (lab tlresize2, SOLID). Photoshop adds SWP_NOCOPYBITS in WM_WINDOWPOSCHANGING whenever its origin moves in a
+resize (WindowPosChanged sees 0x314 where the driver asked 0x214; a GDI test window under the same build gets 0x214). When
+the size crosses the window surface's spare room win32u makes a new surface, and with the flag nothing was copied into it:
+the empty (dark) surface was committed for 50-100 ms until Photoshop's next paint. Windows: SWP_NOCOPYBITS only drops the
+client-area copy; the DWM keeps showing the window's last image until the app paints. Now a visible top-level window whose
+resize asked for SWP_NOCOPYBITS (no show/hide/no-redraw) gets its old contents copied into the new surface at the window
+origin (the path the layered keep-bits rule already uses); the window stays invalid and repaints as before.
+
+3. Trace (design step 0), NEUTRON_RESIZE_TRACE=1, default off, output only: one "neutron-resize:" line per toplevel commit
+(RESIZING, new ack or not, configure size, geometry, viewport destination; M1 = size change without a new ack, M2 =
+destination != geometry), one per configure of a drag (edge, Win32 before/after, M5 = drift of the edge opposite the
+dragged one), and a per-drag summary.
+
+Not covered / imperfect: the empty-surface flicker is content, not size: M1/M2 do not see it (frame dumps do). A resize
+KWin starts (Meta+right-drag) has no edge: no anchor, corrected by the KDE read-back at the end (KDE only). The copied
+contents are aligned at the window origin, so right/bottom-anchored parts show at the old offset until the app paints
+(what the 238 "minor graphical errors" already are; design steps 3-4). Photoshop's top edge is NOT fixed here: Photoshop
+itself answers HTCAPTION on every top row (see the lab notes; its Windows 11 DWM title-bar mode, whose hit test answers
+HTTOP, is off under Wine).
+
+Lab evidence (nested KWin, his layout, 175% + 100%): Photoshop 2027 left-edge drag, committed-frame dumps: empty frames
+c01 7/55 and 8/60 (n=2), this patch 0/61 and 0/62, 238 0/74; NEUTRON_TOPLEVEL_KEEP_BITS=0 on the same build 8/60.
+rtest2 (paints every WM_SIZE): see tlresize2/NOTES.md for the per-edge table, the step-0 numbers and the regression pass.
+Kill switches: NEUTRON_RESIZE_ANCHOR=0 (anchor, re-anchor, message order), NEUTRON_KWIN_PLACE_RESIZE=0 (all of 1, = 238),
+NEUTRON_TOPLEVEL_KEEP_BITS=0 (2). Log: "neutron-gateresolved: NEUTRON_..." lines.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -3188,6 +3188,29 @@
+     return on;
+ }
+ 
++/* NEUTRON toplevel-keep-bits. His words (Photoshop 2027, the kwin-place-resize test runtime): "the window flickers
++ * during the resize". On Windows a top-level window keeps its contents across a resize whatever SWP_NOCOPYBITS says:
++ * the flag only drops the client-area copy and invalidates the window; what the compositor shows until the
++ * application paints is still the window's last image (the DWM redirection surface follows the window). Photoshop
++ * adds SWP_NOCOPYBITS in WM_WINDOWPOSCHANGING whenever its origin moves in a resize (a resize from the left or top
++ * edge moves it every step), and here a resize that crosses the window surface's spare room gets a NEW surface: with
++ * the flag nothing was copied into it, so the empty (dark) surface went on screen for 50-100 ms until Photoshop's
++ * next paint. Frame dumps (lab tlresize2): 7 of 55 frames empty in one left-edge drag. Now a visible top-level
++ * window whose resize asked for SWP_NOCOPYBITS (and no show/hide/no-redraw) gets its old contents copied into the
++ * new surface at the window's origin, as the layered rule above does; the window stays invalid and repaints as
++ * before. Kill switch NEUTRON_TOPLEVEL_KEEP_BITS=0. */
++static BOOL neutron_toplevel_keep_bits(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_TOPLEVEL_KEEP_BITS" );
++        on = !(e && e[0] == '0');
++        ERR( "neutron-gateresolved: NEUTRON_TOPLEVEL_KEEP_BITS = %d (%s)\n", on, e ? "environment" : "default" );
++    }
++    return on;
++}
++
+ static BOOL neutron_region_after_lock(void)
+ {
+     static int on = -1;
+@@ -3369,8 +3392,12 @@
+         /* NEUTRON fresh-surface-no-blank: when the window got a NEW surface, update_surface_region() (which
+          * flushes, window_surface_set_shape) runs below, after the old bits are copied into it. */
+         keep_bits = !valid_rects && !is_child && new_surface && old_surface && new_surface != old_surface &&
+-                    (win->dwExStyle & WS_EX_LAYERED) && (win->dwStyle & WS_VISIBLE) &&
+-                    neutron_copy_before_shape() && neutron_layered_keep_bits();
++                    (win->dwStyle & WS_VISIBLE) && neutron_copy_before_shape() &&
++                    (((win->dwExStyle & WS_EX_LAYERED) && neutron_layered_keep_bits()) ||
++                     /* NEUTRON toplevel-keep-bits: the application's own SWP_NOCOPYBITS on a resize */
++                     (old_surface != &dummy_surface && new_surface != &dummy_surface &&
++                      (swp_flags & (SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_SHOWWINDOW | SWP_HIDEWINDOW)) == SWP_NOCOPYBITS &&
++                      neutron_toplevel_keep_bits()));
+         if (old_surface == new_surface || !old_surface || (!valid_rects && !keep_bits) || !neutron_copy_before_shape())
+         {
+             /* NEUTRON: after release_win_ptr below, see update_surface_region. Kill switch
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -531,6 +531,17 @@
+     BOOL neutron_kp_first_valid, neutron_kp_placed, neutron_kp_stopped;
+     int neutron_kp_first_x, neutron_kp_first_y;
+     DWORD neutron_kp_drag, neutron_kp_time, neutron_kp_n;
++    /* NEUTRON kwin-place-resize (window.c): the edge of the resize the user started on Wine's frame (an xdg_toplevel
++     * resize edge; its left/top edge moves the Win32 origin), and an interactive resize was committed and not yet read
++     * back -- per xdg_toplevel */
++    uint32_t neutron_kp_edge;
++    BOOL neutron_kp_resized;
++    /* NEUTRON resize-trace (NEUTRON_RESIZE_TRACE=1, wayland_surface.c neutron_rt_commit): what the next commit carries,
++     * what the last one carried, and the drag's counters -- per xdg_toplevel */
++    BOOL neutron_rt_ack_new;
++    uint32_t neutron_rt_edge;   /* the resize edge the user dragged, whatever the anchor switch says */
++    int neutron_rt_gw, neutron_rt_gh, neutron_rt_dw, neutron_rt_dh, neutron_rt_cgw, neutron_rt_cgh;
++    int neutron_rt_m1, neutron_rt_m2, neutron_rt_commits, neutron_rt_m5;
+     /* NEUTRON topmost-keepabove (window.c): the keep-above state KWin has for this xdg_toplevel (a new one has none),
+      * a WM_WAYLAND_KEEP_ABOVE is waiting, and the KWin script runs for it so far -- per xdg_toplevel */
+     BOOL neutron_ka_sent, neutron_ka_posted;
+@@ -640,8 +651,11 @@
+            NtGetTickCount() - surface->neutron_follow_hold < 1000;
+ }
+ 
++BOOL neutron_resize_trace(void);                                  /* NEUTRON resize-trace */
++void neutron_rt_commit(struct wayland_surface *surface);          /* NEUTRON resize-trace */
+ static inline void neutron_surface_commit(struct wayland_surface *surface)
+ {
++    if (neutron_resize_trace()) neutron_rt_commit(surface);
+     surface->neutron_wl_committed = TRUE;
+     wl_surface_commit(surface->wl_surface);
+ }
+@@ -861,6 +875,8 @@
+ BOOL neutron_gate(const char *name, BOOL dflt);
+ BOOL neutron_kwin_place_on(void);       /* NEUTRON kwin-place (window.c) */
+ void neutron_kwin_place_pointer(void);  /* NEUTRON kwin-place: any pointer event (wayland_pointer.c) */
++BOOL neutron_kp_resize_on(void);        /* NEUTRON kwin-place-resize (window.c) */
++BOOL neutron_resize_anchor_on(void);    /* NEUTRON resize-anchor (window.c) */
+ /* NEUTRON session (wayland.c) */
+ BOOL neutron_session_on(void);
+ struct xdg_toplevel_session_v1 *neutron_session_restore_toplevel(HWND hwnd, struct xdg_toplevel *toplevel,
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -28,6 +28,7 @@
+ #include <limits.h>
+ #include <math.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "ntstatus.h"
+@@ -682,6 +683,18 @@
+ 
+     if ((!neutron_frame_fit_usable() && !neutron_kwin_place_on()) || surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL ||
+         !surface->xdg_toplevel || !surface->current.serial || w <= 0 || h <= 0) return;
++    /* NEUTRON kwin-place-resize: an interactive resize ends with its first commit that is not RESIZING; the frame is
++     * where the user let go of it, so KWin's place is read back (posted ahead of the size change below) */
++    if (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING)
++    {
++        if (neutron_kp_resize_on()) surface->neutron_kp_resized = TRUE;
++    }
++    else if (surface->neutron_kp_resized)
++    {
++        surface->neutron_kp_resized = FALSE;
++        if (!(surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
++            NtUserPostMessage(surface->hwnd, WM_WAYLAND_KWIN_READBACK, 1, 0);
++    }
+     if (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+     {
+         surface->neutron_fit_was_max = TRUE;
+@@ -1951,6 +1964,8 @@
+         /* NEUTRON kwin-place: per xdg_toplevel */
+         surface->neutron_kp_placed = surface->neutron_kp_stopped = FALSE;
+         surface->neutron_kp_drag = surface->neutron_kp_time = surface->neutron_kp_n = 0;
++        surface->neutron_kp_edge = surface->neutron_rt_edge = 0;   /* NEUTRON kwin-place-resize, resize-trace */
++        surface->neutron_kp_resized = FALSE;
+         /* NEUTRON topmost-keepabove: per xdg_toplevel (KWin forgets an unmapped window's keep-above) */
+         surface->neutron_ka_sent = surface->neutron_ka_posted = FALSE;
+         surface->neutron_ka_tries = 0;
+@@ -2859,6 +2874,8 @@
+                                         rect.left, rect.top,
+                                         rect.right - rect.left,
+                                         rect.bottom - rect.top);
++        surface->neutron_rt_gw = rect.right - rect.left;   /* NEUTRON resize-trace */
++        surface->neutron_rt_gh = rect.bottom - rect.top;
+         /* Remember the geometry; popups anchor against their owner's. */
+         surface->geometry = rect;
+         /* NEUTRON frame-fit: a shown toplevel that changes size (its frame keeps its top-left) is checked too, whichever
+@@ -2914,6 +2931,8 @@
+         wp_viewport_set_destination(surface->wp_viewport, width, height);
+     else
+         wp_viewport_set_destination(surface->wp_viewport, -1, -1);
++    surface->neutron_rt_dw = width;   /* NEUTRON resize-trace */
++    surface->neutron_rt_dh = height;
+ }
+ 
+ static int neutron_native_stack(void); /* round-35 native stacking (defined below) */
+@@ -3263,7 +3282,10 @@
+         /* If a decoration change occurred during the initial configure, avoid
+          * a double ack as that would cause a protocol error. */
+         if (surface->processing.serial != surface->current.serial)
++        {
+             xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
++            surface->neutron_rt_ack_new = TRUE;   /* NEUTRON resize-trace */
++        }
+     }
+     /* If this is the initial configure, and we have a compatible requested
+      * config, use that, in order to draw windows that don't go through the
+@@ -3279,6 +3301,7 @@
+         surface->requested.decor = surface->current.decor;
+         surface->current.decor = 0;
+         xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
++        surface->neutron_rt_ack_new = TRUE;   /* NEUTRON resize-trace */
+     }
+     else if (!surface->current.serial ||
+              !wayland_surface_config_is_compatible(&surface->current,
+@@ -6001,3 +6024,43 @@
+ {
+     return STATUS_NOT_SUPPORTED;
+ }
++
++/* NEUTRON resize-trace (docs/wiki/WINDOW-RESIZE-DESIGN.md, step 0). NEUTRON_RESIZE_TRACE=1 prints one
++ * "neutron-resize:" line per toplevel commit (time, RESIZING, a new ack in this commit or not, the configure size,
++ * the window geometry and viewport destination it carries) and checks two invariants of a resize transaction:
++ * M1 = a commit that changes the committed geometry without a new ack (KWin positions such a size change by a
++ * different rule), M2 = a commit whose viewport destination disagrees with its window geometry. The configure side
++ * (edge, Win32 rect before/after, M5 = drift of the edge opposite the dragged one) is in wayland_configure_window.
++ * Output only, no behavior change. Default off. */
++BOOL neutron_resize_trace(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_TRACE", FALSE);
++    return on;
++}
++
++void neutron_rt_commit(struct wayland_surface *surface)
++{
++    struct timespec ts;
++    BOOL resizing, size_change, m1, m2;
++
++    if (surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL || !surface->xdg_toplevel) return;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    resizing = !!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING);
++    size_change = surface->neutron_rt_cgw && (surface->neutron_rt_gw != surface->neutron_rt_cgw ||
++                                              surface->neutron_rt_gh != surface->neutron_rt_cgh);
++    m1 = size_change && !surface->neutron_rt_ack_new;
++    m2 = surface->neutron_rt_dw > 0 && surface->neutron_rt_gw > 0 &&
++         (surface->neutron_rt_dw != surface->neutron_rt_gw || surface->neutron_rt_dh != surface->neutron_rt_gh);
++    surface->neutron_rt_commits++;
++    if (m1) surface->neutron_rt_m1++;
++    if (m2) surface->neutron_rt_m2++;
++    ERR("neutron-resize: commit hwnd=%p t=%lld.%06ld %s ack=%u%s cfg=%dx%d geom=%dx%d dst=%dx%d%s%s\n", surface->hwnd,
++        (long long)ts.tv_sec, ts.tv_nsec / 1000, resizing ? "RESIZING" : "idle", surface->current.serial,
++        surface->neutron_rt_ack_new ? "(new)" : "", surface->current.width, surface->current.height,
++        surface->neutron_rt_gw, surface->neutron_rt_gh, surface->neutron_rt_dw, surface->neutron_rt_dh,
++        m1 ? " M1:size-change-without-ack" : "", m2 ? " M2:destination!=geometry" : "");
++    surface->neutron_rt_ack_new = FALSE;
++    surface->neutron_rt_cgw = surface->neutron_rt_gw;
++    surface->neutron_rt_cgh = surface->neutron_rt_gh;
++}
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2490,6 +2490,32 @@
+     free(list);
+ }
+ 
++/* NEUTRON resize-trace: the drag's counters live on the xdg_toplevel's surface (see neutron_rt_commit) */
++static void surface_drift_max_store(HWND hwnd, int drift)
++{
++    struct wayland_win_data *data = wayland_win_data_get(hwnd);
++    if (!data) return;
++    if (data->wayland_surface && drift > data->wayland_surface->neutron_rt_m5) data->wayland_surface->neutron_rt_m5 = drift;
++    wayland_win_data_release(data);
++}
++
++static void surface_drift_report(HWND hwnd, BOOL end)
++{
++    struct wayland_win_data *data = wayland_win_data_get(hwnd);
++    struct wayland_surface *surface;
++    if (!data) return;
++    if ((surface = data->wayland_surface))
++    {
++        if (end)
++            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d\n", hwnd, surface->neutron_rt_commits,
++                surface->neutron_rt_m1, surface->neutron_rt_m2, surface->neutron_rt_m5);
++        else
++            ERR("neutron-resize: drag start hwnd=%p\n", hwnd);
++        surface->neutron_rt_commits = surface->neutron_rt_m1 = surface->neutron_rt_m2 = surface->neutron_rt_m5 = 0;
++    }
++    wayland_win_data_release(data);
++}
++
+ /**********************************************************************
+  *           neutron_max_workarea_rect
+  *
+@@ -2640,6 +2666,9 @@
+     uint32_t maxwork_id = 0;
+     double maxwork_scale = 0.0;
+     BOOL maxwork = FALSE;
++    /* NEUTRON kwin-place-resize: the resize edge the user is dragging (left/top: the Win32 origin moves with it) */
++    uint32_t kp_edge = 0, rt_edge = 0;
++    BOOL kp_edge_move = FALSE;
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     if (!(surface = data->wayland_surface))
+@@ -2708,6 +2737,10 @@
+         surface->resizing = FALSE;
+         needs_exit_size_move = TRUE;
+     }
++    /* NEUTRON kwin-place-resize: the edge counts only while this resize runs */
++    if (state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) kp_edge = surface->neutron_kp_edge;
++    if (state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) rt_edge = surface->neutron_rt_edge;   /* NEUTRON resize-trace */
++    else if (needs_exit_size_move) surface->neutron_kp_edge = surface->neutron_rt_edge = 0;
+ 
+     /* Transitions between normal/max/fullscreen may entail a frame change. */
+     if ((state ^ surface->current.state) &
+@@ -2881,6 +2914,7 @@
+         memset(&surface->processing, 0, sizeof(surface->processing));
+         xdg_surface_ack_configure(surface->xdg_surface,
+                                   surface->current.serial);
++        surface->neutron_rt_ack_new = TRUE;   /* NEUTRON resize-trace */
+         wayland_win_data_release(data);
+         send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+         return;
+@@ -2893,6 +2927,7 @@
+         surface->current = surface->processing;
+         memset(&surface->processing, 0, sizeof(surface->processing));
+         xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
++        surface->neutron_rt_ack_new = TRUE;   /* NEUTRON resize-trace */
+         wayland_win_data_release(data);
+         return;
+     }
+@@ -2943,6 +2978,17 @@
+     }
+     if (!reposition_max)
+         OffsetRect(&rect, cur_window_rect.left, cur_window_rect.top);
++    /* NEUTRON kwin-place-resize: a resize the user drags at the left/top edge keeps the right/bottom edge, as Windows */
++    if (!reposition_max && (kp_edge & (XDG_TOPLEVEL_RESIZE_EDGE_LEFT | XDG_TOPLEVEL_RESIZE_EDGE_TOP)) &&
++        !(state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
++        !(flags & SWP_NOSIZE) && window_width > 0 && window_height > 0 && !IsRectEmpty(&cur_window_rect))
++    {
++        if (kp_edge & XDG_TOPLEVEL_RESIZE_EDGE_LEFT)
++            OffsetRect(&rect, cur_window_rect.right - window_width - rect.left, 0);
++        if (kp_edge & XDG_TOPLEVEL_RESIZE_EDGE_TOP)
++            OffsetRect(&rect, 0, cur_window_rect.bottom - window_height - rect.top);
++        kp_edge_move = rect.left != cur_window_rect.left || rect.top != cur_window_rect.top;
++    }
+ 
+     /* NEUTRON max-workarea: the first maximized configure that shows the published work area is stale re-places the
+      * window in the real one, before the application can maximize itself into the stale one again (see
+@@ -2981,10 +3027,11 @@
+     }
+ 
+     if (needs_enter_size_move) send_message(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+-    if (needs_exit_size_move) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
++    /* NEUTRON resize-anchor: WM_EXITSIZEMOVE after the final SetWindowPos, as Windows' size loop sends it */
++    if (needs_exit_size_move && !neutron_resize_anchor_on()) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
+ 
+     flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+-    if (!reposition_max && !maxwork) flags |= SWP_NOMOVE;
++    if (!reposition_max && !maxwork && !kp_edge_move) flags |= SWP_NOMOVE;
+     if (window_width == 0 || window_height == 0) flags |= SWP_NOSIZE;
+ 
+     if (!(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) != !(style & WS_MAXIMIZE))
+@@ -3006,6 +3053,43 @@
+         (flags & SWP_NOSIZE) ? "NOSIZE" : "RESIZE", maxkeep ? " (maxkeep)" : "");
+ 
+     neutron_driver_setpos(hwnd, rect, flags);
++    /* NEUTRON resize-anchor: re-anchor after the application's clamp; resize-trace: M5 = drift of the fixed edge */
++    if (kp_edge_move || (neutron_resize_trace() && (state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING)))
++    {
++        struct wayland_win_data *d2;
++        RECT now = {0};
++        BOOL got = FALSE;
++        int dx = 0, dy = 0;
++
++        if ((d2 = wayland_win_data_get(hwnd))) { now = d2->rects.window; got = TRUE; wayland_win_data_release(d2); }
++        if (got && kp_edge_move && neutron_resize_anchor_on())
++        {
++            if (kp_edge & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) dx = cur_window_rect.right - now.right;
++            if (kp_edge & XDG_TOPLEVEL_RESIZE_EDGE_TOP) dy = cur_window_rect.bottom - now.bottom;
++            if (dx || dy)
++            {
++                RECT fix = now;
++                OffsetRect(&fix, dx, dy);
++                TRACE("hwnd=%p re-anchor after the application's clamp by %d,%d\n", hwnd, dx, dy);
++                neutron_driver_setpos(hwnd, fix, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
++                if ((d2 = wayland_win_data_get(hwnd))) { now = d2->rects.window; wayland_win_data_release(d2); }
++            }
++        }
++        if (got && neutron_resize_trace())
++        {
++            int drift = 0;
++            if (rt_edge & XDG_TOPLEVEL_RESIZE_EDGE_LEFT) drift = max(drift, abs(now.right - cur_window_rect.right));
++            if (rt_edge & XDG_TOPLEVEL_RESIZE_EDGE_TOP) drift = max(drift, abs(now.bottom - cur_window_rect.bottom));
++            if (rt_edge & XDG_TOPLEVEL_RESIZE_EDGE_RIGHT) drift = max(drift, abs(now.left - cur_window_rect.left));
++            if (rt_edge & XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM) drift = max(drift, abs(now.top - cur_window_rect.top));
++            surface_drift_max_store(hwnd, drift);
++            ERR("neutron-resize: configure hwnd=%p edge=%u cfg=%dx%d win32 %s -> %s re-anchor %d,%d M5 drift %d\n", hwnd,
++                rt_edge, width, height, wine_dbgstr_rect(&cur_window_rect), wine_dbgstr_rect(&now), dx, dy, drift);
++        }
++    }
++    /* NEUTRON resize-anchor: WM_EXITSIZEMOVE after the final SetWindowPos */
++    if (needs_exit_size_move && neutron_resize_anchor_on()) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
++    if (neutron_resize_trace() && (needs_enter_size_move || needs_exit_size_move)) surface_drift_report(hwnd, needs_exit_size_move);
+     /* NEUTRON maxfollow: what this maximized configure left the window as */
+     if ((state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) && !(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+         !reposition_max && window_width > 0 && window_height > 0)
+@@ -4299,6 +4383,47 @@
+     return on && process_wayland.org_kde_plasma_shell;
+ }
+ 
++/* NEUTRON kwin-place-resize. His words: asked to drag the top-left corner outward and let go, "it jumps back".
++ * On Windows an interactive resize from the left or top edge moves the window's origin with that edge (the opposite
++ * edge stays), every step of the drag, and the window stays where the user let go. Here the compositor runs the resize
++ * (xdg_toplevel.resize) and moved the frame's top-left, but every configure resized the Win32 rect in place
++ * (SWP_NOMOVE), so Win32 kept the pre-resize origin; the read-back posted at the next pointer event ran while the
++ * surface was still RESIZING (not usable), cleared the "the user's move wins" mark and read nothing back, and the
++ * size commit that ends the resize then placed the frame at the stale Win32 origin (kwin-place "size change").
++ * Now: (1) a configure of a resize the user started on Wine's frame (WAYLAND_SysCommand SC_SIZE) whose edge includes
++ * the left/top keeps the Win32 rect's right/bottom edge and moves its origin, as Windows does during the drag;
++ * (2) a read-back that finds the resize still running keeps the mark; (3) the first commit after an interactive resize
++ * (any, also one KWin started) reads KWin's place back before the size change is checked, so the final position is
++ * where the user let go. Imperfect (named): the origin during the drag is the opposite edge minus the configured size
++ * (a size the application then refuses in WM_WINDOWPOSCHANGING moves the far edge instead until the read-back at the
++ * end); a resize KWin starts (Meta+right-drag) keeps the Win32 origin until that read-back.
++ * Kill switch NEUTRON_KWIN_PLACE_RESIZE=0 (238 behavior). Lab lines: "neutron-kwin-place:". */
++static BOOL neutron_kpr_gate(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_KWIN_PLACE_RESIZE", TRUE);
++    return on;
++}
++
++BOOL neutron_kp_resize_on(void)
++{
++    return neutron_kpr_gate() && neutron_kwin_place_on();
++}
++
++/* NEUTRON resize-anchor (docs/wiki/WINDOW-RESIZE-DESIGN.md, step 2): the Win32 side of a resize the user drags at
++ * the left/top edge -- origin and size together, right/bottom edge fixed, as on Windows -- no longer depends on
++ * kwin-place: the compositor owns the frame's position during the drag on every desktop, and the anchor is relative
++ * to the last known origin. After the application's own clamp (WM_GETMINMAXINFO / WM_WINDOWPOSCHANGING) the rect is
++ * re-anchored so the DRAGGED edge stops, not the far one; WM_EXITSIZEMOVE follows the final SetWindowPos. The
++ * read-back of KDE's place at the end stays kwin-place's (KDE only). Kill switches NEUTRON_RESIZE_ANCHOR=0 (this
++ * step) and NEUTRON_KWIN_PLACE_RESIZE=0 (this step and the read-back, 238 behavior). */
++BOOL neutron_resize_anchor_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_ANCHOR", TRUE);
++    return on && neutron_kpr_gate();
++}
++
+ /* the placement area's origin per output (compositor logical px), measured from our own set_position + probe */
+ static pthread_mutex_t neutron_kp_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static struct { uint32_t id; int ax, ay; } neutron_kp_area[8];
+@@ -4658,7 +4783,7 @@
+     RECT win = {0}, rect;
+     uint32_t out_id = 0;
+     int n, i, rx = 0, ry = 0, aw, ah, ax, ay, rx2, ry2, wx, wy;
+-    BOOL probed = FALSE, calibrated, placed = FALSE, guess_wrong = FALSE;
++    BOOL probed = FALSE, calibrated, placed = FALSE, guess_wrong = FALSE, resizing = FALSE;
+     UINT context;
+ 
+     if (!neutron_kwin_place_on()) return;
+@@ -4671,8 +4796,18 @@
+         placed = surface->neutron_kp_placed;
+         probed = out_id && neutron_frame_area(surface, &rx, &ry, &aw, &ah);
+     }
++    else if (surface && surface->neutron_kp_drag &&
++             ((surface->current.state | surface->pending.state) & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) &&
++             neutron_kp_resize_on())
++        resizing = TRUE;   /* NEUTRON kwin-place-resize: the mark stays; read back at the resize's last commit */
+     else if (surface) surface->neutron_kp_drag = 0;
+     wayland_win_data_release(data);
++    if (resizing)
++    {
++        ERR("neutron-kwin-place: hwnd=%p read back (%s): the resize is still running: read back when it ends\n", hwnd,
++            why);
++        return;
++    }
+     if (!probed || IsRectEmpty(&win)) return;
+     if (NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_MINIMIZE | WS_MAXIMIZE)) return;
+ 
+@@ -5237,7 +5372,7 @@
+         else neutron_kp_place(hwnd, "moved by the application", FALSE);
+         return 0;
+     case WM_WAYLAND_KWIN_READBACK:
+-        neutron_kp_readback(hwnd, "after the user's move");
++        neutron_kp_readback(hwnd, wp ? "after the resize" : "after the user's move");   /* wp: kwin-place-resize */
+         return 0;
+     case WM_WAYLAND_KEEP_ABOVE:
+         neutron_ka_apply(hwnd);   /* NEUTRON topmost-keepabove */
+@@ -5479,12 +5614,16 @@
+                 {
+                     xdg_toplevel_move(surface->xdg_toplevel, wl_seat, button_serial);
+                     neutron_kp_drag_start(hwnd, surface);   /* NEUTRON kwin-place: read back when it ends */
++                    surface->neutron_kp_edge = surface->neutron_rt_edge = 0;   /* NEUTRON kwin-place-resize, resize-trace */
+                 }
+                 else if (command == SC_SIZE)
+                 {
+                     xdg_toplevel_resize(surface->xdg_toplevel, wl_seat, button_serial,
+                                         hittest_to_resize_edge(wparam & 0x0f));
+                     neutron_kp_drag_start(hwnd, surface);   /* NEUTRON kwin-place: a left/top edge moves it */
++                    /* NEUTRON kwin-place-resize: which Win32 edges the configures of this resize move */
++                    surface->neutron_kp_edge = neutron_resize_anchor_on() ? hittest_to_resize_edge(wparam & 0x0f) : 0;
++                    surface->neutron_rt_edge = hittest_to_resize_edge(wparam & 0x0f);   /* NEUTRON resize-trace */
+                 }
+                 /* NEUTRON: claim it only when the COMPOSITOR now owns the interaction. */
+                 ret = 0;
