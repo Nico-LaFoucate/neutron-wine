@@ -1,0 +1,119 @@
+winewayland: show a client image held during a resize step at the step's end (resize-txn-client)
+
+What he saw (Photoshop 2027 on KDE Plasma Wayland, 241pc + c12): "It doesn't resize smoothly like Windows does"; in the lab a
+top-edge outward drag with a document open froze for 2.04 s now and then.
+
+Mechanism (SEEN in 4 of 4 lab stalls, Photoshop 2027 doc, top drags outward): the canvas swap chain's present thread presented while
+the window thread was applying a resize step (resize-txn): the image is held (the toplevel is not committed mid-step) and waits for
+the toplevel's next commit. When the step's ack had already been committed inside the step, the step's end had nothing to flush, so
+no commit came; the window thread entered the next step, Photoshop's resize there waited for its canvas present thread, and that
+thread polled for the held image (a sync subsurface's image is only shown by its parent's commit). The window thread came back only
+when vkd3d-proton's 2 s wait gave up ("vkd3d_native_sync_handle_release: Failed to set event"). Present on 241pc too.
+
+Windows: DWM shows a flip swap chain's new image at its next composition, whatever the window's size loop is doing; a present never
+waits for the window's resize step.
+
+Fix: neutron_txn_flush_held marks a client present it holds for a step (neutron_txn_client_held); any toplevel commit clears the mark
+(neutron_surface_commit); at the end of the step, after neutron_step_flush, a mark still set makes the same toplevel commit the
+present makes outside a step (ensure_window_surface_contents, paced to one per display frame). Kill switch NEUTRON_RESIZE_TXN_CLIENT=0.
+
+Not covered: a step that waits for its present thread while an image presented in that SAME step is held (shown when the step ends,
+as before). Not seen in 4 stalls.
+
+Lab evidence (241pc + c01..c13 build, Photoshop 2027, lab KDE desk at his layout, 168 dpi, doc open; 64-drag sessions with 32 left/top
+outward drags each, interleaved, n=2 per arm):
+- 2 s stalls on outward l/t drags: 241pc 2/64 (+0/8 timing), fix + NEUTRON_RESIZE_TXN_CLIENT=0 2/64, fix 0/64 (+0/8 timing).
+- held canvas image -> shown: 241pc max 2032/2031 ms, kill 2024/2026 ms, fix max 94/90 ms (3515 holds, none >= 150 ms).
+- timing (doc, 16 drags x 100 steps, n=2): l/t 118.5/117.3 ms per step vs 116.0/117.5 without the fix; r/b 27.5/26.0 vs 26.0/25.5.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -564,6 +564,7 @@
+      * painted it, no other thread commits this toplevel -- per xdg_toplevel */
+     DWORD neutron_txn_tid;
+     BOOL neutron_txn_prewpc;   /* the step's SetWindowPos has not reached WindowPosChanged yet */
++    BOOL neutron_txn_client_held;   /* resize-txn-client: a client image presented during the step that no toplevel commit showed yet */
+     /* NEUTRON resize-client-sync (wayland_surface.c, NEUTRON_RESIZE_CLIENT_SYNC): the pending ack the client gate holds
+      * back until every presenting client surface shows an image of its new size, since when, whether a window-surface
+      * flush was held for it, whether its thread was woken, whether its deadline ran out -- per xdg_toplevel */
+@@ -703,6 +704,7 @@
+ {
+     if (neutron_resize_trace()) neutron_rt_commit(surface);
+     surface->neutron_wl_committed = TRUE;
++    surface->neutron_txn_client_held = FALSE;   /* NEUTRON resize-txn-client: this commit shows it */
+     wl_surface_commit(surface->wl_surface);
+ }
+ 
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2759,6 +2759,7 @@
+ 
+ static BOOL neutron_txn_prewpc_on(void);   /* NEUTRON resize-txn */
+ static void neutron_step_flush(HWND hwnd);   /* NEUTRON resize-step-flush */
++static void neutron_txn_client_show(HWND hwnd);   /* NEUTRON resize-txn-client */
+ static void wayland_configure_window(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -3357,6 +3358,7 @@
+         }
+     }
+     if (txn) neutron_step_flush(hwnd);   /* NEUTRON resize-step-flush */
++    if (txn) neutron_txn_client_show(hwnd);   /* NEUTRON resize-txn-client */
+     /* NEUTRON resize-anchor: WM_EXITSIZEMOVE after the final SetWindowPos */
+     if (needs_exit_size_move && neutron_resize_anchor_on()) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
+     if (neutron_resize_trace() && (needs_enter_size_move || needs_exit_size_move)) surface_drift_report(hwnd, needs_exit_size_move);
+@@ -6250,7 +6252,12 @@
+     if (window_surface && data->neutron_txn_new_surface == window_surface) held = TRUE;
+     else if (data->wayland_surface && data->wayland_surface->neutron_txn_tid &&
+              (data->wayland_surface->neutron_txn_tid != GetCurrentThreadId() ||
+-              data->wayland_surface->neutron_txn_prewpc)) held = TRUE;
++              data->wayland_surface->neutron_txn_prewpc))
++    {
++        held = TRUE;
++        /* NEUTRON resize-txn-client: a client present held here is shown at the step's end (neutron_txn_client_show) */
++        if (!window_surface) data->wayland_surface->neutron_txn_client_held = TRUE;
++    }
+     /* NEUTRON resize-client-sync: the step's ack waits for its client surfaces' new-size images (wayland_surface.c) */
+     if (!held && data->wayland_surface && neutron_cs_gate(data->wayland_surface, window_surface != NULL, &wake))
+         held = cs = TRUE;
+@@ -6262,6 +6269,40 @@
+     return held;
+ }
+ 
++/* NEUTRON resize-txn-client. A client image (the application's D3D/Vulkan swap chain on a child window) presented
++ * while another thread applies a resize step is held in sync mode: the toplevel is not committed in the middle of a
++ * step (neutron_txn_flush_held), and the image waits for the toplevel's next commit. When the step's ack had already
++ * gone out inside the step, nothing committed the toplevel at the step's end, and the image waited for the NEXT step's
++ * commit. Measured (Photoshop 2027 with a document, top/left drags, 241pc and the c12 build): held canvas images
++ * normally shown 9-11 ms later, but up to 203 ms later, and once (top edge outward) 2.04 s: the window thread entered
++ * the next step, Photoshop's resize there waited for its canvas present thread, that thread's next present waited for
++ * the held image to be shown (a sync subsurface's image is only shown by its parent's commit), and the window thread
++ * came back only when vkd3d-proton's 2 s wait gave up ("Failed to set event"). Windows: DWM shows a flip swap chain's
++ * new image at its next composition whatever the window's own size loop is doing; a present never waits for the
++ * window's resize step. So the step's end shows such an image now: the same toplevel commit the present itself makes
++ * when no step is running (ensure_window_surface_contents, paced to one per display frame), after the step's own
++ * flush, unless a toplevel commit showed it already. Not covered: a step that waits for its present thread while its
++ * OWN image is held (the image is shown when the step ends, as before). Called on the window's thread, no user lock or
++ * win_data_mutex held. Kill switch NEUTRON_RESIZE_TXN_CLIENT=0. */
++static void neutron_txn_client_show(HWND hwnd)
++{
++    static int on = -1;
++    struct wayland_win_data *data;
++    BOOL held = FALSE;
++
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_TXN_CLIENT", TRUE);
++    if (!on || !(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface)
++    {
++        held = data->wayland_surface->neutron_txn_client_held;
++        data->wayland_surface->neutron_txn_client_held = FALSE;
++    }
++    wayland_win_data_release(data);
++    if (!held) return;
++    if (neutron_resize_trace()) ERR("neutron-resize: hwnd=%p step end: client image held in the step, shown now\n", hwnd);
++    ensure_window_surface_contents(hwnd, TRUE);
++}
++
+ /* NEUTRON resize-step-flush. A step of a resize drag is applied on the window's thread (wayland_configure_window) and
+  * its ack rides the next flush of the window surface. That flush did not come while the window was GROWING: win32u
+  * holds a grown window's new surface until the application has painted (dce.c, "NEUTRON resize hold", up to 250 ms,

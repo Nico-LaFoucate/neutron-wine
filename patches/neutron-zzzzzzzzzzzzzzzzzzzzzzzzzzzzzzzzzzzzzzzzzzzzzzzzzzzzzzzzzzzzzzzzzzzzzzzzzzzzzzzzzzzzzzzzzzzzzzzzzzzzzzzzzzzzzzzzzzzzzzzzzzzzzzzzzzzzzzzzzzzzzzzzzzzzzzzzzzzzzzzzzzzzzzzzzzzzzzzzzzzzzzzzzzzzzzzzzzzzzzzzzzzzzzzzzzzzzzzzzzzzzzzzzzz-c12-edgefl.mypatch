@@ -1,0 +1,122 @@
+win32u: a top-level window keeps its last image across a resize onto a new surface, the invalid area too (NEUTRON_TOPLEVEL_KEEP_IMAGE)
+
+WHAT HE SAW (Photoshop 2027, KDE Plasma Wayland, test runtime 11.10-241pc = 241 + c01..c11; his Windows 11 PC = known-good):
+"feels a bit smoother, corners look right. The edge seems to flicker a darker grey when resizing sometimes".
+
+MECHANISM (lab KDE desk at his layout, 168 dpi, grid.png open, every composited frame of 20 drags per session, outer 28 px of
+each side sampled): during right, bottom and corner drags Photoshop's own frame band (its 2 px outline and 5 px light 535353
+band around the docks, the title row's top rows) turned uniform 0x202020 for most of the drag, on the edges that did not move
+too, back ~33 ms after the release. 0x202020 is win32u's fill for a fresh window surface (window_surface_create): with that
+fill changed to 402000 in a lab build, the band pixels were exactly 402000. A resize that passes the surface's spare room gets
+a NEW surface (every ~4 steps here); move_window_bits_surface() copied the valid rects (the whole client) MINUS the window's
+update region, and Photoshop invalidates its own band on every step and paints it only after the drag (its docks, child
+windows, repaint during the drag). So the new surface showed the fill there until the release.
+Left/top drags were not affected: Photoshop adds SWP_NOCOPYBITS there and toplevel-keep-bits copies the old image.
+
+WINDOWS: the DWM redirection surface follows the window; a resize keeps the window's last image at its origin, the valid rects
+move within it, and invalid pixels show the old image until the application paints (as toplevel-keep-bits and layered-keep-
+bits already model). His recording: no darker frame at a window edge while resizing.
+
+FIX: a visible top-level that gets a new surface on a resize (valid rects, no SWP_NOCOPYBITS/NOREDRAW/SHOWWINDOW/HIDEWINDOW)
+first gets its whole old image copied in at the window's origin (invalid area included), then the valid rects as before (the
+second copy is skipped when the valid rects kept their place, as they are already in the image). The update region is
+unchanged: the application repaints exactly as before.
+
+NOT COVERED: the edge that MOVES. Growing, the new strip is still the fresh fill until Photoshop paints it (at the release);
+shrinking, the band at the new edge shows what the old image had there (e.g. 0x282828 pasteboard). Origin-moving outward drags
+(left/top/top-left/bottom-left) still show the fill on the far side (toplevel-keep-bits copies at the new origin; unchanged).
+What Windows' DWM shows in a grown window's unpainted area (black, the caption color, old pixels) is not measured: Windows
+probe pending. A top-level WM_PAINT per step (RDW_UPDATENOW|RDW_NOCHILDREN at the step's end) was tried: Photoshop's top-level
+got and validated it (204 of 318 steps had an invalid region) but its band stayed unpainted: no effect, not included.
+
+LAB EVIDENCE (/var/tmp/neutron-lab/team/edgefl, 12-05; frames with the band at the fill color on a side that does not move,
+fast drags 40 x 16 ms, right-in / bottom-in / bottom-right-in, slow bottom-right-in 100 x 33 ms):
+- 241pc (e2): 27 / 30 / 25, slow 146.
+- this build, NEUTRON_TOPLEVEL_KEEP_IMAGE=0 (k1, k2): 27 / 32 / 29, 172; 28 / 28 / 28, 157.
+- this build (f1, f2, and p1/g1/h1 = this win32u with an inert winewayland variant): 0 / 0 / 0, 0 in every session.
+- other classes unchanged (moving-side fill on outward drags: 241pc 143, kill 149/134, fix 149/131/114 frames per session).
+
+Kill switch: NEUTRON_TOPLEVEL_KEEP_IMAGE=0 (copy as before).
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -3287,6 +3287,30 @@
+     return on;
+ }
+ 
++/* NEUTRON toplevel-keep-image. His words (Photoshop 2027, KDE Plasma Wayland, test runtime 11.10-241pc): "The edge seems
++ * to flicker a darker grey when resizing sometimes". A resize that passes the window surface's spare room gets a NEW
++ * surface, which starts as the dark fill (window_surface_create), and move_window_bits_surface() copied only the valid
++ * rects minus the window's update region into it. Photoshop invalidates its own pixels (the 2 px outline and the 5 px
++ * light band around its docks, the title row) on every size step and paints them only when its WM_PAINT runs, which in a
++ * drag is at the end: the band showed the dark fill for the rest of the drag on every right, bottom and corner drag,
++ * on the edges that did not move too. On Windows the DWM redirection surface follows the window: a resize keeps the
++ * window's last image at its origin, the valid rects are moved within it, and what is invalid still shows the old
++ * pixels until the application paints. Now a visible top-level that gets a new surface on a resize first gets its whole
++ * old image copied in at the window's origin (invalid area included, as toplevel-keep-bits does for SWP_NOCOPYBITS),
++ * then the valid rects as before; the update region is unchanged, the application repaints as before. Kill switch
++ * NEUTRON_TOPLEVEL_KEEP_IMAGE=0. */
++static BOOL neutron_toplevel_keep_image(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_TOPLEVEL_KEEP_IMAGE" );
++        on = !(e && e[0] == '0');
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_TOPLEVEL_KEEP_IMAGE = 0 (environment)\n" );
++    }
++    return on;
++}
++
+ static BOOL neutron_region_after_lock(void)
+ {
+     static int on = -1;
+@@ -3332,7 +3356,7 @@
+     UINT raw_dpi, monitor_dpi, dpi = get_thread_dpi();
+     UINT old_raw_dpi = 0; /* NEUTRON: window's monitor raw dpi before the move (for WM_DPICHANGED) */
+     HMONITOR monitor_override;  /* NEUTRON: driver-authoritative monitor, or 0 */
+-    BOOL ret, is_layered, is_child, need_icons = FALSE, update_region = FALSE, keep_bits = FALSE;
++    BOOL ret, is_layered, is_child, need_icons = FALSE, update_region = FALSE, keep_bits = FALSE, keep_image = FALSE;
+     struct window_rects old_rects;
+     RECT extra_rects[3];
+     struct window_surface *old_surface;
+@@ -3474,6 +3498,11 @@
+                      (old_surface != &dummy_surface && new_surface != &dummy_surface &&
+                       (swp_flags & (SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_SHOWWINDOW | SWP_HIDEWINDOW)) == SWP_NOCOPYBITS &&
+                       neutron_toplevel_keep_bits()));
++        /* NEUTRON toplevel-keep-image: a visible top-level's new surface on a resize gets its old image first */
++        keep_image = valid_rects && !is_child && new_surface && old_surface && new_surface != old_surface &&
++                     old_surface != &dummy_surface && new_surface != &dummy_surface && (win->dwStyle & WS_VISIBLE) &&
++                     !(swp_flags & (SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_SHOWWINDOW | SWP_HIDEWINDOW)) &&
++                     neutron_toplevel_keep_image();
+         if (old_surface == new_surface || !old_surface || (!valid_rects && !keep_bits) || !neutron_copy_before_shape())
+         {
+             /* NEUTRON: after release_win_ptr below, see update_surface_region. Kill switch
+@@ -3536,7 +3565,26 @@
+ 
+                 if (old_surface != new_surface)
+                 {
+-                    move_window_bits_surface( hwnd, &new_rects->window, old_surface, &old_rects.visible, valid_rects, FALSE );
++                    /* NEUTRON toplevel-keep-image: the old image at the window's origin first, invalid area included */
++                    BOOL same_offset = valid_rects[0].left - new_rects->visible.left == valid_rects[1].left - old_rects.visible.left &&
++                                       valid_rects[0].top - new_rects->visible.top == valid_rects[1].top - old_rects.visible.top;
++                    if (keep_image)
++                    {
++                        RECT image[2];
++                        int width = min( new_rects->visible.right - new_rects->visible.left,
++                                         old_rects.visible.right - old_rects.visible.left );
++                        int height = min( new_rects->visible.bottom - new_rects->visible.top,
++                                          old_rects.visible.bottom - old_rects.visible.top );
++
++                        SetRect( &image[0], new_rects->visible.left, new_rects->visible.top,
++                                 new_rects->visible.left + width, new_rects->visible.top + height );
++                        SetRect( &image[1], old_rects.visible.left, old_rects.visible.top,
++                                 old_rects.visible.left + width, old_rects.visible.top + height );
++                        move_window_bits_surface( hwnd, &new_rects->window, old_surface, &old_rects.visible, image, TRUE );
++                    }
++                    /* the valid rects moved within the image; already in it when they kept their place */
++                    if (!keep_image || !same_offset)
++                        move_window_bits_surface( hwnd, &new_rects->window, old_surface, &old_rects.visible, valid_rects, FALSE );
+                     if (neutron_copy_before_shape()) update_surface_region( surface_win );
+                 }
+                 else

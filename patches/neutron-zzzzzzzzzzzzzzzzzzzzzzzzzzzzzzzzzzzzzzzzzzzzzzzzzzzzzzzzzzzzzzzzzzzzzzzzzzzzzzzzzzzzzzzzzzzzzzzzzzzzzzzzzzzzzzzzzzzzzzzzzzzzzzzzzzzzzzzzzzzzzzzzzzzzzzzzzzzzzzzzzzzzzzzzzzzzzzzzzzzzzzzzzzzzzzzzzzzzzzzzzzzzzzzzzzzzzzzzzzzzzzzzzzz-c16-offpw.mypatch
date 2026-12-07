@@ -1,0 +1,252 @@
+win32u: wait for an offscreen Vulkan present to be shown before copying it (offscreen-present-wait)
+
+WHAT HE SAW (#64, LunoLux, Linux Mint 22.3 Cinnamon on X11 (native Xorg), RTX 4090, NVIDIA 595.99.02, Photoshop 2027,
+11.10-241): "With Use Graphics Processor on, the Photoshop canvas is always one update behind" -- an eye toggle shows the
+previous state, a dragged-in image stays empty until a later redraw, zoom/pan catches up; GPU off fixes it;
+NEUTRON_PRESENT_PACE=0 changes nothing; log: "GPU3 failed (previous) sanity test".
+
+MECHANISM (code, SEEN; the race itself INFERRED, see LAB): Photoshop's canvas is a vkd3d-proton swap chain on a CHILD
+window (PSViewC). winex11 renders a child's Vulkan surface offscreen (needs_offscreen_rendering) and shows it by copying
+the offscreen drawable into the toplevel in client_surface_present, which win32u_vkQueuePresentKHR calls right after the
+host vkQueuePresentKHR returns. The host present is asynchronous (X11 Present: applied at the target vblank and after the
+GPU finished), so the copy can read the image of the PREVIOUS present. Photoshop presents once per change, so the window
+then shows the state before the last change until something presents again -- exactly "one update behind".
+NEUTRON_PRESENT_PACE only delays that same copy. Wayland is not affected: winewayland never renders offscreen (child
+surfaces are subsurfaces; client->offscreen stays 0).
+
+WINDOWS: what a present shows is the presented image; there is no second copy that can run ahead of it.
+
+FIX: when the app tagged the present with a present id (VkPresentIdKHR / VkPresentId2KHR -- vkd3d-proton and DXVK do when
+the device has present wait) and its device enabled presentWait / presentWait2 with the extension (recorded at
+vkCreateDevice), win32u waits for that present (vkWaitForPresentKHR / vkWaitForPresent2KHR, 100 ms cap) before the
+offscreen copy, outside the present_busy claim (taken again, with this present's image size, for the copy). Only
+offscreen surfaces; presents without an id and devices without present wait are unchanged. One ERR per swap chain says
+it is active; timeouts are logged (first 5, then every 100th). Kill switch NEUTRON_OFFSCREEN_PRESENT_WAIT=0.
+
+NOT COVERED: apps that present without present ids (D3D11/9 through DXVK on a device without present wait, OpenGL) keep the
+immediate copy; a child window's area exposed after another window closes is not re-copied until the next present (SEEN in
+the lab: the region under Photoshop's coach mark stayed black on X11).
+
+--- a/dlls/win32u/vulkan.c	2026-12-06 10:08:14.563029845 -0500
++++ b/dlls/win32u/vulkan.c	2026-12-06 10:08:14.564029865 -0500
+@@ -155,8 +155,144 @@
+     struct vulkan_swapchain obj;
+     struct surface *surface;
+     VkExtent2D extents;
++    PFN_vkWaitForPresentKHR neutron_wait;    /* NEUTRON offscreen-present-wait: the device enabled presentWait */
++    PFN_vkWaitForPresent2KHR neutron_wait2;  /* ... presentWait2 */
++    LONG neutron_waits, neutron_timeouts;
+ };
+ 
++/* NEUTRON offscreen-present-wait: a window whose Vulkan surface the driver renders OFFSCREEN (winex11: child windows,
++ * DPI-scaled windows) is shown by copying the offscreen drawable into the window right after vkQueuePresentKHR
++ * (client_surface_present). The host's present is asynchronous: with FIFO the X server applies it at the next vblank
++ * (and after the GPU finished), so the copy read the PREVIOUS image and the window always showed the frame before the
++ * last one until something presented again ("With Use Graphics Processor on, the Photoshop canvas is always one update
++ * behind", Photoshop 2027 on X11, #64: its canvas is a vkd3d-proton swap chain on a child window). On Windows the
++ * presented image is what the window shows. When the app tagged the present with a present id (VK_KHR_present_id /
++ * present_id2; DXVK and vkd3d-proton do when the device has present wait) and its device enabled presentWait /
++ * presentWait2, wait (capped) until that present has been shown before copying. Presents without an id: unchanged.
++ * Kill switch NEUTRON_OFFSCREEN_PRESENT_WAIT=0. */
++#define NEUTRON_PRESENT_WAIT_TIMEOUT_NS 100000000ull  /* 100 ms: a hidden/minimized window never completes */
++
++static BOOL neutron_offscreen_present_wait(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_OFFSCREEN_PRESENT_WAIT" );
++        on = !e || e[0] != '0';
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_OFFSCREEN_PRESENT_WAIT = 0 (environment)\n" );
++    }
++    return on;
++}
++
++struct neutron_pw_device
++{
++    struct list entry;
++    struct vulkan_device *device;
++    BOOL wait, wait2;
++};
++static struct list neutron_pw_devices = LIST_INIT( neutron_pw_devices );
++static pthread_mutex_t neutron_pw_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void neutron_pw_device_features( const VkDeviceCreateInfo *info, BOOL *wait, BOOL *wait2 )
++{
++    BOOL ext = FALSE, ext2 = FALSE;
++    const VkBaseInStructure *next;
++    uint32_t i;
++
++    *wait = *wait2 = FALSE;
++    for (i = 0; i < info->enabledExtensionCount; i++)
++    {
++        if (!strcmp( info->ppEnabledExtensionNames[i], "VK_KHR_present_wait" )) ext = TRUE;
++        if (!strcmp( info->ppEnabledExtensionNames[i], "VK_KHR_present_wait2" )) ext2 = TRUE;
++    }
++    for (next = info->pNext; next; next = next->pNext)
++    {
++        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR)
++            *wait = ext && ((const VkPhysicalDevicePresentWaitFeaturesKHR *)next)->presentWait;
++        else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR)
++            *wait2 = ext2 && ((const VkPhysicalDevicePresentWait2FeaturesKHR *)next)->presentWait2;
++    }
++}
++
++static void neutron_pw_device_add( struct vulkan_device *device, BOOL wait, BOOL wait2 )
++{
++    struct neutron_pw_device *entry;
++    if (!wait && !wait2) return;
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return;
++    entry->device = device;
++    entry->wait = wait;
++    entry->wait2 = wait2;
++    pthread_mutex_lock( &neutron_pw_lock );
++    list_add_tail( &neutron_pw_devices, &entry->entry );
++    pthread_mutex_unlock( &neutron_pw_lock );
++}
++
++static void neutron_pw_device_remove( struct vulkan_device *device )
++{
++    struct neutron_pw_device *entry, *next;
++    pthread_mutex_lock( &neutron_pw_lock );
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &neutron_pw_devices, struct neutron_pw_device, entry )
++        if (entry->device == device) { list_remove( &entry->entry ); free( entry ); }
++    pthread_mutex_unlock( &neutron_pw_lock );
++}
++
++static void neutron_pw_swapchain_init( struct vulkan_device *device, struct swapchain *swapchain )
++{
++    struct neutron_pw_device *entry;
++    BOOL wait = FALSE, wait2 = FALSE;
++    pthread_mutex_lock( &neutron_pw_lock );
++    LIST_FOR_EACH_ENTRY( entry, &neutron_pw_devices, struct neutron_pw_device, entry )
++        if (entry->device == device) { wait = entry->wait; wait2 = entry->wait2; break; }
++    pthread_mutex_unlock( &neutron_pw_lock );
++    if (wait) swapchain->neutron_wait = (PFN_vkWaitForPresentKHR)p_vkGetDeviceProcAddr( device->host.device, "vkWaitForPresentKHR" );
++    if (wait2) swapchain->neutron_wait2 = (PFN_vkWaitForPresent2KHR)p_vkGetDeviceProcAddr( device->host.device, "vkWaitForPresent2KHR" );
++}
++
++/* the present ids of a VkPresentInfoKHR chain (0 = none) */
++static void neutron_pw_present_ids( const VkPresentInfoKHR *info, const uint64_t **ids, const uint64_t **ids2 )
++{
++    const VkBaseInStructure *next;
++    *ids = *ids2 = NULL;
++    for (next = info->pNext; next; next = next->pNext)
++    {
++        if (next->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR &&
++            ((const VkPresentIdKHR *)next)->swapchainCount == info->swapchainCount)
++            *ids = ((const VkPresentIdKHR *)next)->pPresentIds;
++        else if (next->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR &&
++                 ((const VkPresentId2KHR *)next)->swapchainCount == info->swapchainCount)
++            *ids2 = ((const VkPresentId2KHR *)next)->pPresentIds;
++    }
++}
++
++/* wait until present `id` / `id2` of this swap chain was shown; returns TRUE if it waited */
++static BOOL neutron_pw_wait( struct vulkan_device *device, struct swapchain *swapchain, uint64_t id, uint64_t id2 )
++{
++    VkResult res;
++    LONG n;
++
++    if (id2 && swapchain->neutron_wait2)
++    {
++        VkPresentWait2InfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, .presentId = id2,
++                                      .timeout = NEUTRON_PRESENT_WAIT_TIMEOUT_NS};
++        res = swapchain->neutron_wait2( device->host.device, swapchain->obj.host.swapchain, &info );
++    }
++    else if (id && swapchain->neutron_wait)
++        res = swapchain->neutron_wait( device->host.device, swapchain->obj.host.swapchain, id, NEUTRON_PRESENT_WAIT_TIMEOUT_NS );
++    else return FALSE;
++
++    n = InterlockedIncrement( &swapchain->neutron_waits );
++    if (n == 1) ERR( "neutron-offscreen-present-wait: swapchain %p (%ux%u) waits for each present before the offscreen copy (wait2 %d)\n",
++                     swapchain, swapchain->extents.width, swapchain->extents.height, (id2 && swapchain->neutron_wait2) ? 1 : 0 );
++    if (res)
++    {
++        LONG t = InterlockedIncrement( &swapchain->neutron_timeouts );
++        if (t <= 5 || !(t % 100)) ERR( "neutron-offscreen-present-wait: swapchain %p present %s: res %d (%d of %d waits)\n",
++                                      swapchain, wine_dbgstr_longlong( id2 ? id2 : id ), res, t, n );
++    }
++    return TRUE;
++}
++
++
+ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+ {
+     struct vulkan_swapchain *obj = vulkan_swapchain_from_handle( handle );
+@@ -768,6 +904,7 @@
+     struct vulkan_instance *instance = physical_device->instance;
+     VkDevice host_device, client_device = *client_device_ptr;
+     struct vulkan_device *device;
++    BOOL neutron_pw_wait_feat = FALSE, neutron_pw_wait2_feat = FALSE;
+     unsigned int queue_count, i;
+     struct mempool pool = {0};
+     VkResult res;
+@@ -786,6 +923,7 @@
+ 
+     if (!(device = calloc( 1, offsetof(struct vulkan_device, queues[queue_count]) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     device->extensions = client_device->extensions;
++    neutron_pw_device_features( create_info, &neutron_pw_wait_feat, &neutron_pw_wait2_feat ); /* NEUTRON offscreen-present-wait */
+ 
+     if ((res = convert_device_create_info( physical_device, create_info, &pool, device ))) goto failed;
+     if ((res = instance->p_vkCreateDevice( physical_device->host.physical_device, create_info, NULL /* allocator */, &host_device ))) goto failed;
+@@ -806,6 +944,8 @@
+         instance->p_insert_object( instance, &queue->obj );
+     instance->p_insert_object( instance, &device->obj );
+ 
++    neutron_pw_device_add( device, neutron_pw_wait_feat, neutron_pw_wait2_feat );
++
+ failed:
+     if (res)
+     {
+@@ -828,6 +968,7 @@
+     for (i = 0; i < device->queue_count; i++)
+         instance->p_remove_object( instance, &device->queues[i].obj );
+     instance->p_remove_object( instance, &device->obj );
++    neutron_pw_device_remove( device ); /* NEUTRON offscreen-present-wait */
+ 
+     free( device );
+ }
+@@ -1865,6 +2006,7 @@
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
+     swapchain->extents = create_info->imageExtent;
++    neutron_pw_swapchain_init( device, swapchain ); /* NEUTRON offscreen-present-wait */
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+     *ret = swapchain->obj.client.swapchain;
+@@ -1948,6 +2090,7 @@
+     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
+     struct vulkan_device *device = queue->device;
+     const VkSwapchainKHR *client_swapchains;
++    const uint64_t *neutron_ids, *neutron_ids2;
+     VkResult res;
+ 
+     TRACE( "queue %p, present_info %p\n", queue, present_info );
+@@ -1986,6 +2129,7 @@
+     }
+ 
+     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
++    neutron_pw_present_ids( present_info, &neutron_ids, &neutron_ids2 );
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+     {
+@@ -1994,6 +2138,18 @@
+         struct surface *surface = swapchain->surface;
+         RECT client_rect;
+ 
++        /* NEUTRON offscreen-present-wait (see above): the wait runs outside the present_busy claim, which is taken
++         * again (with this present's image size) for the copy */
++        if (swapchain_res >= VK_SUCCESS && surface->client->offscreen && (neutron_ids || neutron_ids2) &&
++            (swapchain->neutron_wait || swapchain->neutron_wait2) && neutron_offscreen_present_wait())
++        {
++            InterlockedExchange( &surface->client->present_busy, 0 );
++            neutron_pw_wait( device, swapchain, neutron_ids ? neutron_ids[i] : 0, neutron_ids2 ? neutron_ids2[i] : 0 );
++            while (InterlockedCompareExchange( &surface->client->present_busy, 1, 0 )) NtYieldExecution();
++            surface->client->buffer_width = swapchain->extents.width;
++            surface->client->buffer_height = swapchain->extents.height;
++        }
++
+         client_surface_present( surface->client );
+         InterlockedExchange( &surface->client->present_busy, 0 ); /* NEUTRON: see present_busy */
+ 
