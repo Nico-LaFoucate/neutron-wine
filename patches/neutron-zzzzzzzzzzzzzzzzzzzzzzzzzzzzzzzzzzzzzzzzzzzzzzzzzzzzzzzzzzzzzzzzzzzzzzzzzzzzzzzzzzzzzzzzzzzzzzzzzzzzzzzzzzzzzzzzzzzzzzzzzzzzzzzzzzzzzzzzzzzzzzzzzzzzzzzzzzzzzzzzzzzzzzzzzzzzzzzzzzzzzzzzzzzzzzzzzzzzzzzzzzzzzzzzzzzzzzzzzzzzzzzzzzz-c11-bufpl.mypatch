@@ -1,0 +1,403 @@
+winewayland, win32u: a window-sized shm buffer's and DIB section's pages are reused across resize steps instead of faulted in fresh (NEUTRON_BUFPOOL, NEUTRON_DIBPOOL)
+
+What he saw (Photoshop 2027, KDE Plasma Wayland): 12-03 "It doesn't resize smoothly like Windows does"; 12-04 "I'm seeing
+what's painted in the window resizing choppily ... resizing still leaves a trail of artifacts". On his Windows PC every
+30 fps frame of a drag shows Photoshop laid out (< ~33 ms per step); here 74-126 ms per left/top step. Needs c10 (cpace)
+only for its trace counters.
+
+Mechanism (SEEN, perf page-fault callchains with data addresses and data mmaps, Photoshop's UI thread, 241fx, home screen,
+8 drags): ~19k minor faults per left-edge step (~75 MB of fresh pages), the kernel ~21 ms of the step (psprof).
+- win32u: a DIB section's bits are a fresh NtAllocateVirtualMemory view (an mmap), released on DeleteObject (a munmap).
+  Photoshop's UI draws through strip DIB sections it creates and deletes one after another: ~460 per left-edge step
+  (WINEDEBUG=+virtual,+bitmap: 8265 NtGdiCreateDIBSection of 3837x4, 3408x4, 2510x6 ... at 32 bpp, ~60 KB each, in one
+  18-step drag), plus win32u's own window surface for every new surface size. Each new view came back at the same
+  address with its pages discarded: the faults land in copy_rect_32 < dibdrv_PutImage < nulldrv_StretchBlt (the blit
+  into the new strip), in the same 60 KB regions every step.
+- winewayland: every new window surface got a new buffer queue and every buffer a new section ("memfd:wine-mapping",
+  21-25 MB each); the first copy into it (wayland_window_surface_flush) faulted its pages in.
+Windows: a window's redirection surface is not reallocated per pixel step; freed pages come from the zeroed page list.
+
+Fix:
+- win32u: the bits of a deleted DIB section of 32 KB or more go to a per-process cache (8 views, 192 MB, released after
+  2 s unused at the next create/delete); a new DIB section that fits (up to twice its size) takes them, zeroed as a new
+  view is. Kill switch NEUTRON_DIBPOOL=0.
+- winewayland: a released (refcount 0, so the compositor let go of it) window-sized shm buffer keeps its section mapped
+  and its wl_shm_pool alive in a per-process cache (6 pools, 192 MB, 3 s idle); a new buffer that fits is a new wl_buffer
+  on such a pool. A new section gets 1/4 slack so a growing window keeps fitting. Kill switch NEUTRON_BUFPOOL=0.
+
+Lab evidence (same rig as c10: his layout, 168 dpi, Photoshop 2027 lab copies, 16 scripted 100-step drags per session,
+UI-thread schedstat; quiet + gpu lock; 12-05, /var/tmp/neutron-lab/team/pace). Medians of per-drag medians:
+- home screen, left/top: 241fx 85.0 / 88.0 ms per step, 15.8k / 17.1k minor faults per step, UI CPU 77-80 ms;
+  c10+c11 65.3 / 70.7 ms, 2.4k / 2.4k faults, 58-64 ms. Same build NEUTRON_BUFPOOL=0 NEUTRON_DIBPOOL=0: 83.0 / 85.5 ms,
+  15.2k / 16.0k faults. Right/bottom: 15-16 ms all (faults 3.7-4.2k -> 0.7-0.9k).
+- document (grid.png), left/top: 241fx 156 / 158 ms, 9.7-10.9k faults; c10 alone 119.5 ms 8.3k; c10+c11 115.5 / 118.2 ms,
+  4.6-4.7k faults.
+- rtbench (probe, 3200x1800 GDI window, n=2): E full repaint 241fx 3.51-3.65 ms -> 1.57-1.63; F right-edge shrink, no
+  paint 2.95-2.98 -> 0.59-0.60; G left edge + NOCOPYBITS + repaint 4.53-4.60 -> 2.33-2.34. Same build, pools off:
+  E 1.58-1.71 F 0.90-0.92 G 2.94-2.99; NEUTRON_SURFACE_PACE=0 (c10 off): E 3.52-4.77 F 2.36-2.68 G 3.90-4.53. His Windows
+  11 PC (216 dpi): E 2.50, F 0.91 (0 paints), G 3.57.
+Not covered: Photoshop's own strip-bitmap churn (CreateCompatibleBitmap strips via the unix heap) and the per-step
+hook/server round trips (psprof change 2); memory up to 192 MB per cache is held until 2-3 s after the last resize step.
+Kill switches: NEUTRON_DIBPOOL=0, NEUTRON_BUFPOOL=0.
+
+--- a/dlls/win32u/dib.c
++++ b/dlls/win32u/dib.c
+@@ -1546,6 +1546,121 @@
+ }
+ 
+ 
++/* NEUTRON dibpool (Photoshop 2027, his desktop: "It doesn't resize smoothly like Windows does"). A DIB section's bits are
++ * a fresh NtAllocateVirtualMemory view (an mmap), released on DeleteObject (a munmap). Photoshop's UI draws through strip
++ * DIB sections it creates and deletes one after another: ~460 per left-edge resize step (lab trace, 3837x4 and 3408x4 at
++ * 32 bpp, ~60 KB each, plus win32u's own window surface for every new surface size). Each new view came back at the same
++ * address with its pages discarded, so the blit into it faulted every 4K page in again (perf: copy_rect_32 <
++ * dibdrv_PutImage, the same 60 KB regions every step, thousands of faults per step), and every map and unmap is a
++ * syscall that flushes the TLB of every thread. Now the bits of a deleted DIB section of 32 KB or more are kept in a
++ * small per-process cache, and a new one that fits (up to twice its size) gets them back, zeroed as a new view would
++ * be: resident pages, no faults, no syscalls. Bounded: NEUTRON_DP_MAX views, NEUTRON_DP_BYTES in all, a view unused for NEUTRON_DP_IDLE_MS is released at
++ * the next DIB section create/delete. Kill switch NEUTRON_DIBPOOL=0. */
++#define NEUTRON_DP_MIN      (32 << 10)
++#define NEUTRON_DP_MAX      8
++#define NEUTRON_DP_BYTES    ((SIZE_T)192 << 20)
++#define NEUTRON_DP_IDLE_MS  2000
++struct neutron_dp_entry { void *bits; SIZE_T size; DWORD freed; };
++static struct neutron_dp_entry neutron_dp[NEUTRON_DP_MAX];
++static int neutron_dp_count;
++static SIZE_T neutron_dp_total;
++static pthread_mutex_t neutron_dp_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static BOOL neutron_dibpool(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_DIBPOOL" );
++        on = !e || e[0] != '0';
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_DIBPOOL = 0 (environment)\n" );
++    }
++    return on;
++}
++
++static SIZE_T neutron_dp_round( SIZE_T size ) { return (size + 0xfff) & ~(SIZE_T)0xfff; }
++
++/* caller holds neutron_dp_mutex; moves expired views (and, when make_room, the oldest until size fits) to out */
++static int neutron_dp_trim( struct neutron_dp_entry *out, DWORD now, SIZE_T make_room )
++{
++    int i, n = 0;
++    for (i = neutron_dp_count - 1; i >= 0; i--)
++        if (now - neutron_dp[i].freed >= NEUTRON_DP_IDLE_MS)
++        {
++            out[n++] = neutron_dp[i];
++            neutron_dp_total -= neutron_dp[i].size;
++            neutron_dp[i] = neutron_dp[--neutron_dp_count];
++        }
++    while (make_room && neutron_dp_count && (neutron_dp_count == NEUTRON_DP_MAX || neutron_dp_total + make_room > NEUTRON_DP_BYTES))
++    {
++        int oldest = 0;
++        for (i = 1; i < neutron_dp_count; i++) if (now - neutron_dp[i].freed > now - neutron_dp[oldest].freed) oldest = i;
++        out[n++] = neutron_dp[oldest];
++        neutron_dp_total -= neutron_dp[oldest].size;
++        neutron_dp[oldest] = neutron_dp[--neutron_dp_count];
++    }
++    return n;
++}
++
++static void neutron_dp_release( struct neutron_dp_entry *e, int n )
++{
++    while (n--)
++    {
++        SIZE_T size = 0;
++        NtFreeVirtualMemory( GetCurrentProcess(), &e[n].bits, &size, MEM_RELEASE );
++    }
++}
++
++static void *neutron_dp_take( SIZE_T want, ULONG_PTR zero_bits )
++{
++    struct neutron_dp_entry old[NEUTRON_DP_MAX];
++    void *bits = NULL;
++    SIZE_T size = neutron_dp_round( want );
++    int i, best = -1, n;
++
++    if (!neutron_dibpool() || zero_bits || want < NEUTRON_DP_MIN) return NULL;
++    pthread_mutex_lock( &neutron_dp_mutex );
++    n = neutron_dp_trim( old, NtGetTickCount(), 0 );
++    for (i = 0; i < neutron_dp_count; i++)
++        if (neutron_dp[i].size >= size && neutron_dp[i].size <= 2 * size &&
++            (best < 0 || neutron_dp[i].size < neutron_dp[best].size)) best = i;
++    if (best >= 0)
++    {
++        bits = neutron_dp[best].bits;
++        neutron_dp_total -= neutron_dp[best].size;
++        neutron_dp[best] = neutron_dp[--neutron_dp_count];
++    }
++    pthread_mutex_unlock( &neutron_dp_mutex );
++    neutron_dp_release( old, n );
++    if (bits) memset( bits, 0, size );   /* as a new view: zeroed (the tail past it is not handed out) */
++    return bits;
++}
++
++/* the bits of a deleted DIB section: keep them, or release them */
++static void neutron_dp_put( void *bits, SIZE_T want )
++{
++    struct neutron_dp_entry old[NEUTRON_DP_MAX + 1];
++    SIZE_T size = neutron_dp_round( want );
++    DWORD now = NtGetTickCount();
++    int n;
++
++    if (!neutron_dibpool() || want < NEUTRON_DP_MIN || size > NEUTRON_DP_BYTES)
++    {
++        old[0].bits = bits;
++        neutron_dp_release( old, 1 );
++        return;
++    }
++    pthread_mutex_lock( &neutron_dp_mutex );
++    n = neutron_dp_trim( old, now, size );
++    neutron_dp[neutron_dp_count].bits = bits;
++    neutron_dp[neutron_dp_count].size = size;
++    neutron_dp[neutron_dp_count].freed = now;
++    neutron_dp_count++;
++    neutron_dp_total += size;
++    pthread_mutex_unlock( &neutron_dp_mutex );
++    neutron_dp_release( old, n );
++}
++
+ /***********************************************************************
+  *           NtGdiCreateDIBSection    (win32u.@)
+  */
+@@ -1630,7 +1745,8 @@
+     {
+         SIZE_T size = bmp->dib.dsBmih.biSizeImage;
+         offset = 0;
+-        if (NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
++        if (!(bmp->dib.dsBm.bmBits = neutron_dp_take( size, zero_bits )) &&   /* NEUTRON dibpool */
++            NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
+                                      &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+             goto error;
+     }
+@@ -1852,11 +1968,7 @@
+         NtUnmapViewOfSection( GetCurrentProcess(), (char *)bmp->dib.dsBm.bmBits -
+                               (bmp->dib.dsOffset % system_info.AllocationGranularity) );
+     }
+-    else
+-    {
+-        SIZE_T size = 0;
+-        NtFreeVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, &size, MEM_RELEASE );
+-    }
++    else neutron_dp_put( bmp->dib.dsBm.bmBits, bmp->dib.dsBmih.biSizeImage );   /* NEUTRON dibpool */
+ 
+     free( bmp->color_table );
+     free( bmp );
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -465,6 +465,9 @@
+     BOOL busy;
+     LONG ref;
+     HRGN damage_region;
++    /* NEUTRON bufpool: the shm pool kept for reuse (wayland_surface.c, neutron_bp_*) and its size */
++    struct wl_shm_pool *neutron_pool;
++    size_t neutron_capacity;
+ };
+ 
+ struct wayland_surface
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -3762,6 +3762,112 @@
+  *
+  * Decreases the reference count of a SHM buffer (and may destroy it).
+  */
++/* NEUTRON bufpool (Photoshop 2027, his desktop: "It doesn't resize smoothly like Windows does"). A window surface gets new
++ * shm buffers for every new size (a new surface every few resize steps, up to 4 buffers each), and every buffer was a new
++ * section: its pages were faulted in fresh by the first copy (lab, PS home: thousands of 4K page faults per step in
++ * wayland_window_surface_flush, the "memfd:wine-mapping" pages). On Windows a window's redirection surface is not
++ * reallocated per pixel step. Now a released window-sized buffer keeps its section mapped and its wl_shm_pool alive in a
++ * small per-process cache; a new buffer that fits in one (up to twice its size) is a new wl_buffer on that pool, on pages
++ * already resident. A new section gets 1/4 slack so a growing window fits for several steps. Bounded: NEUTRON_BP_MAX
++ * entries, NEUTRON_BP_BYTES in all, an entry unused for NEUTRON_BP_IDLE_MS is freed at the next buffer create/release.
++ * A buffer is only cached at refcount 0, i.e. after the compositor released it. Kill switch NEUTRON_BUFPOOL=0. */
++#define NEUTRON_BP_MIN      (1 << 20)
++#define NEUTRON_BP_MAX      6
++#define NEUTRON_BP_BYTES    ((size_t)192 << 20)
++#define NEUTRON_BP_IDLE_MS  3000
++struct neutron_bp_entry
++{
++    struct wl_shm_pool *pool;
++    void *map;
++    size_t capacity;
++    DWORD freed;
++};
++static struct neutron_bp_entry neutron_bp[NEUTRON_BP_MAX];
++static int neutron_bp_count;
++static size_t neutron_bp_total;
++static pthread_mutex_t neutron_bp_mutex = PTHREAD_MUTEX_INITIALIZER;
++LONG neutron_bp_hits, neutron_bp_misses, neutron_bp_surfaces;   /* resize trace */
++
++static BOOL neutron_bufpool(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_BUFPOOL", TRUE);
++    return on;
++}
++
++static void neutron_bp_free(struct neutron_bp_entry *e)
++{
++    wl_shm_pool_destroy(e->pool);
++    NtUnmapViewOfSection(GetCurrentProcess(), e->map);
++}
++
++/* drop entry i; caller holds neutron_bp_mutex and frees the returned entry outside it */
++static struct neutron_bp_entry neutron_bp_remove(int i)
++{
++    struct neutron_bp_entry e = neutron_bp[i];
++    neutron_bp_total -= e.capacity;
++    neutron_bp[i] = neutron_bp[--neutron_bp_count];
++    return e;
++}
++
++/* entries idle too long; caller holds neutron_bp_mutex */
++static int neutron_bp_expire(struct neutron_bp_entry *out, DWORD now)
++{
++    int i, n = 0;
++    for (i = neutron_bp_count - 1; i >= 0; i--)
++        if (now - neutron_bp[i].freed >= NEUTRON_BP_IDLE_MS) out[n++] = neutron_bp_remove(i);
++    return n;
++}
++
++static BOOL neutron_bp_take(size_t size, struct neutron_bp_entry *got)
++{
++    struct neutron_bp_entry old[NEUTRON_BP_MAX];
++    int i, best = -1, n;
++
++    pthread_mutex_lock(&neutron_bp_mutex);
++    n = neutron_bp_expire(old, NtGetTickCount());
++    for (i = 0; i < neutron_bp_count; i++)
++        if (neutron_bp[i].capacity >= size && neutron_bp[i].capacity <= 2 * size &&
++            (best < 0 || neutron_bp[i].capacity < neutron_bp[best].capacity)) best = i;
++    if (best >= 0) *got = neutron_bp_remove(best);
++    pthread_mutex_unlock(&neutron_bp_mutex);
++    while (n--) neutron_bp_free(&old[n]);
++    if (best >= 0) InterlockedIncrement(&neutron_bp_hits);
++    else InterlockedIncrement(&neutron_bp_misses);
++    return best >= 0;
++}
++
++static void neutron_bp_put(struct wl_shm_pool *pool, void *map, size_t capacity)
++{
++    struct neutron_bp_entry old[NEUTRON_BP_MAX + 1];
++    DWORD now = NtGetTickCount();
++    int n;
++
++    pthread_mutex_lock(&neutron_bp_mutex);
++    n = neutron_bp_expire(old, now);
++    while (neutron_bp_count && (neutron_bp_count == NEUTRON_BP_MAX || neutron_bp_total + capacity > NEUTRON_BP_BYTES))
++    {
++        int i, oldest = 0;
++        for (i = 1; i < neutron_bp_count; i++) if (now - neutron_bp[i].freed > now - neutron_bp[oldest].freed) oldest = i;
++        old[n++] = neutron_bp_remove(oldest);
++    }
++    if (capacity <= NEUTRON_BP_BYTES)
++    {
++        neutron_bp[neutron_bp_count].pool = pool;
++        neutron_bp[neutron_bp_count].map = map;
++        neutron_bp[neutron_bp_count].capacity = capacity;
++        neutron_bp[neutron_bp_count].freed = now;
++        neutron_bp_count++;
++        neutron_bp_total += capacity;
++    }
++    else
++    {
++        old[n].pool = pool; old[n].map = map; n++;
++    }
++    pthread_mutex_unlock(&neutron_bp_mutex);
++    while (n--) neutron_bp_free(&old[n]);
++}
++
+ void wayland_shm_buffer_unref(struct wayland_shm_buffer *shm_buffer)
+ {
+     if (InterlockedDecrement(&shm_buffer->ref) > 0) return;
+@@ -3770,7 +3876,9 @@
+ 
+     if (shm_buffer->wl_buffer)
+         wl_buffer_destroy(shm_buffer->wl_buffer);
+-    if (shm_buffer->map_data)
++    if (shm_buffer->neutron_pool && shm_buffer->map_data)   /* NEUTRON bufpool: the compositor released it */
++        neutron_bp_put(shm_buffer->neutron_pool, shm_buffer->map_data, shm_buffer->neutron_capacity);
++    else if (shm_buffer->map_data)
+         NtUnmapViewOfSection(GetCurrentProcess(), shm_buffer->map_data);
+     if (shm_buffer->damage_region)
+         NtGdiDeleteObjectApp(shm_buffer->damage_region);
+@@ -3825,6 +3933,26 @@
+         goto err;
+     }
+ 
++    /* NEUTRON bufpool: a released window-sized buffer's pages, or a new section with room to grow */
++    if (neutron_bufpool() && size >= NEUTRON_BP_MIN)
++    {
++        struct neutron_bp_entry e;
++        if (neutron_bp_take(size, &e))
++        {
++            shm_buffer->map_data = e.map;
++            shm_buffer->neutron_pool = e.pool;
++            shm_buffer->neutron_capacity = e.capacity;
++            if (!(shm_buffer->wl_buffer = wl_shm_pool_create_buffer(e.pool, 0, width, height, stride, format)))
++            {
++                ERR("Failed to create SHM buffer %dx%d\n", width, height);
++                goto err;
++            }
++            return shm_buffer;
++        }
++        size = (size + size / 4 + 0xffff) & ~0xffff;
++        shm_buffer->neutron_capacity = size;
++    }
++
+     section_size.QuadPart = size;
+     status = NtCreateSection(&handle,
+                              GENERIC_READ | SECTION_MAP_READ | SECTION_MAP_WRITE,
+@@ -3860,7 +3988,8 @@
+     }
+     shm_buffer->wl_buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
+                                                       stride, format);
+-    wl_shm_pool_destroy(pool);
++    if (shm_buffer->neutron_capacity) shm_buffer->neutron_pool = pool;   /* NEUTRON bufpool: kept for reuse */
++    else wl_shm_pool_destroy(pool);
+     if (!shm_buffer->wl_buffer)
+     {
+         ERR("Failed to create SHM buffer %dx%d\n", width, height);
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2504,6 +2504,8 @@
+     wayland_win_data_release(data);
+ }
+ 
++extern LONG neutron_bp_hits, neutron_bp_misses, neutron_bp_surfaces;   /* NEUTRON bufpool (wayland_surface.c) */
++
+ static void surface_drift_report(HWND hwnd, BOOL end)
+ {
+     struct wayland_win_data *data = wayland_win_data_get(hwnd);
+@@ -2513,10 +2515,12 @@
+     {
+         if (end)
+             ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d client-gate holds=%d deadlines=%d paced=%d"
+-                " surface-pace defers=%d wscommits=%d\n", hwnd,
++                " surface-pace defers=%d wscommits=%d bufpool hits=%d misses=%d newsurf=%d\n", hwnd,
+                 surface->neutron_rt_commits, surface->neutron_rt_m1, surface->neutron_rt_m2, surface->neutron_rt_m5,
+                 surface->neutron_cs_holds, surface->neutron_cs_deadlines, surface->neutron_pace_skips,
+-                surface->neutron_wsp_defers, surface->neutron_wsp_commits);
++                surface->neutron_wsp_defers, surface->neutron_wsp_commits,
++                (int)InterlockedExchange(&neutron_bp_hits, 0), (int)InterlockedExchange(&neutron_bp_misses, 0),
++                (int)InterlockedExchange(&neutron_bp_surfaces, 0));
+         else
+             ERR("neutron-resize: drag start hwnd=%p\n", hwnd);
+         surface->neutron_rt_commits = surface->neutron_rt_m1 = surface->neutron_rt_m2 = surface->neutron_rt_m5 = 0;
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -1024,6 +1024,10 @@
+ 
+     if (layered) data->layered_attribs_set = TRUE;
+     *surface = wayland_window_surface_create(data->hwnd, surface_rect, layered);
++    {   /* NEUTRON bufpool: resize trace counts new window surfaces */
++        extern LONG neutron_bp_surfaces;
++        InterlockedIncrement(&neutron_bp_surfaces);
++    }
+ 
+     wayland_win_data_release(data);
+     /* NEUTRON resize-txn: a shown window's surface replaced for a new size */

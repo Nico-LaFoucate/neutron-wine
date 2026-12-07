@@ -1,0 +1,145 @@
+winewayland: at most one toplevel commit per display frame for client images during a resize drag (resize design step 5, NEUTRON_RESIZE_PACE)
+
+What he saw (Photoshop 2027, KDE Plasma Wayland): 12-03 "there are minor graphical errors when resizing that go away
+quickly. It doesn't resize smoothly like Windows does"; 12-04 on 11.10-241st "I can't tell if it feels any smoother. It's
+still not really what I'd call smooth. I also still see visual errors".
+Plan: docs/wiki/WINDOW-RESIZE-DESIGN.md, step 5 (frame-callback pacing). Needs the c05 patch (rszsync).
+
+Mechanism (SEEN, lab desk at his layout, 168 dpi, NEUTRON_RESIZE_TRACE): with c05 a client surface (DXVK/vkd3d swap
+chain) is in sync mode during a resize drag, so each of its images shows only with a toplevel commit, and the present
+path made one per present. The D3D11 probe presents uncapped: 5752 toplevel commits in one 1.6 s drag (one per present),
+every one a full transaction for KWin.
+
+Fix: a toplevel commit made for a client image (the present path, nothing else pending) asks for a wl_surface.frame
+callback; until it is done (or 100 ms, for a window the compositor does not draw) a newer image waits, and the callback
+commits it. Acks, window-surface flushes and everything outside a resize drag are not paced.
+
+Windows: DWM composes once per display refresh; a swap chain presenting faster replaces its queued image.
+
+Lab evidence: D3D11 probe, bottom-right drag, 40 steps: 5752 -> 106 toplevel commits per drag, 0 bad frames of 128,
+61 sizes/s (= 241st). NEUTRON_RESIZE_PACE=0 on the same build: see the c05 numbers (kill-switch runs in
+/var/tmp/neutron-lab/team/smooth4/logs/kp-*).
+
+Not covered: configures are not paced (KWin sends one per pointer step and win32u applies each; the application's own
+paint time sets the rate, Photoshop ~85 ms per step); the frame callback of a hidden window never comes (100 ms cap).
+
+Kill switch: NEUTRON_RESIZE_PACE=0.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -563,6 +563,12 @@
+     DWORD neutron_cs_since;
+     BOOL neutron_cs_gdi, neutron_cs_woke, neutron_cs_dead;
+     int neutron_cs_holds, neutron_cs_deadlines;
++    /* NEUTRON resize-pace (NEUTRON_RESIZE_PACE): the frame callback of the last commit made for a client image during a
++     * resize drag, when it was requested, and whether a newer image waits for it -- per xdg_toplevel */
++    struct wl_callback *neutron_pace_cb;
++    DWORD neutron_pace_ms;
++    BOOL neutron_pace_dirty;
++    int neutron_pace_skips;
+     /* NEUTRON topmost-keepabove (window.c): the keep-above state KWin has for this xdg_toplevel (a new one has none),
+      * a WM_WAYLAND_KEEP_ABOVE is waiting, and the KWin script runs for it so far -- per xdg_toplevel */
+     BOOL neutron_ka_sent, neutron_ka_posted;
+@@ -895,6 +901,7 @@
+ void ensure_window_surface_contents(HWND hwnd, BOOL cs_synced);
+ BOOL neutron_resize_client_sync(void);
+ BOOL neutron_cs_gate(struct wayland_surface *surface, BOOL gdi, BOOL *wake);
++void neutron_pace_client_commit(struct wayland_surface *surface);
+ BOOL wayland_window_can_commit(HWND hwnd);
+ BOOL neutron_resize_txn(void);                                       /* NEUTRON resize-txn */
+ BOOL neutron_txn_flush_held(HWND hwnd, struct window_surface *window_surface);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5537,6 +5537,64 @@
+             want ? "sync (resize drag)" : "desync");
+ }
+ 
++/* NEUTRON resize-pace (design step 5). In sync mode a client image shows only with a toplevel commit, and the
++ * present path made one per present: a probe presenting uncapped made 5752 toplevel commits in one 1.6 s drag. Now at
++ * most one such commit per display frame: the commit asks for a frame callback, and until it is done (or 100 ms for a
++ * window the compositor does not draw) a newer image waits; the callback commits it. Acks are never paced.
++ * Kill switch NEUTRON_RESIZE_PACE=0. */
++static BOOL neutron_resize_pace(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_PACE", TRUE);
++    return on;
++}
++
++static void neutron_pace_commit_now(struct wayland_surface *surface);
++
++static void neutron_pace_done(void *data, struct wl_callback *callback, uint32_t time)
++{
++    HWND hwnd = data;
++    struct wayland_win_data *d;
++
++    wl_callback_destroy(callback);
++    if (!(d = wayland_win_data_get(hwnd))) return;
++    if (d->wayland_surface && d->wayland_surface->neutron_pace_cb == callback)
++    {
++        struct wayland_surface *surface = d->wayland_surface;
++        surface->neutron_pace_cb = NULL;
++        if (surface->neutron_pace_dirty && surface->wl_surface && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
++            !(surface->processing.serial && surface->processing.processed))
++            neutron_pace_commit_now(surface);
++    }
++    wayland_win_data_release(d);
++}
++
++static const struct wl_callback_listener neutron_pace_listener = { neutron_pace_done };
++
++static void neutron_pace_commit_now(struct wayland_surface *surface)
++{
++    struct wl_callback *cb = wl_surface_frame(surface->wl_surface);
++
++    if (cb) wl_callback_add_listener(cb, &neutron_pace_listener, surface->hwnd);
++    surface->neutron_pace_cb = cb;
++    surface->neutron_pace_ms = NtGetTickCount();
++    surface->neutron_pace_dirty = FALSE;
++    neutron_surface_commit(surface);
++}
++
++/* a client image in sync mode needs a toplevel commit to show. Caller holds win_data_mutex. */
++void neutron_pace_client_commit(struct wayland_surface *surface)
++{
++    if (!neutron_resize_pace()) { neutron_surface_commit(surface); return; }
++    if (surface->neutron_pace_cb && NtGetTickCount() - surface->neutron_pace_ms < 100)
++    {
++        surface->neutron_pace_dirty = TRUE;
++        surface->neutron_pace_skips++;
++        return;
++    }
++    neutron_pace_commit_now(surface);
++}
++
+ /* after a temporary sync-mode commit: back to what neutron_cs_sync_apply chose */
+ static void neutron_cs_restore_desync(struct wayland_client_surface *client)
+ {
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2512,13 +2512,13 @@
+     if ((surface = data->wayland_surface))
+     {
+         if (end)
+-            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d client-gate holds=%d deadlines=%d\n", hwnd,
++            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d client-gate holds=%d deadlines=%d paced=%d\n", hwnd,
+                 surface->neutron_rt_commits, surface->neutron_rt_m1, surface->neutron_rt_m2, surface->neutron_rt_m5,
+-                surface->neutron_cs_holds, surface->neutron_cs_deadlines);
++                surface->neutron_cs_holds, surface->neutron_cs_deadlines, surface->neutron_pace_skips);
+         else
+             ERR("neutron-resize: drag start hwnd=%p\n", hwnd);
+         surface->neutron_rt_commits = surface->neutron_rt_m1 = surface->neutron_rt_m2 = surface->neutron_rt_m5 = 0;
+-        surface->neutron_cs_holds = surface->neutron_cs_deadlines = 0;   /* NEUTRON resize-client-sync */
++        surface->neutron_cs_holds = surface->neutron_cs_deadlines = surface->neutron_pace_skips = 0;   /* NEUTRON resize-client-sync/pace */
+     }
+     wayland_win_data_release(data);
+ }
+@@ -6251,7 +6251,7 @@
+          * commit; nothing else is pending (no ack, or the gate above let it through), so make that commit now */
+         else if (cs_synced && wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && wayland_surface->wl_surface &&
+                  !(wayland_surface->processing.serial && wayland_surface->processing.processed))
+-            neutron_surface_commit(wayland_surface);
++            neutron_pace_client_commit(wayland_surface);   /* NEUTRON resize-pace: one per display frame */
+     }
+ 
+     wayland_win_data_release(data);

@@ -1,0 +1,275 @@
+winewayland: one size-changing commit per acknowledged resize step (resize design step 3, NEUTRON_RESIZE_TXN)
+
+What he saw (Photoshop 2027, KDE Plasma Wayland, 12-03): "there are minor graphical errors when resizing that go away
+quickly. It doesn't resize smoothly like Windows does". 12-04: "start the smoother resize steps".
+Plan: docs/wiki/WINDOW-RESIZE-DESIGN.md, step 3 ("hold + single commit for GDI windows; one size-changing commit per
+ack"). Includes the dwmflash finding of 12-04 (one frame after a restore/resize showing the window surface's spare room).
+
+Mechanism (SEEN: compositor frame capture of every composited frame + WAYLAND_DEBUG + NEUTRON_RESIZE_TRACE, lab desk at
+his layout, 168 dpi):
+1. A window that changes size past its surface's spare room gets a NEW window surface from win32u, which copies the old
+   bits in and flushes it (update_surface_region) BEFORE it calls WindowPosChanged. That flush paired the new, smaller
+   buffer with the OLD window rect: wayland_surface_viewport_destination saw "buffer smaller than window" and set the
+   viewport destination to the buffer (1902 of a 1907 logical window), with no ack. KWin positions a surface that
+   changes size without an ack by its top-left, not by the edge being dragged: Photoshop showed one frame with the far
+   edge one resize step in (inward left / top-left drags, 4/4 runs), and the same commit is the dwmflash spare-room
+   frame after a restore (viewport source = the whole new 2432x1408 buffer of a 2400x1300 window).
+2. The same step's earlier flush INSIDE SetWindowPos (surface kept, bits already moved for the new origin, geometry
+   still the old one) was followed by the step's ack commit, and KWin showed that ack commit one frame at the old left
+   edge: Illustrator 2027, every step of a left / top-left drag (trace and capture aligned: each ack commit -> one
+   frame with the far edge in, ~13 ms later the next frame correct).
+3. Another thread's flush (Photoshop flushes from several threads) or a client present (ensure_window_surface_contents,
+   on the app's render thread) between WindowPosChanged and the step's paint committed the ack with content laid out
+   for the previous size (Photoshop bottom-right inward drags: 3-5 frames per drag with the right-docked panels cut).
+
+Fix: a resize step is one transaction on the window's thread. While wayland_configure_window applies a RESIZING
+configure: no commit of the toplevel from any flush before WindowPosChanged has told the driver the new size (a new
+window surface or the step's own early flush) and none from another thread; win32u keeps the held surface dirty, and the next flush publishes
+it with the ack. Optional (NEUTRON_RESIZE_TXN_PAINT=1, default OFF): the step's paint at once (RDW_UPDATENOW), which
+removed Photoshop's remaining old-layout frames on bottom-right drags but halved Lightroom Classic's steps (4-5 sizes
+per drag instead of 9-12) and showed it half painted: measured cost, so not on by default. The resize trace
+(NEUTRON_RESIZE_TRACE) now counts a viewport-destination change as a size change (M1/M2): it did not see case 1 before.
+
+Windows: the size loop's SetWindowPos and the paint run on the window's thread; DWM shows the redirection surface the
+paint went into, at the rect the loop set.
+
+Not covered: an application that lays out after its WM_SIZE returns (Illustrator's right-edge inward drag: 5 frames per
+drag with the old layout, 18 on 241) still shows that layout for those frames, as on Windows (INFERRED). Client surfaces
+(D3D/GL children, DXVK/vkd3d swap chains) are step 4. Steps per second follow the application's paint time (Photoshop
+~85 ms per step).
+
+Kill switches: NEUTRON_RESIZE_TXN=0 (all of it, == 241 apart from the trace counting), NEUTRON_RESIZE_TXN_PREWPC=0
+(keep the step's own pre-WindowPosChanged flush); NEUTRON_RESIZE_TXN_PAINT=1 opts in to the paint per step.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -549,6 +549,11 @@
+     uint32_t neutron_rt_edge;   /* the resize edge the user dragged, whatever the anchor switch says */
+     int neutron_rt_gw, neutron_rt_gh, neutron_rt_dw, neutron_rt_dh, neutron_rt_cgw, neutron_rt_cgh;
+     int neutron_rt_m1, neutron_rt_m2, neutron_rt_commits, neutron_rt_m5;
++    int neutron_rt_cdw, neutron_rt_cdh;   /* the destination the last commit carried (M1 counts it too) */
++    /* NEUTRON resize-txn (window.c, NEUTRON_RESIZE_TXN): the thread applying a resize step; until it has applied and
++     * painted it, no other thread commits this toplevel -- per xdg_toplevel */
++    DWORD neutron_txn_tid;
++    BOOL neutron_txn_prewpc;   /* the step's SetWindowPos has not reached WindowPosChanged yet */
+     /* NEUTRON topmost-keepabove (window.c): the keep-above state KWin has for this xdg_toplevel (a new one has none),
+      * a WM_WAYLAND_KEEP_ABOVE is waiting, and the KWin script runs for it so far -- per xdg_toplevel */
+     BOOL neutron_ka_sent, neutron_ka_posted;
+@@ -845,6 +850,9 @@
+     /* NEUTRON: the window surface was flushed while this window had no role; see
+      * wayland_window_surface_note_roleless() */
+     BOOL roleless_contents;
++    /* NEUTRON resize-txn: a window surface win32u made for a new size, flushed before WindowPosChanged told us that
++     * size; it is not committed until then (window_surface.c) */
++    struct window_surface *neutron_txn_new_surface;
+     HWND ownedsub_logged; /* NEUTRON ownedsub: the owner last logged for this window (one line per new owner) */
+     HWND xmon_owner;      /* NEUTRON ownedsub same-monitor rule: owner on another monitor, not xdg-parented to */
+     BOOL xmon_frame;      /* NEUTRON owned-frame: xmon_owner was declined because this window is an application frame */
+@@ -877,6 +885,9 @@
+ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
+ void ensure_window_surface_contents(HWND hwnd);
+ BOOL wayland_window_can_commit(HWND hwnd);
++BOOL neutron_resize_txn(void);                                       /* NEUTRON resize-txn */
++BOOL neutron_txn_flush_held(HWND hwnd, struct window_surface *window_surface);
++void neutron_txn_new_surface(HWND hwnd, struct window_surface *window_surface);
+ BOOL wayland_window_surface_has_role(HWND hwnd);
+ BOOL wayland_window_surface_note_roleless(HWND hwnd);
+ BOOL neutron_gate(const char *name, BOOL dflt);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2189,7 +2189,11 @@
+         int dest_width, dest_height;
+ 
+         if (wayland_surface_viewport_destination(surface, &dest_width, &dest_height))
++        {
+             wp_viewport_set_destination(surface->wp_viewport, dest_width, dest_height);
++            surface->neutron_rt_dw = dest_width;   /* NEUTRON resize-trace: this is the surface's size too */
++            surface->neutron_rt_dh = dest_height;
++        }
+         else if (neutron_attach_dest())
+         {
+             /* NEUTRON attach-dest: the buffer covers the window, so present it at the window's size -- the destination
+@@ -6052,8 +6056,10 @@
+     if (surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL || !surface->xdg_toplevel) return;
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     resizing = !!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING);
+-    size_change = surface->neutron_rt_cgw && (surface->neutron_rt_gw != surface->neutron_rt_cgw ||
+-                                              surface->neutron_rt_gh != surface->neutron_rt_cgh);
++    size_change = (surface->neutron_rt_cgw && (surface->neutron_rt_gw != surface->neutron_rt_cgw ||
++                                               surface->neutron_rt_gh != surface->neutron_rt_cgh)) ||
++                  (surface->neutron_rt_cdw && (surface->neutron_rt_dw != surface->neutron_rt_cdw ||
++                                               surface->neutron_rt_dh != surface->neutron_rt_cdh));
+     m1 = size_change && !surface->neutron_rt_ack_new;
+     m2 = surface->neutron_rt_dw > 0 && surface->neutron_rt_gw > 0 &&
+          (surface->neutron_rt_dw != surface->neutron_rt_gw || surface->neutron_rt_dh != surface->neutron_rt_gh);
+@@ -6068,4 +6074,6 @@
+     surface->neutron_rt_ack_new = FALSE;
+     surface->neutron_rt_cgw = surface->neutron_rt_gw;
+     surface->neutron_rt_cgh = surface->neutron_rt_gh;
++    surface->neutron_rt_cdw = surface->neutron_rt_dw;
++    surface->neutron_rt_cdh = surface->neutron_rt_dh;
+ }
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1871,6 +1871,8 @@
+     if (root == hwnd) ka_want = neutron_ka_wanted(hwnd, fullscreen);
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
++    data->neutron_txn_new_surface = NULL;   /* NEUTRON resize-txn: the size is known now, see neutron_txn_new_surface */
++    if (data->wayland_surface) data->wayland_surface->neutron_txn_prewpc = FALSE;
+     data->neutron_kp_want = kp_want;
+     data->neutron_kp_x = kp_x;
+     data->neutron_kp_y = kp_y;
+@@ -2744,6 +2746,7 @@
+     if (context) NtUserSetThreadDpiAwarenessContext(context);
+ }
+ 
++static BOOL neutron_txn_prewpc_on(void);   /* NEUTRON resize-txn */
+ static void wayland_configure_window(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -2757,6 +2760,7 @@
+     BOOL restoring_from_minimize = FALSE;
+     BOOL reposition_max = FALSE;
+     BOOL maxkeep = FALSE;
++    BOOL txn = FALSE;   /* NEUTRON resize-txn */
+     struct wayland_win_data *data;
+     RECT rect, cur_window_rect;
+     /* NEUTRON max-workarea: the output the surface is on (if exactly one) and the compositor's preferred scale */
+@@ -3231,6 +3235,21 @@
+         hwnd, (long)rect.left, (long)rect.top, (long)rect.right, (long)rect.bottom, flags,
+         (flags & SWP_NOSIZE) ? "NOSIZE" : "RESIZE", maxkeep ? " (maxkeep)" : "");
+ 
++    /* NEUTRON resize-txn: one resize step is one transaction, applied and painted on this thread before any other
++     * thread may commit the toplevel (see neutron_txn_flush_held) */
++    txn = neutron_resize_txn() && (state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && !(flags & SWP_NOSIZE);
++    if (txn && (data = wayland_win_data_get(hwnd)))
++    {
++        if (data->wayland_surface)
++        {
++            data->wayland_surface->neutron_txn_tid = GetCurrentThreadId();
++            data->wayland_surface->neutron_txn_prewpc = neutron_txn_prewpc_on();
++        }
++        else txn = FALSE;
++        wayland_win_data_release(data);
++    }
++    else txn = FALSE;
++
+     if (sr_apply)
+     {
+         /* NEUTRON snap-restore: the compositor returned it to a normal window: its normal placement, as Windows */
+@@ -3312,6 +3331,19 @@
+                 rt_edge, width, height, wine_dbgstr_rect(&cur_window_rect), wine_dbgstr_rect(&now), dx, dy, drift);
+         }
+     }
++    if (txn)
++    {
++        /* NEUTRON resize-txn: the step's paint, now, as Windows' size loop has the window updated before the next
++         * step; then the transaction ends and the next flush commits the ack with content drawn for the new size */
++        static int paint = -1;
++        if (paint < 0) paint = neutron_gate("NEUTRON_RESIZE_TXN_PAINT", FALSE);
++        if (paint) NtUserRedrawWindow(hwnd, NULL, 0, RDW_UPDATENOW | RDW_ALLCHILDREN);
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            if (data->wayland_surface) data->wayland_surface->neutron_txn_tid = 0, data->wayland_surface->neutron_txn_prewpc = FALSE;
++            wayland_win_data_release(data);
++        }
++    }
+     /* NEUTRON resize-anchor: WM_EXITSIZEMOVE after the final SetWindowPos */
+     if (needs_exit_size_move && neutron_resize_anchor_on()) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
+     if (neutron_resize_trace() && (needs_enter_size_move || needs_exit_size_move)) surface_drift_report(hwnd, needs_exit_size_move);
+@@ -6114,6 +6146,64 @@
+     return roleless;
+ }
+ 
++/* NEUTRON resize-txn (docs/wiki/WINDOW-RESIZE-DESIGN.md, step 3): one size-changing commit per acknowledged configure,
++ * carrying content drawn for that size. Two ways the toplevel was committed in between (Photoshop 2027, his desktop:
++ * "there are minor graphical errors when resizing that go away quickly"):
++ *  - win32u gives a window that changes size past its surface's spare room a NEW surface, copies the old bits in and
++ *    flushes it (update_surface_region) BEFORE it calls WindowPosChanged. That flush paired the new, smaller buffer
++ *    with the OLD window rect: the viewport went to the buffer's size (1902 of a 1907 logical window), the surface
++ *    changed size with no ack, and KWin placed it by its top-left instead of the edge being dragged: one frame with
++ *    the far edge one step in (lab, 4/4 inward left/top-left drags), and the dwmflash "spare room" frame after a
++ *    restore. Such a surface is not committed until WindowPosChanged has told us its size; win32u keeps it dirty
++ *    and the next flush publishes it with the ack.
++ *  - a configure is applied on the window thread (SetWindowPos, then the paint); another thread's flush in between
++ *    (Photoshop flushes from several threads) committed the ack with the content of the previous size. Until the
++ *    step has been applied and painted (wayland_configure_window), only that thread commits the toplevel.
++ * Windows: the size loop's SetWindowPos and the paint run on the window's thread, DWM shows the redirection surface
++ * it was drawn into. Kill switch NEUTRON_RESIZE_TXN=0. */
++static BOOL neutron_txn_prewpc_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_TXN_PREWPC", TRUE);
++    return on;
++}
++
++BOOL neutron_resize_txn(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_TXN", TRUE);
++    return on;
++}
++
++void neutron_txn_new_surface(HWND hwnd, struct window_surface *window_surface)
++{
++    struct wayland_win_data *data;
++
++    if (!neutron_resize_txn()) return;
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
++        data->wayland_surface->current.serial && data->wayland_surface->window.visible)
++        data->neutron_txn_new_surface = window_surface;
++    wayland_win_data_release(data);
++}
++
++BOOL neutron_txn_flush_held(HWND hwnd, struct window_surface *window_surface)
++{
++    struct wayland_win_data *data;
++    BOOL held = FALSE;
++
++    if (!neutron_resize_txn()) return FALSE;
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    if (window_surface && data->neutron_txn_new_surface == window_surface) held = TRUE;
++    else if (data->wayland_surface && data->wayland_surface->neutron_txn_tid &&
++             (data->wayland_surface->neutron_txn_tid != GetCurrentThreadId() ||
++              data->wayland_surface->neutron_txn_prewpc)) held = TRUE;
++    wayland_win_data_release(data);
++    if (held && neutron_resize_trace())
++        ERR("neutron-resize: hwnd=%p flush held (%s)\n", hwnd, window_surface ? "resize step" : "client present");
++    return held;
++}
++
+ BOOL wayland_window_can_commit(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -6133,6 +6223,7 @@
+     struct wayland_surface *wayland_surface;
+     struct wayland_win_data *data;
+ 
++    if (neutron_txn_flush_held(hwnd, NULL)) return;   /* NEUTRON resize-txn: the window thread is applying a step */
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
+     if ((wayland_surface = data->wayland_surface))
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -573,6 +573,11 @@
+     if (!wayland_window_can_commit(window_surface->hwnd))
+         return FALSE;
+ 
++    /* NEUTRON resize-txn: a new surface before WindowPosChanged, or another thread mid-step: win32u keeps the
++     * bounds dirty and the flush after the step publishes it (window.c, neutron_txn_flush_held) */
++    if (neutron_txn_flush_held(window_surface->hwnd, window_surface))
++        return FALSE;
++
+     /* NEUTRON roleless (2026-10-15): CONSUME a flush the gate below refuses, instead of returning FALSE.
+      *
+      * FALSE keeps win32u's bounds dirty, and win32u retries on every message-loop pass -- for as long as the
+@@ -1016,5 +1021,7 @@
+     *surface = wayland_window_surface_create(data->hwnd, surface_rect, layered);
+ 
+     wayland_win_data_release(data);
++    /* NEUTRON resize-txn: a shown window's surface replaced for a new size */
++    if (previous && *surface) neutron_txn_new_surface(hwnd, *surface);
+     return TRUE;
+ }

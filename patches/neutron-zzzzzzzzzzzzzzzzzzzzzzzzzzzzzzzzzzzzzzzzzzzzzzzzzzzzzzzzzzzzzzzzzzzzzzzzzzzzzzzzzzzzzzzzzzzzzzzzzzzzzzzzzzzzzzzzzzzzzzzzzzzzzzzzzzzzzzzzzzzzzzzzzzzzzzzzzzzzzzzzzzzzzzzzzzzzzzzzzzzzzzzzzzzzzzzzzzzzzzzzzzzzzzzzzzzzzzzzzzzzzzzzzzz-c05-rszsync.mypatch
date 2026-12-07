@@ -1,0 +1,343 @@
+winewayland: client surfaces in sync mode during a resize drag, ack gated on their new-size image (resize design step 4, NEUTRON_RESIZE_CLIENT_SYNC)
+
+What he saw (Photoshop 2027, KDE Plasma Wayland): 12-03 "there are minor graphical errors when resizing that go away
+quickly. It doesn't resize smoothly like Windows does"; 12-04 on 11.10-241st (241 + c04) "I can't tell if it feels any
+smoother. It's still not really what I'd call smooth. I also still see visual errors".
+Plan: docs/wiki/WINDOW-RESIZE-DESIGN.md, step 4. Applies on top of c01..c04.
+
+Mechanism (SEEN: every composited frame of the nested KWin captured during scripted drags at his layout, 168 dpi, plus
+NEUTRON_RESIZE_TRACE; Photoshop 2027 with a document open = a 2400x1600 grid image, 2 px lines every 50 px):
+Photoshop's canvas is a vkd3d-proton swap chain on a child window = a client subsurface, desync. On every resize step
+the child's new place and size (viewport destination) were committed on their own (wayland_client_surface_attach_rect
+commits the toplevel when the child window moves), while the child still held the image drawn for the old size: the
+canvas was shown STRETCHED (grid spacing 24.7-25.4 px instead of 25.0) in 6-34 of 50-74 frames per drag on 241st
+(12 drags, 2 sessions). The docked UI (GDI window surface) is not part of this patch.
+
+Fix, only while the toplevel is resizing (RESIZING state):
+- its client subsurfaces are switched to sync mode (back to desync after the drag), so a child image shows only with a
+  toplevel commit and KWin applies window and children as one transaction;
+- a child's new place and size are not committed on their own: they land with the toplevel's next commit;
+- a toplevel commit carrying a new ack waits while a client surface that is presenting (a present in the last 250 ms)
+  shows an image of another size than its window; a window-surface flush held for it stays dirty and its thread is woken
+  when the images are there, so ack, window surface and child images land in one commit;
+- the wait is capped: NEUTRON_RESIZE_DEADLINE_MS (default 100 since 12-05; first pick "50 ms then stretch"; 0 = never wait),
+  counted from the first held ack since the last one shown; then the ack goes out and an old image is shown stretched,
+  as DXGI_SCALING_STRETCH does on Windows. Counted in the trace (drag end: client-gate holds/deadlines).
+- after a sync-mode present with nothing else pending the toplevel is committed so the image shows.
+
+Windows: one flip swap chain per HWND, composed by DWM together with its window; a late swap chain is stretched.
+
+Lab evidence: see /var/tmp/neutron-lab/team/smooth4/NOTES.md (numbers filled at emit).
+
+Not covered: the docked UI drawn through the window surface still shows the previous layout for one Photoshop paint
+(~70 ms) per step ("ui" frames, unchanged by this patch: step 3's NEUTRON_RESIZE_TXN_PAINT is the opt-in that removes them
+at a throughput cost); OpenGL client surfaces have no present bracket (buffer size unknown), so they are synced but never
+waited for; a compositor without sync-subsurface transactions shows the same as before.
+
+Revision 12-05 (comb, /var/tmp/neutron-lab/team/comb): default deadline 50 -> 100 ms, the owner's "Sure. We can try that".
+With c10/c11 the GDI side of a left/top step got faster, so Photoshop lays its canvas child out ~20 ms after the ack and its
+new-size image lands 60-110 ms later: the 50 ms wait ran out on the first step ("DEADLINE after 50 ms ... shown stretched")
+and, with no hold caught yet, the rest of the drag did not wait (c07): 3-7 stretched canvas frames per left drag (combined
+build: 5,4,5,3 / fixed c10: 3,6,4,5; 241fx 0,0,0,0). Same build, NEUTRON_RESIZE_DEADLINE_MS=100: left 0,0,0,0 at 9.3 / 8.4 /
+8.7 / 8.4 sizes per second (50 ms: 8.9 / 8.7 / 9.0 / 8.4), no stall; NEUTRON_RESIZE_DEADLINE_ADAPT=0 instead: 2,4,2,1 and
+bottom-right outward 4.7 / 3.7 sizes per second. NEUTRON_RESIZE_DEADLINE_MS=50 restores the old value.
+
+Kill switches: NEUTRON_RESIZE_CLIENT_SYNC=0 (all of it), NEUTRON_RESIZE_DEADLINE_MS=0 (sync mode, no wait).
+
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -435,6 +435,8 @@
+     wl_fixed_t vp_src[4];
+     int vp_dst_w, vp_dst_h;
+     LONG vp_dirty;
++    /* NEUTRON resize-client-sync: the subsurface is in sync mode because its toplevel is being resized */
++    BOOL neutron_sync;
+ };
+ 
+ /* NEUTRON shape-hittest: the pixels of a window that take mouse input, as win32u's surface shape
+@@ -554,6 +556,13 @@
+      * painted it, no other thread commits this toplevel -- per xdg_toplevel */
+     DWORD neutron_txn_tid;
+     BOOL neutron_txn_prewpc;   /* the step's SetWindowPos has not reached WindowPosChanged yet */
++    /* NEUTRON resize-client-sync (wayland_surface.c, NEUTRON_RESIZE_CLIENT_SYNC): the pending ack the client gate holds
++     * back until every presenting client surface shows an image of its new size, since when, whether a window-surface
++     * flush was held for it, whether its thread was woken, whether its deadline ran out -- per xdg_toplevel */
++    uint32_t neutron_cs_serial;
++    DWORD neutron_cs_since;
++    BOOL neutron_cs_gdi, neutron_cs_woke, neutron_cs_dead;
++    int neutron_cs_holds, neutron_cs_deadlines;
+     /* NEUTRON topmost-keepabove (window.c): the keep-above state KWin has for this xdg_toplevel (a new one has none),
+      * a WM_WAYLAND_KEEP_ABOVE is waiting, and the KWin script runs for it so far -- per xdg_toplevel */
+     BOOL neutron_ka_sent, neutron_ka_posted;
+@@ -883,7 +892,9 @@
+ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer, HRGN damage_region,
+                                  const struct wayland_input_shape *input_shape);
+ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
+-void ensure_window_surface_contents(HWND hwnd);
++void ensure_window_surface_contents(HWND hwnd, BOOL cs_synced);
++BOOL neutron_resize_client_sync(void);
++BOOL neutron_cs_gate(struct wayland_surface *surface, BOOL gdi, BOOL *wake);
+ BOOL wayland_window_can_commit(HWND hwnd);
+ BOOL neutron_resize_txn(void);                                       /* NEUTRON resize-txn */
+ BOOL neutron_txn_flush_held(HWND hwnd, struct window_surface *window_surface);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2094,6 +2094,7 @@
+ }
+ 
+ static void neutron_resync_crop_origin(struct wayland_surface *surface, int old_x, int old_y);
++static void neutron_cs_restore_desync(struct wayland_client_surface *client);   /* NEUTRON resize-client-sync */
+ 
+ void wayland_surface_attach_shm(struct wayland_surface *surface,
+                                 struct wayland_shm_buffer *shm_buffer,
+@@ -3599,7 +3600,7 @@
+         neutron_surface_commit(surface);
+         for (i = 0; i < ns; i++)
+         {
+-            wl_subsurface_set_desync(synced[i]->wl_subsurface);
++            neutron_cs_restore_desync(synced[i]);
+             InterlockedExchange(&synced[i]->client.present_busy, 0);
+         }
+     }
+@@ -5366,7 +5367,8 @@
+      * own commit has just happened, nothing else commits this surface until present_busy drops, so apply it now */
+     if (client->buffer_width && surface->wl_surface && InterlockedExchange(&surface->vp_dirty, 0))
+         wl_surface_commit(surface->wl_surface);
+-    ensure_window_surface_contents(toplevel);
++    /* NEUTRON resize-client-sync: in sync mode this image shows with the toplevel's next commit */
++    ensure_window_surface_contents(toplevel, surface->neutron_sync);
+     set_client_surface(hwnd, surface);
+ }
+ 
+@@ -5480,6 +5482,137 @@
+     return NULL;
+ }
+ 
++/* NEUTRON resize-client-sync (docs/wiki/WINDOW-RESIZE-DESIGN.md, step 4). A window's D3D/Vulkan content is a client
++ * subsurface that the application's own present thread commits. During a resize drag it was desync: the toplevel acked
++ * the new size while the child still held an image drawn for the old one, and the child's new size (viewport
++ * destination) and place reached the screen at a different moment from its new image. Measured (241st, Photoshop 2027
++ * with a document open, every composited frame): the canvas (a vkd3d-proton swap chain on a child window) was shown
++ * STRETCHED in 8-29 of 50-73 frames per drag, the docked UI drawn for the previous size in 8-18.
++ * Now, while the toplevel is resizing:
++ *  - its client subsurfaces are in sync mode, so each child image waits for a toplevel commit (KWin applies the tree as
++ *    one transaction), and a child's new place and size are not committed on their own (wayland_client_surface_attach_rect);
++ *  - a toplevel commit that carries a new ack waits (neutron_cs_gate) until every client surface that is presenting shows
++ *    an image of its current size, then the ack, the window surface and the child images land in one commit;
++ *  - an application slower than NEUTRON_RESIZE_DEADLINE_MS (default 100; 0 = no wait) gets the ack anyway and its old
++ *    image shown stretched, as DXGI_SCALING_STRETCH does on Windows (owner: 12-03 "50 ms then stretch", 12-05 100 ms).
++ * Windows: one flip swap chain per HWND, composed by DWM with the window it belongs to. Kill switch
++ * NEUTRON_RESIZE_CLIENT_SYNC=0. */
++BOOL neutron_resize_client_sync(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_RESIZE_CLIENT_SYNC", TRUE);
++    return on;
++}
++
++static DWORD neutron_resize_deadline_ms(void)
++{
++    static int ms = -2;
++    if (ms == -2)
++    {
++        const char *e = getenv("NEUTRON_RESIZE_DEADLINE_MS");
++        ms = (e && *e) ? atoi(e) : 100;
++        if (ms < 0) ms = 100;
++        ERR("neutron-gateresolved: NEUTRON_RESIZE_DEADLINE_MS = %d\n", ms);
++    }
++    return ms;
++}
++
++static BOOL neutron_cs_resizing(struct wayland_surface *surface)
++{
++    return surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
++           ((surface->current.state | surface->processing.state) & WAYLAND_SURFACE_CONFIG_STATE_RESIZING);
++}
++
++/* sync mode while the toplevel is resizing, desync otherwise. Caller holds win_data_mutex. */
++static void neutron_cs_sync_apply(struct wayland_client_surface *client, struct wayland_surface *surface)
++{
++    BOOL want = neutron_resize_client_sync() && neutron_cs_resizing(surface);
++
++    if (!client->wl_subsurface || want == client->neutron_sync) return;
++    if (want) wl_subsurface_set_sync(client->wl_subsurface);
++    else wl_subsurface_set_desync(client->wl_subsurface);
++    client->neutron_sync = want;
++    if (neutron_resize_trace())
++        ERR("neutron-resize: client hwnd=%p toplevel=%p %s\n", client->client.hwnd, surface->hwnd,
++            want ? "sync (resize drag)" : "desync");
++}
++
++/* after a temporary sync-mode commit: back to what neutron_cs_sync_apply chose */
++static void neutron_cs_restore_desync(struct wayland_client_surface *client)
++{
++    if (!client->neutron_sync) wl_subsurface_set_desync(client->wl_subsurface);
++}
++
++/* May the toplevel's next commit carry its pending ack? Not while a client surface that is presenting holds an
++ * image of another size than its window, for up to the deadline. gdi = asked by a window-surface flush (which then
++ * stays dirty); *wake = the images are there now and only a held window-surface flush is missing: wake its thread.
++ * Caller holds win_data_mutex (no user-lock calls here). */
++BOOL neutron_cs_gate(struct wayland_surface *surface, BOOL gdi, BOOL *wake)
++{
++    HWND hwnds[64];
++    UINT i, n;
++    DWORD now, deadline;
++    BOOL late = FALSE;
++    struct wayland_client_surface *lc = NULL;
++
++    if (!neutron_resize_client_sync() || !(deadline = neutron_resize_deadline_ms())) return FALSE;
++    if (!surface->wl_surface || !neutron_cs_resizing(surface) ||
++        !(surface->processing.serial && surface->processing.processed))
++    {
++        surface->neutron_cs_serial = 0;
++        return FALSE;
++    }
++    now = NtGetTickCount();
++    n = wayland_client_subsurfaces_of(surface->wl_surface, hwnds, ARRAY_SIZE(hwnds));
++    for (i = 0; i < n && !late; i++)
++    {
++        struct wayland_win_data *d = wayland_win_data_get_nolock(hwnds[i]);
++        struct wayland_client_surface *c = d ? d->client_surface : NULL;
++
++        if (!c || !c->wl_subsurface || c->toplevel_wl_surface != surface->wl_surface || c->clipped_out ||
++            c->place_below || !c->client.buffer_width || !c->neutron_rect_set) continue;
++        if (now - (DWORD)c->last_present_ms > 250) continue;   /* not presenting: nothing to wait for */
++        if (c->client.buffer_width != c->neutron_rect.right - c->neutron_rect.left ||
++            c->client.buffer_height != c->neutron_rect.bottom - c->neutron_rect.top) late = TRUE, lc = c;
++    }
++    if (!late)
++    {
++        /* every client image is current: a window-surface flush commits the ack with them; the present path leaves
++         * the ack to a window-surface flush held for this step (its thread is woken), up to the same deadline */
++        if (gdi || !surface->neutron_cs_serial || !surface->neutron_cs_gdi ||
++            now - surface->neutron_cs_since >= deadline)
++        {
++            surface->neutron_cs_serial = 0;
++            return FALSE;
++        }
++        if (!surface->neutron_cs_woke) *wake = surface->neutron_cs_woke = TRUE;
++        return TRUE;
++    }
++    /* the deadline runs from the first held ack since the last one shown, not per configure: during a drag a new
++     * configure arrives every pointer step, and a per-serial deadline never ran out (Photoshop: no commit at all for
++     * 0.7 s of a bottom-right drag while its canvas lagged) */
++    if (!surface->neutron_cs_serial)
++    {
++        surface->neutron_cs_since = now;
++        surface->neutron_cs_gdi = surface->neutron_cs_woke = surface->neutron_cs_dead = FALSE;
++        surface->neutron_cs_holds++;
++    }
++    surface->neutron_cs_serial = surface->processing.serial;
++    if (now - surface->neutron_cs_since >= deadline)
++    {
++        surface->neutron_cs_deadlines++;
++        if (neutron_resize_trace())
++            ERR("neutron-resize: hwnd=%p ack %u DEADLINE after %u ms: client %p image %ux%u, window %ldx%ld (shown stretched)\n",
++                surface->hwnd, surface->processing.serial, now - surface->neutron_cs_since, lc->client.hwnd,
++                lc->client.buffer_width, lc->client.buffer_height,
++                (long)(lc->neutron_rect.right - lc->neutron_rect.left), (long)(lc->neutron_rect.bottom - lc->neutron_rect.top));
++        surface->neutron_cs_serial = 0;
++        return FALSE;
++    }
++    if (gdi) surface->neutron_cs_gdi = TRUE;
++    return TRUE;
++}
++
+ /* NEUTRON round-34 lock-order fix: variant taking a PRE-COMPUTED client rect so
+  * the vkQueuePresent-thread caller (wayland_client_surface_update) can perform
+  * all user-lock queries BEFORE taking win_data_mutex. rect==NULL keeps the
+@@ -5536,6 +5669,7 @@
+         }
+         /* Present contents independently of the parent surface. */
+         wl_subsurface_set_desync(client->wl_subsurface);
++        client->neutron_sync = FALSE;   /* NEUTRON resize-client-sync: set below while the toplevel is resizing */
+         client->neutron_placed = 0;  /* NEUTRON keep-order: a fresh subsurface is placed by its first reconfigure */
+ 
+         client->toplevel = toplevel;
+@@ -5566,6 +5700,11 @@
+ 
+     wayland_surface_reconfigure_client(surface, client, &client_rect, clip, FALSE);
+ 
++    /* NEUTRON resize-client-sync: during a resize drag the child's new place and size are part of the toplevel's
++     * step: they land with its next commit (the ack, gated in neutron_cs_gate), never on their own */
++    neutron_cs_sync_apply(client, surface);
++    if (client->neutron_sync) return;
++
+     /* NEUTRON: a viewport change (crop/size) is CLIENT-surface state and shows only when that surface commits; the
+      * position is parent state and shows with the commit below. Left to the app's next present, a container
+      * scrolling a video moved it at once but cropped it a frame late (flicker at the clip edge), and a paused
+@@ -5582,7 +5721,7 @@
+         wl_surface_commit(client->wl_surface);
+         /* Commit to apply subsurface positioning -- and, synchronized, the client state cached above. */
+         neutron_surface_commit(surface);
+-        wl_subsurface_set_desync(client->wl_subsurface);
++        neutron_cs_restore_desync(client);
+         InterlockedExchange(&client->vp_dirty, 0);
+         InterlockedExchange(&client->client.present_busy, 0);
+         return;
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2512,11 +2512,13 @@
+     if ((surface = data->wayland_surface))
+     {
+         if (end)
+-            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d\n", hwnd, surface->neutron_rt_commits,
+-                surface->neutron_rt_m1, surface->neutron_rt_m2, surface->neutron_rt_m5);
++            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d client-gate holds=%d deadlines=%d\n", hwnd,
++                surface->neutron_rt_commits, surface->neutron_rt_m1, surface->neutron_rt_m2, surface->neutron_rt_m5,
++                surface->neutron_cs_holds, surface->neutron_cs_deadlines);
+         else
+             ERR("neutron-resize: drag start hwnd=%p\n", hwnd);
+         surface->neutron_rt_commits = surface->neutron_rt_m1 = surface->neutron_rt_m2 = surface->neutron_rt_m5 = 0;
++        surface->neutron_cs_holds = surface->neutron_cs_deadlines = 0;   /* NEUTRON resize-client-sync */
+     }
+     wayland_win_data_release(data);
+ }
+@@ -6190,7 +6192,7 @@
+ BOOL neutron_txn_flush_held(HWND hwnd, struct window_surface *window_surface)
+ {
+     struct wayland_win_data *data;
+-    BOOL held = FALSE;
++    BOOL held = FALSE, cs = FALSE, wake = FALSE;
+ 
+     if (!neutron_resize_txn()) return FALSE;
+     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+@@ -6198,8 +6200,13 @@
+     else if (data->wayland_surface && data->wayland_surface->neutron_txn_tid &&
+              (data->wayland_surface->neutron_txn_tid != GetCurrentThreadId() ||
+               data->wayland_surface->neutron_txn_prewpc)) held = TRUE;
+-    wayland_win_data_release(data);
+-    if (held && neutron_resize_trace())
++    /* NEUTRON resize-client-sync: the step's ack waits for its client surfaces' new-size images (wayland_surface.c) */
++    if (!held && data->wayland_surface && neutron_cs_gate(data->wayland_surface, window_surface != NULL, &wake))
++        held = cs = TRUE;
++    wayland_win_data_release(data);
++    /* the client images are there and the window surface holds the step's paint: its thread flushes it with the ack */
++    if (wake) NtUserPostMessage(hwnd, WM_NULL, 0, 0);
++    if (held && !cs && neutron_resize_trace())
+         ERR("neutron-resize: hwnd=%p flush held (%s)\n", hwnd, window_surface ? "resize step" : "client present");
+     return held;
+ }
+@@ -6218,7 +6225,7 @@
+     return can;
+ }
+ 
+-void ensure_window_surface_contents(HWND hwnd)
++void ensure_window_surface_contents(HWND hwnd, BOOL cs_synced)
+ {
+     struct wayland_surface *wayland_surface;
+     struct wayland_win_data *data;
+@@ -6240,6 +6247,11 @@
+             neutron_frame_fit_committed(wayland_surface);   /* NEUTRON frame-fit */
+             neutron_ka_check(data);   /* NEUTRON topmost-keepabove: KWin lists the window once it is mapped */
+         }
++        /* NEUTRON resize-client-sync: a client surface in sync mode shows its new image with the toplevel's next
++         * commit; nothing else is pending (no ack, or the gate above let it through), so make that commit now */
++        else if (cs_synced && wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && wayland_surface->wl_surface &&
++                 !(wayland_surface->processing.serial && wayland_surface->processing.processed))
++            neutron_surface_commit(wayland_surface);
+     }
+ 
+     wayland_win_data_release(data);

@@ -1,0 +1,604 @@
+server, win32u: publish the only hook of each type in the thread's queue shared memory; call it, and answer
+CallNextHookEx after it, without a server round trip
+
+The owner on Photoshop 2027: "It doesn't resize smoothly like Windows does." Photoshop.exe installs a WH_CALLWNDPROC
+thread hook, so every message it sends ran start_hook_chain + get_hook_info (its CallNextHookEx) + finish_hook_chain:
+1,560 of the ~3,000 server requests its UI thread made per left-edge resize step with a document open (psprof +server
+trace), ~430 per step in the home screen. His PC (rtbench, round 77): SendMessage with a WH_CALLWNDPROC hook 2.45 us;
+Wine 8.9-9.5 us.
+
+On Windows the hook chains live in the desktop heap, mapped into every process: user32 sees from client-side state that
+a hook is set and walks to the next hook (CallNextHookEx) in the calling thread; there is no extra kernel request per
+link of the chain. Here:
+
+- protocol.def queue_shm_t gains hook_single[NB_HOOKS] (handle), hook_single_proc[NB_HOOKS] and hook_single_global
+  (bits): for each hook type, the hook start_hook_chain would return when it is the ONLY one that runs in this thread,
+  else 0. server/hook.c update_queue_hook_single() recomputes it after every change of that set: add_hook, remove_hook
+  (after the hook stopped counting), add_desktop_hook_count (thread joins/leaves a desktop, queue creation).
+  set_queue_hook_single (queue.c) writes compare-before-write and publishes 0 unless hooks_count agrees (== 1).
+  Low-level hooks (they run in the owner thread) and WH_WINEVENT (event ranges, out-of-context posts while walking)
+  are never published.
+- win32u call_message_hooks reads count + hook in one seqlock read (count 0: skip, as is_hooked did). With count 1
+  and a per-thread cache entry for that handle + proc (module name and unicode flag, fixed for a hook's lifetime,
+  taken from the last start_hook_chain reply for that type) it calls the hook directly: no start/finish.
+- NtUserCallNextHookEx: when the current hook is the published only hook of its type, there is no next hook (every
+  other chain entry is removed or does not run in this thread): return 0 without asking.
+- Pinning: start_hook_chain pinned the chain so a hook removed during its own call stayed walkable. A hook called
+  from shared memory is not pinned; if it is freed during its call, get_hook_info finds no hook (no error is set, as
+  before), and the one walk that could differ -- a GLOBAL hook installed during the call -- is kept: get_hook_info
+  gains global_id, sent only for a thread hook called from shared memory; when the handle is gone the server
+  continues in the global table, where the pinned walk would have gone.
+- More than one hook of a type, anything not published, or the cache not yet filled: the server path, unchanged.
+
+Protocol version bumped (make_requests 950 -> 951): wineserver, ntdll (version check) and win32u must come from the
+same build (64-bit and i386-unix).
+
+Measured (lab, nested KWin at his layout; n=2 per arm, kill switch on the same build):
+- rtbench (his round-77 probe): SendMessage with a WH_CALLWNDPROC hook 9.23 / 8.86 us (241pc) -> 0.58 / 0.58 us;
+  NEUTRON_HOOK_SHM=0 on the same build 8.48 / 8.71. Windows 2.45. No-hook SendMessage, RedrawWindow and RegOpenKeyEx unchanged.
+- Photoshop 2027 UI-thread server requests per step (+server trace): document left edge 3,030 -> 1,411, right 2,047 -> 785;
+  home left 823 -> 424. start_hook_chain/get_hook_info/finish_hook_chain 531/509/509 -> 22/0/0 (the 22 left are
+  NotifyWinEvent's WH_WINEVENT lookups, not touched here).
+- Photoshop 2027 resize step, median of per-drag medians, 16 drags x 100 steps per session, n=2 sessions per arm:
+  document l/t 123.5 ms -> 116.0 (kill switch 125.3), r/b 32.0 -> 26.0 (kill 32.0); home l/t 68.0 -> 67.0, r/b 16.3 -> 14.8.
+  UI-thread CPU per document l/t step 106.5 -> 98.8 ms.
+- Wine's user32 tests (msg, win, input; built from this tree, nested KWin): failing-line sets identical to 241pc's
+  (msg 111-113 on both; win's 1099/1135 split is a pre-existing flake of test_hwnd_message seen on 241pc too).
+  NEUTRON_HOOK_VERIFY=1: 0 mismatches in msg, win, rtbench, an edge-case probe and a 16-drag Photoshop session.
+- Edge-case probe (self-unhook then CallNextHookEx, a global hook installed during the call, recursion, a hook set and
+  removed by another thread, two hooks, WH_CALLWNDPROCRET, a hook added during the call): output identical to 241pc
+  and to the kill switch; the global_id walk ran (server trace).
+
+Not covered: processes with more than one hook of a type (server path, as before); WH_WINEVENT and low-level hooks;
+32-bit (i386-unix) win32u only after a rebuild of the whole set. get_visible_region and the missing-key registry
+lookup (psprof's other two) are not part of this change.
+
+Kill switch NEUTRON_HOOK_SHM=0 (client side; the server always publishes). NEUTRON_HOOK_VERIFY=1 (test switch) asks the
+server as well for every shared answer and logs "neutron-hookshm: MISMATCH".
+
+--- a/dlls/win32u/hook.c
++++ b/dlls/win32u/hook.c
+@@ -72,6 +72,109 @@
+     return ret;
+ }
+ 
++/* NEUTRON hook-shm: Windows keeps the hook chains in the desktop heap, mapped into every process: user32 checks
++ * for hooks and walks to the next hook (CallNextHookEx) in the calling thread. Here every hooked message cost three
++ * server round trips (start_hook_chain, get_hook_info from CallNextHookEx, finish_hook_chain): Photoshop installs a
++ * WH_CALLWNDPROC thread hook, and those were half of its UI thread's requests while resizing. The server publishes
++ * in the thread's queue shared memory the hook of each type when exactly one runs in the thread (handle + proc);
++ * the module name and unicode flag, fixed for a hook's lifetime, are learned from start_hook_chain the first time
++ * it runs. With both, the hook is called directly, and CallNextHookEx after the only hook of its type returns 0
++ * without asking. More than one hook, low-level and winevent hooks, or anything not published: the server path.
++ * Kill switch NEUTRON_HOOK_SHM=0; NEUTRON_HOOK_VERIFY=1 also asks the server and logs any difference. */
++struct hook_shm_entry
++{
++    user_handle_t handle;
++    client_ptr_t  proc;
++    BOOL          unicode;
++    WCHAR         module[MAX_PATH];
++};
++
++struct hook_shm_cache
++{
++    struct hook_shm_entry entry[WH_MAXHOOK - WH_MINHOOK + 1];
++};
++
++C_ASSERT( offsetof( queue_shm_t, hook_single_proc ) % 8 == 0 );
++
++static BOOL hook_shm_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "NEUTRON_HOOK_SHM" );
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
++static BOOL hook_shm_verify(void)
++{
++    static int verify = -1;
++    if (verify < 0)
++    {
++        const char *env = getenv( "NEUTRON_HOOK_VERIFY" );
++        verify = env && env[0] == '1';
++    }
++    return verify;
++}
++
++static BOOL hook_shm_type( INT id )
++{
++    return id >= WH_MINHOOK && id <= WH_MAXHOOK && id != WH_KEYBOARD_LL && id != WH_MOUSE_LL;
++}
++
++/* this thread's hook count of a type and, when exactly one, that hook, from the queue shared memory */
++static BOOL get_hook_shm( INT id, int *count, user_handle_t *handle, client_ptr_t *proc, BOOL *global )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const queue_shm_t *queue_shm;
++    unsigned int index = id - WH_MINHOOK;
++    UINT status;
++
++    while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
++    {
++        *count  = queue_shm->hooks_count[index];
++        *handle = queue_shm->hook_single[index];
++        *proc   = queue_shm->hook_single_proc[index];
++        *global = (queue_shm->hook_single_global >> index) & 1;
++    }
++    return !status;
++}
++
++/* is this hook the only one of its type that runs in this thread? Then nothing follows it in the chain. */
++static BOOL hook_shm_is_only_hook( user_handle_t handle )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const queue_shm_t *queue_shm;
++    unsigned int index;
++    BOOL ret = FALSE;
++    UINT status;
++
++    if (!handle) return FALSE;
++    while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
++    {
++        ret = FALSE;
++        for (index = 0; index <= WH_MAXHOOK - WH_MINHOOK; index++)
++        {
++            if (!hook_shm_type( index + WH_MINHOOK )) continue;
++            if (queue_shm->hook_single[index] != handle) continue;
++            ret = queue_shm->hooks_count[index] == 1;
++            break;
++        }
++    }
++    return !status && ret;
++}
++
++static struct hook_shm_entry *get_hook_shm_entry( struct user_thread_info *thread_info, INT id, BOOL alloc )
++{
++    if (!thread_info->hook_shm_cache)
++    {
++        if (!alloc || !(thread_info->hook_shm_cache = calloc( 1, sizeof(*thread_info->hook_shm_cache) )))
++            return NULL;
++    }
++    return &thread_info->hook_shm_cache->entry[id - WH_MINHOOK];
++}
++
+ /***********************************************************************
+  *           NtUserSetWindowsHookEx   (win32u.@)
+  */
+@@ -367,6 +470,20 @@
+     struct user_thread_info *thread_info = get_user_thread_info();
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
++    BOOL expect_none = FALSE;
++    int global_id = 0;
++
++    /* NEUTRON hook-shm: after the only hook of its type there is no next hook */
++    if (hook_shm_enabled() && thread_info->hook)
++    {
++        if (hook_shm_is_only_hook( wine_server_user_handle( thread_info->hook ) ))
++        {
++            if (!hook_shm_verify()) return 0;
++            expect_none = TRUE;
++        }
++        else if (thread_info->hook == thread_info->hook_shm_handle && !thread_info->hook_shm_global)
++            global_id = thread_info->hook_shm_id;  /* in case the unpinned hook is gone, see get_hook_info */
++    }
+ 
+     memset( &info, 0, sizeof(info) );
+ 
+@@ -375,6 +492,7 @@
+         req->handle = wine_server_user_handle( thread_info->hook );
+         req->get_next = 1;
+         req->event = EVENT_MIN;
++        req->global_id = global_id;
+         wine_server_set_reply( req, module, sizeof(module) - sizeof(WCHAR) );
+         if (!wine_server_call_err( req ))
+         {
+@@ -389,6 +507,9 @@
+     }
+     SERVER_END_REQ;
+ 
++    if (expect_none && (info.proc || info.tid))
++        ERR( "neutron-hookshm: MISMATCH next hook %p after only hook %p\n", info.handle, thread_info->hook );
++
+     info.code   = code;
+     info.wparam = wparam;
+     info.lparam = lparam;
+@@ -432,13 +553,60 @@
+ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size_t lparam_size,
+                             size_t message_size, BOOL ansi )
+ {
++    struct user_thread_info *thread_info = get_user_thread_info();
++    struct hook_shm_entry *entry = NULL;
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
+     DWORD_PTR ret;
++    BOOL shm = FALSE;
+ 
+     user_check_not_lock();
+ 
+-    if (!is_hooked( id ))
++    if (hook_shm_enabled() && hook_shm_type( id ))
++    {
++        user_handle_t single = 0;
++        client_ptr_t single_proc = 0;
++        BOOL single_global = FALSE;
++        int count = 0;
++
++        if ((shm = get_hook_shm( id, &count, &single, &single_proc, &single_global )))
++        {
++            if (!count)
++            {
++                TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );
++                return 0;
++            }
++            if (count == 1 && single && (entry = get_hook_shm_entry( thread_info, id, FALSE )) &&
++                (entry->handle != single || entry->proc != single_proc))
++                entry = NULL;
++        }
++        if (entry && !hook_shm_verify())
++        {
++            /* NEUTRON hook-shm: the only hook of this type, called as start_hook_chain would have found it */
++            HHOOK prev_handle = thread_info->hook_shm_handle;
++            WORD prev_id = thread_info->hook_shm_id, prev_global = thread_info->hook_shm_global;
++
++            memset( &info, 0, sizeof(info) );
++            info.prev_unicode = TRUE;
++            info.id           = id;
++            info.handle       = wine_server_ptr_handle( entry->handle );
++            info.proc         = wine_server_get_ptr( entry->proc );
++            info.next_unicode = entry->unicode;
++            info.code         = code;
++            info.wparam       = wparam;
++            info.lparam       = lparam;
++            lstrcpynW( module, entry->module, ARRAY_SIZE(module) );  /* the entry may be refilled during the call */
++            thread_info->hook_shm_handle = info.handle;
++            thread_info->hook_shm_id     = id;
++            thread_info->hook_shm_global = single_global;
++            ret = call_hook( &info, module, lparam_size, message_size, ansi );
++            thread_info->hook_shm_handle = prev_handle;
++            thread_info->hook_shm_id     = prev_id;
++            thread_info->hook_shm_global = prev_global;
++            return ret;
++        }
++    }
++    if (!shm && !is_hooked( id ))
+     {
+         TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );
+         return 0;
+@@ -464,6 +632,24 @@
+         }
+     }
+     SERVER_END_REQ;
++
++    if (entry)  /* NEUTRON hook-shm verify: the shared copy must match what the server answered */
++    {
++        if (entry->handle != wine_server_user_handle( info.handle ) || wine_server_get_ptr( entry->proc ) != info.proc ||
++            entry->unicode != info.next_unicode || info.tid || wcscmp( entry->module, module ))
++            ERR( "neutron-hookshm: MISMATCH %s shared %x proc %p server %p proc %p tid %04x\n",
++                 hook_names[id - WH_MINHOOK], entry->handle, wine_server_get_ptr( entry->proc ),
++                 info.handle, info.proc, (int)info.tid );
++    }
++    else if (shm && !info.tid && info.proc && hook_shm_type( id ) &&
++             (entry = get_hook_shm_entry( thread_info, id, TRUE )))
++    {
++        /* NEUTRON hook-shm: remember what the server told about this hook for the next calls */
++        entry->handle  = wine_server_user_handle( info.handle );
++        entry->proc    = wine_server_client_ptr( info.proc );
++        entry->unicode = info.next_unicode;
++        lstrcpynW( entry->module, module, ARRAY_SIZE(entry->module) );
++    }
+     if (!info.tid && !info.proc) return 0;
+ 
+     info.code   = code;
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -161,6 +161,10 @@
+     DWORD                         clipping_reset;         /* time when clipping was last reset */
+     struct session_thread_data   *session_data;           /* shared session thread data */
+     struct mouse_tracking_info   *mouse_tracking_info;    /* NtUserTrackMouseEvent handling */
++    struct hook_shm_cache        *hook_shm_cache;         /* NEUTRON hook-shm: hooks called from shared memory */
++    HHOOK                         hook_shm_handle;        /* NEUTRON hook-shm: current hook, if called that way */
++    WORD                          hook_shm_id;            /* NEUTRON hook-shm: its type */
++    WORD                          hook_shm_global;        /* NEUTRON hook-shm: is it a global hook? */
+ };
+ 
+ extern struct user_thread_info *get_user_thread_info(void);
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -8270,6 +8270,7 @@
+     if (thread_info->idle_event) NtClose( thread_info->idle_event );
+     free( thread_info->session_data );
+     free( thread_info->mouse_tracking_info );
++    free( thread_info->hook_shm_cache );
+     free( thread_info );
+ 
+     exiting_thread_id = 0;
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1003,6 +1003,14 @@
+     unsigned int         changed_bits;
+     unsigned int         internal_bits;
+     int                  hooks_count[NB_HOOKS];
++    /* NEUTRON hook-shm: when exactly one hook of a type runs in this thread, which one, so win32u calls it and
++     * answers CallNextHookEx from shared memory (Windows walks the chain in the desktop heap) instead of three
++     * server round trips per hooked message. Written by the server (server/hook.c update_queue_hook_single)
++     * wherever the set of hooks that run in this thread changes; 0 = none, or more than one: ask the server.
++     * hook_single_proc is 8-byte aligned in both 32-bit and 64-bit builds (offset 160). */
++    unsigned int         hook_single_global;
++    user_handle_t        hook_single[NB_HOOKS];
++    client_ptr_t         hook_single_proc[NB_HOOKS];
+ } queue_shm_t;
+ 
+ typedef volatile struct
+@@ -4545,7 +4553,7 @@
+     user_handle_t  window;
+     int            object_id;
+     int            child_id;
+-    char __pad_36[4];
++    int            global_id;
+ };
+ struct get_hook_info_reply
+ {
+@@ -7184,6 +7192,6 @@
+     struct set_window_hit_region_reply set_window_hit_region_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 949
++#define SERVER_PROTOCOL_VERSION 950
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+--- a/server/hook.c
++++ b/server/hook.c
+@@ -132,6 +132,56 @@
+     return 1;
+ }
+ 
++/* NEUTRON hook-shm: the global hook table of a thread, as start_hook_chain sees it, without touching the error
++ * status of the request being processed */
++static struct hook_table *get_global_hooks_quiet( struct thread *thread )
++{
++    unsigned int error = get_error();
++    struct hook_table *table = get_global_hooks( thread );
++
++    set_error( error );
++    return table;
++}
++
++/* NEUTRON hook-shm: publish in the thread's queue shared memory which hook of this type runs in the thread when
++ * there is exactly one, the hook start_hook_chain would return, so win32u can call it (and answer CallNextHookEx
++ * after it) without a server round trip. Low-level hooks run in their owner thread and winevent hooks filter on
++ * events and post out-of-context events while walking: those types are never published. Called after every
++ * change to the set of hooks that run in the thread; set_queue_hook_single also checks hooks_count. */
++static void update_queue_hook_single( struct thread *thread, struct hook_table *global_table, int index )
++{
++    struct hook_table *table = get_queue_hooks( thread );
++    struct hook *hook, *found = NULL;
++    int id = index + WH_MINHOOK, count = 0, global = 0;
++
++    if (!thread->queue) return;
++    if (id != WH_KEYBOARD_LL && id != WH_MOUSE_LL && id != WH_WINEVENT)
++    {
++        if (table)
++        {
++            LIST_FOR_EACH_ENTRY( hook, &table->hooks[index], struct hook, chain )
++            {
++                if (!hook->proc || !run_hook_in_thread( hook, thread )) continue;
++                found = hook;
++                count++;
++            }
++        }
++        if (global_table && global_table != table)
++        {
++            LIST_FOR_EACH_ENTRY( hook, &global_table->hooks[index], struct hook, chain )
++            {
++                if (!hook->proc || !run_hook_in_thread( hook, thread )) continue;
++                found = hook;
++                global = 1;
++                count++;
++            }
++        }
++        if (count != 1 || !(found->flags & WINEVENT_INCONTEXT) ||
++            EVENT_MIN < found->event_min || EVENT_MIN > found->event_max) found = NULL;
++    }
++    set_queue_hook_single( thread, index, found ? found->handle : 0, found ? found->proc : 0, global );
++}
++
+ /* create a new hook and add it to the specified table */
+ static struct hook *add_hook( struct desktop *desktop, struct process *process, struct thread *thread, int index, int global,
+                               int event_min, int event_max, int flags, client_ptr_t proc, int unicode,
+@@ -170,11 +220,15 @@
+     if (thread) thread->desktop_users++;
+ 
+     if (!global)
++    {
+         add_queue_hook_count( hook->thread, index, 1 );
++        update_queue_hook_single( hook->thread, get_global_hooks_quiet( hook->thread ), index );
++    }
+     else LIST_FOR_EACH_ENTRY( thread, &desktop->threads, struct thread, desktop_entry )
+     {
+         if (!run_hook_in_thread( hook, thread )) continue;
+         add_queue_hook_count( thread, index, 1 );
++        update_queue_hook_single( thread, desktop->global_hooks, index );
+     }
+ 
+     return hook;
+@@ -306,9 +360,10 @@
+ /* remove a hook, freeing it if the chain is not in use */
+ static void remove_hook( struct hook *hook )
+ {
+-    struct desktop *desktop = hook->desktop;
++    struct desktop *desktop = (struct desktop *)grab_object( hook->desktop );
+     int global = hook->table == desktop->global_hooks;
+-    struct thread *thread;
++    struct thread *thread, *hook_thread = hook->thread ? (struct thread *)grab_object( hook->thread ) : NULL;
++    int index = hook->index;
+ 
+     if (!global)
+         add_queue_hook_count( hook->thread, hook->index, -1 );
+@@ -322,6 +377,16 @@
+         hook->proc = 0; /* chain is in use, just mark it and return */
+     else
+         free_hook( hook );
++
++    /* NEUTRON hook-shm: republish after the hook stopped counting */
++    if (!global)
++    {
++        if (hook_thread) update_queue_hook_single( hook_thread, get_global_hooks_quiet( hook_thread ), index );
++    }
++    else LIST_FOR_EACH_ENTRY( thread, &desktop->threads, struct thread, desktop_entry )
++        update_queue_hook_single( thread, desktop->global_hooks, index );
++    if (hook_thread) release_object( hook_thread );
++    release_object( desktop );
+ }
+ 
+ /* update the thread message queue hooks counters from the desktop global hooks */
+@@ -340,6 +405,8 @@
+             if (!run_hook_in_thread( hook, thread )) continue;
+             add_queue_hook_count( thread, hook->index, count );
+         }
++        /* NEUTRON hook-shm: the thread joins (count > 0) or leaves this desktop's global hooks */
++        update_queue_hook_single( thread, count > 0 ? table : NULL, index );
+     }
+ }
+ 
+@@ -562,15 +629,31 @@
+ {
+     struct hook *hook;
+ 
+-    if (!(hook = get_user_object( req->handle, NTUSER_OBJ_HOOK ))) return;
+-    if (hook->thread && (hook->thread != current))
++    if (!(hook = get_user_object( req->handle, NTUSER_OBJ_HOOK )))
+     {
+-        set_error( STATUS_INVALID_HANDLE );
+-        return;
++        struct hook_table *global_table;
++
++        /* NEUTRON hook-shm: win32u called a thread hook from shared memory (no start_hook_chain, so the chain was
++         * not pinned) and the hook was removed and freed during its call. A pinned hook would have stayed in the
++         * chain and the walk would have gone on from it: past the thread's hooks (any added since went to the
++         * head) into the global table. Continue there. */
++        if (!req->get_next || req->global_id < WH_MINHOOK || req->global_id > WH_MAXHOOK ||
++            req->global_id == WH_KEYBOARD_LL || req->global_id == WH_MOUSE_LL) return;
++        if (!(global_table = get_global_hooks_quiet( current ))) return;
++        if (!(hook = get_first_valid_hook( global_table, req->global_id - WH_MINHOOK, req->event,
++                                           req->window, req->object_id, req->child_id ))) return;
++    }
++    else
++    {
++        if (hook->thread && (hook->thread != current))
++        {
++            set_error( STATUS_INVALID_HANDLE );
++            return;
++        }
++        if (req->get_next && !(hook = get_next_hook( current, hook, req->event, req->window,
++                                                     req->object_id, req->child_id )))
++            return;
+     }
+-    if (req->get_next && !(hook = get_next_hook( current, hook, req->event, req->window,
+-                                                 req->object_id, req->child_id )))
+-        return;
+ 
+     reply->handle  = hook->handle;
+     reply->id      = hook->index + WH_MINHOOK;
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1019,6 +1019,14 @@
+     unsigned int         changed_bits;     /* changed wakeup bits */
+     unsigned int         internal_bits;    /* internal queue bits */
+     int                  hooks_count[NB_HOOKS];  /* active hooks count */
++    /* NEUTRON hook-shm: when exactly one hook of a type runs in this thread, which one, so win32u calls it and
++     * answers CallNextHookEx from shared memory (Windows walks the chain in the desktop heap) instead of three
++     * server round trips per hooked message. Written by the server (server/hook.c update_queue_hook_single)
++     * wherever the set of hooks that run in this thread changes; 0 = none, or more than one: ask the server.
++     * hook_single_proc is 8-byte aligned in both 32-bit and 64-bit builds (offset 160). */
++    unsigned int         hook_single_global;     /* bit (id - WH_MINHOOK): that hook is a global (desktop) hook */
++    user_handle_t        hook_single[NB_HOOKS];  /* the only hook of that type that runs in this thread, or 0 */
++    client_ptr_t         hook_single_proc[NB_HOOKS]; /* its hook procedure */
+ } queue_shm_t;
+ 
+ typedef volatile struct
+@@ -3308,6 +3316,7 @@
+     user_handle_t  window;         /* handle to the event window */
+     int            object_id;      /* object id for out of context winevent */
+     int            child_id;       /* child id for out of context winevent */
++    int            global_id;      /* NEUTRON hook-shm: if handle is gone, the first global hook of this id */
+ @REPLY
+     user_handle_t  handle;         /* handle to the hook */
+     int            id;             /* id of the hook */
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -337,6 +337,9 @@
+         SHARED_WRITE_BEGIN( queue->shared, queue_shm_t )
+         {
+             memset( (void *)shared->hooks_count, 0, sizeof(shared->hooks_count) );
++            shared->hook_single_global = 0;
++            memset( (void *)shared->hook_single, 0, sizeof(shared->hook_single) );
++            memset( (void *)shared->hook_single_proc, 0, sizeof(shared->hook_single_proc) );
+             shared->access_time = monotonic_time;
+             shared->wake_mask = 0;
+             shared->wake_bits = 0;
+@@ -721,6 +724,29 @@
+     assert( thread->queue->shared->hooks_count[index] >= 0 );
+ }
+ 
++/* NEUTRON hook-shm: publish the only hook of a type that runs in this thread (0 = none or more than one) */
++void set_queue_hook_single( struct thread *thread, unsigned int index, user_handle_t handle,
++                            client_ptr_t proc, int global )
++{
++    const queue_shm_t *queue_shm;
++    unsigned int bits;
++
++    if (!thread->queue) return;
++    queue_shm = thread->queue->shared;
++    bits = queue_shm->hook_single_global & ~(1u << index);
++    if (handle && global) bits |= 1u << index;
++    if (queue_shm->hook_single[index] == handle && queue_shm->hook_single_proc[index] == proc &&
++        queue_shm->hook_single_global == bits) return;
++
++    SHARED_WRITE_BEGIN( thread->queue->shared, queue_shm_t )
++    {
++        shared->hook_single[index] = handle;
++        shared->hook_single_proc[index] = proc;
++        shared->hook_single_global = bits;
++    }
++    SHARED_WRITE_END;
++}
++
+ /* check the queue status */
+ static inline int get_queue_status( struct msg_queue *queue )
+ {
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1852,6 +1852,7 @@
+ C_ASSERT( offsetof(struct get_hook_info_request, window) == 24 );
+ C_ASSERT( offsetof(struct get_hook_info_request, object_id) == 28 );
+ C_ASSERT( offsetof(struct get_hook_info_request, child_id) == 32 );
++C_ASSERT( offsetof(struct get_hook_info_request, global_id) == 36 );
+ C_ASSERT( sizeof(struct get_hook_info_request) == 40 );
+ C_ASSERT( offsetof(struct get_hook_info_reply, handle) == 8 );
+ C_ASSERT( offsetof(struct get_hook_info_reply, id) == 12 );
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -2402,6 +2402,7 @@
+     fprintf( stderr, ", window=%08x", req->window );
+     fprintf( stderr, ", object_id=%d", req->object_id );
+     fprintf( stderr, ", child_id=%d", req->child_id );
++    fprintf( stderr, ", global_id=%d", req->global_id );
+ }
+ 
+ static void dump_get_hook_info_reply( const struct get_hook_info_reply *req )
+--- a/server/user.h
++++ b/server/user.h
+@@ -117,6 +117,8 @@
+ extern struct hook_table *get_queue_hooks( struct thread *thread );
+ extern void set_queue_hooks( struct thread *thread, struct hook_table *hooks );
+ extern void add_queue_hook_count( struct thread *thread, unsigned int index, int count );
++extern void set_queue_hook_single( struct thread *thread, unsigned int index, user_handle_t handle,
++                                   client_ptr_t proc, int global );
+ extern void inc_queue_paint_count( struct thread *thread, int incr );
+ extern void queue_cleanup_window( struct thread *thread, user_handle_t win );
+ extern int init_thread_queue( struct thread *thread );

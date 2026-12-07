@@ -1,0 +1,293 @@
+win32u, dwmapi: Windows 11's rounded corners for a window that took DWM's caption; a shape rect inside one byte set the wrong pixels (NEUTRON_DWM_ROUND)
+
+What he saw (Photoshop 2027, KDE Plasma Wayland, 11.10-241sm): "There are artifacts at the corners of a floating window's
+title bar". Needs c03 (dwmcap).
+
+Mechanism (SEEN, lab captures at his layout, 168 dpi, every composited frame of 4 full-resolution corner crops):
+1. Photoshop (AdobeOwl, DWM title bar) sets DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT, draws its border with
+   rounded top corners (a radius-8 px arc at 168 dpi) and leaves the pixels outside the arc black for DWM to round off.
+   c03 shows DWM's caption color (535353) where the band is black, so each top corner was a square notch of caption color
+   outside the arc; the bottom corners were square. Same-build A/B (NEUTRON_DWM_CAPTION=0, artif): the notch is c03's
+   layer under Owl's black.
+2. With the window rounded by a surface shape (below), the left corners came out exact but the right ones did not, and
+   after any focus change the right 8 px of the window became transparent from top to bottom except for the corner
+   pixels that should have been cut. win32u's set_surface_shape_rect (upstream, 07b801f2299): a rect that starts and ends
+   inside one byte of a row set l_mask & r_mask = the pixels from its RIGHT edge on, and one ending on a byte boundary set
+   nothing. Wine's non-client paint of Photoshop's 2 px right frame strip flushes an 8 px wide dirty area, so that band of
+   the shape was built from such rects and came out inverted. Not damage tracking: NEUTRON_PM_FULLCOPY=1 (whole surface
+   copied and damaged every flush) gave the same corners.
+
+Windows: "the system automatically rounds top-level window corners" (WS_THICKFRAME + WS_CAPTION), not when maximized or
+snapped, not with a window region or per-pixel alpha layering; DWMWCP_DONOTROUND turns it off, DWMWCP_ROUNDSMALL asks
+for a small radius (Microsoft Learn, "Apply rounded corners in desktop apps"). Measured on his Windows 11 (build 26200,
+216 dpi, probe rcorner.exe, round 76): all four corners of an Owl-like window and of a standard window show the backdrop
+through DWM's shadow, none shows the window's own colors.
+
+Fix:
+- dwmapi forwards DWMWA_WINDOW_CORNER_PREFERENCE to win32u (DWM_CAPTION_SET_CORNER, appended to the dwm-caption ops);
+- win32u gives a window that took DWM's caption (dwm-caption's dwm_top), with WS_CAPTION, not a child, not maximized or
+  minimized, not layered, no window region of its own, a rounded shape: radius 8 px (DWMWCP_ROUNDSMALL 4, DONOTROUND
+  none), all four corners, pixels whose centre lies outside the circle cut (insets 5, 3, 2, 1, 1 at radius 8);
+- set_surface_shape clears the dirty area's old shape bits before setting the new ones (a corner rounded before a
+  resize stayed square);
+- set_surface_shape_rect builds its byte masks per pixel range (unit test: all 528 one-row rects in 32 px against a
+  per-pixel reference, 0 failures).
+
+Lab evidence (lab KDE desk at his layout, 168 dpi; Photoshop 2027 with a document, floating; steps rest, focus away and
+back, caption moves, two resizes, maximize, restore; 12-05, /var/tmp/neutron-lab/team/fix8):
+- this patch, 2 sessions: all four corners cut to the desktop at rest, after focus away/back, after the resizes and after
+  restore (RRRR in 8/8 steps); maximized square (1 session; the other's maximize step caught a restored frame).
+- without the mask fix (artif's WIP), 2 sessions: TL/BL cut, TR cut only at the first rest, BR never (RnRn after focus
+  changes); NEUTRON_PM_FULLCOPY=1 identical. NEUTRON_DWM_ROUND=0 on the same build: nnnn in every step (= 241sm).
+
+Not covered: the mask is 1 bit (no anti-aliased edge; Owl's own arc gives the top corners theirs, the bottom corners cut
+through Owl's square border); DWM's 1 px border and shadow; the radius at other DPIs (8 px matches Owl's arc at 168 dpi;
+the probe did not measure DWM's radius); windows tiled by the compositor are still rounded; the cut pixels take no input
+(on Windows they may); windows without DWM's caption are still square.
+
+Kill switch: NEUTRON_DWM_ROUND=0.
+
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -171,6 +171,10 @@
+             TRACE("(%p) caption color %08lx\n", hwnd, value);
+             dwm_caption_op( hwnd, DWM_CAPTION_SET_COLOR, value, NULL );
+             return S_OK;
++        case DWMWA_WINDOW_CORNER_PREFERENCE:  /* NEUTRON dwm-round: see dwm_round_update in win32u/window.c */
++            TRACE("(%p) corner preference %lu\n", hwnd, value);
++            dwm_caption_op( hwnd, DWM_CAPTION_SET_CORNER, value, NULL );
++            return S_OK;
+         }
+     }
+     if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -519,25 +519,36 @@
+     return (GetRValue( color_key ) << 16) | (GetGValue( color_key ) << 8) | GetBValue( color_key );
+ }
+ 
++/* NEUTRON dwm-round: a rect that starts and ends in the same byte of a row set the bits of the pixels from its right
++ * edge on (l_mask & r_mask, r_mask being the pixels at or after the right edge), and a rect ending on a byte boundary
++ * inside its first byte set none. Rare before: a window shape is usually whole rows, and a partial flush only reaches
++ * this with a narrow dirty area against a shaped window. With rounded corners (dwm-round), Wine's non-client paint of
++ * Photoshop's 2 px right frame strip flushed an 8 px wide dirty area, and that band of the shape came out inverted:
++ * transparent from top to bottom except the four pixels' worth of corner that should have been cut. Upstream code
++ * (07b801f2299). Byte masks now: lm = pixels at or after left in byte l, rm = pixels before right in byte r. */
+ static void set_surface_shape_rect( BYTE *bits, UINT stride, const RECT *rect )
+ {
+     BYTE *begin = bits + rect->top * stride, *end = bits + rect->bottom * stride;
+-    UINT l = rect->left / 8, l_mask, r = rect->right / 8, r_mask;
++    UINT l, r;
++    BYTE l_mask, r_mask;
++
++    if (rect->right <= rect->left || rect->bottom <= rect->top) return;
++    if (rect->right - rect->left == 8 * stride) { memset( begin, 0xff, end - begin ); return; }
+ 
+     /* 1bpp bitmaps use MSB for lowest X */
+-    l_mask = (1 << (8 - (rect->left & 7))) - 1;
+-    r_mask = (1 << (8 - (rect->right & 7))) - 1;
+-    if (r_mask == 0xff) { r--; r_mask = 0; } /* avoid writing to the next byte */
+-
+-    if (rect->right - rect->left == 8 * stride) memset( begin, 0xff, end - begin );
+-    else if (l == r) for (bits = begin; bits < end; bits += stride) bits[l] |= l_mask & r_mask;
+-    else if (l < r)
++    l = rect->left / 8;
++    r = (rect->right - 1) / 8;
++    l_mask = 0xff >> (rect->left & 7);
++    r_mask = 0xff << (7 - ((rect->right - 1) & 7));
++
++    for (bits = begin; bits < end; bits += stride)
+     {
+-        for (bits = begin; bits < end; bits += stride)
++        if (l == r) bits[l] |= l_mask & r_mask;
++        else
+         {
+             bits[l] |= l_mask;
+             memset( bits + l + 1, 0xff, r - l - 1 );
+-            bits[r] |= ~r_mask;
++            bits[r] |= r_mask;
+         }
+     }
+ }
+@@ -576,6 +587,14 @@
+     return ~mask;
+ }
+ 
++/* NEUTRON dwm-round: kill switch NEUTRON_DWM_ROUND=0 (also turns the rounding itself off, see win32u/window.c) */
++static BOOL neutron_dwm_round_bits(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_DWM_ROUND" ); on = !(e && e[0] == '0'); }
++    return on;
++}
++
+ static BOOL set_surface_shape( struct window_surface *surface, const RECT *rect, const RECT *dirty,
+                                const BITMAPINFO *color_info, void *color_bits )
+ {
+@@ -605,6 +624,16 @@
+     else if ((data = GDI_GetObjPtr( surface->shape_region, NTGDI_OBJ_REGION )))
+     {
+         if (EqualRect( rect, dirty )) memset( shape_bits, 0, shape_info->bmiHeader.biSizeImage );
++        else if (neutron_dwm_round_bits())
++        {
++            /* NEUTRON dwm-round: a pixel of the dirty area outside the shape is transparent, whatever the bitmap
++             * held before. Only setting the inside kept pixels a previous shape (or a new bitmap's first partial
++             * flush during a resize hold) had left set: a rounded corner stayed square after a resize. dirty is
++             * 8-pixel aligned (see window_surface_flush), so whole bytes are cleared. */
++            LONG l = max( dirty->left, 0 ) / 8, r = (min( dirty->right, (LONG)width ) + 7) / 8, row;
++            for (row = max( dirty->top, 0 ); row < min( dirty->bottom, (LONG)height ); row++)
++                if (r > l) memset( (BYTE *)shape_bits + row * shape_stride + l, 0, r - l );
++        }
+         for (shape_rect = data->rects; shape_rect < data->rects + data->numRects; shape_rect++)
+         {
+             if (!intersect_rect( &tmp_rect, shape_rect, dirty )) continue;
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -2687,12 +2687,18 @@
+         repaint = win->dwm_dark != !!params->value;
+         win->dwm_dark = !!params->value;
+         break;
++    case DWM_CAPTION_SET_CORNER:  /* NEUTRON dwm-round: only the window's shape changes, see dwm_round_update */
++        win->dwm_corner = params->value;
++        release_win_ptr( win );
++        dwm_round_update( hwnd );
++        return TRUE;
+     default:
+         release_win_ptr( win );
+         return FALSE;
+     }
+     release_win_ptr( win );
+     TRACE( "%p op %u value %#x\n", hwnd, params->op, params->value );
++    if (params->op == DWM_CAPTION_SET_FRAME) dwm_round_update( hwnd );  /* NEUTRON dwm-round */
+     if (dwm_caption_compose()) dwm_caption_update_layer( hwnd, TRUE, TRUE );
+     else if (repaint) dwm_caption_invalidate( hwnd, 0 );
+     return TRUE;
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -84,6 +84,7 @@
+     INT                dwm_top;       /* NEUTRON dwm-caption: DwmExtendFrameIntoClientArea top margin (0 = none) */
+     COLORREF           dwm_color;     /* NEUTRON dwm-caption: DWMWA_CAPTION_COLOR, CLR_INVALID = default */
+     BOOL               dwm_dark;      /* NEUTRON dwm-caption: DWMWA_USE_IMMERSIVE_DARK_MODE */
++    UINT               dwm_corner;    /* NEUTRON dwm-round: DWMWA_WINDOW_CORNER_PREFERENCE (0 = DWMWCP_DEFAULT) */
+     UINT               dwm_hot;       /* NEUTRON dwm-caption: button under the pointer (HT code) */
+     UINT               dwm_down;      /* NEUTRON dwm-caption: button being pressed (HT code) */
+     HWND               active_prev;   /* NEUTRON activate-prev: the window its queue had active before this one */
+@@ -250,6 +251,9 @@
+ extern LRESULT dwm_caption_call( HWND hwnd, struct dwm_caption_params *params );
+ extern void dwm_caption_after_paint( HWND hwnd );
+ extern void dwm_caption_window_pos_changed( HWND hwnd );
++
++/* window.c, NEUTRON dwm-round */
++extern void dwm_round_update( HWND hwnd );
+ extern void dwm_caption_window_destroyed( HWND hwnd );
+ 
+ /* dce.c, NEUTRON dwm-caption compose */
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2691,6 +2691,69 @@
+  * thread in WAYLAND_WindowPosChanged, and a thread pool worker exiting with the loader lock, stuck
+  * behind them on the user lock, so every other thread piled up on loader_section.
+  */
++/* NEUTRON dwm-round: Windows 11's rounded window corners for windows that took DWM's caption.
++ *
++ * WHAT HE SAW: "There are artifacts at the corners of a floating window's title bar" (Photoshop 2027, KDE Plasma
++ * Wayland, 11.10-241sm; his Windows 11 PC is the known-good). Photoshop (AdobeOwl, Windows 11 DWM title bar, see
++ * dwm-caption in defwnd.c) sets DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT and draws its border with ROUNDED
++ * top corners, leaving the pixels outside the arc black for DWM. dwm-caption shows DWM's frame color where the band is
++ * black, so each top corner was a square of caption color (535353) outside Owl's arc: a notch. Measured in the lab
++ * (168 dpi): Owl's arc is exactly a radius-8 px circle; the notch is the pixels whose centre lies outside it
++ * (insets 5, 3, 2, 1, 1 px on rows 0-4).
++ * WINDOWS: "the system automatically rounds top-level window corners" for windows with WS_THICKFRAME and WS_CAPTION;
++ * "By design, apps are not rounded when maximized, snapped", nor with "window regions" or "per-pixel alpha layering";
++ * DWMWCP_DONOTROUND turns it off, DWMWCP_ROUNDSMALL asks for a small radius (Microsoft Learn, "Apply rounded corners
++ * in desktop apps"). Outside the rounded corner the desktop shows.
++ * HERE: such a window's surface gets a rounded-rect shape (radius 8 px, ROUNDSMALL 4 px), so the driver leaves the
++ * corner pixels transparent, on all four corners, while restored. MEASURED on his Windows 11 (build 26200, 216 dpi,
++ * probe rcorner.exe, 12-05): all four corners of an Owl-like and of a standard window show the backdrop (through DWM's
++ * shadow), not the window. INFERRED, not measured on Windows: the radius in
++ * device pixels at other DPIs (8 px matches Owl's own arc at 168 dpi; probe artif/rcorner.exe measures DWM's),
++ * DWM's anti-aliased edge (this mask is 1 bit), that the cut-off pixels still take input on Windows (on Wayland
++ * the shape also shapes input), windows tiled by the compositor (still rounded here), DWM's 1 px border and shadow,
++ * and windows without DWM's caption (Wine still draws them square).
++ * Kill switch: NEUTRON_DWM_ROUND=0. */
++static int dwm_round_radius( WND *win )
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_DWM_ROUND" ); on = !(e && e[0] == '0'); }
++    if (!on || !win->dwm_top || win->dwm_corner == 1 /* DWMWCP_DONOTROUND */) return 0;
++    if ((win->dwStyle & WS_CAPTION) != WS_CAPTION || (win->dwStyle & (WS_CHILD | WS_MAXIMIZE | WS_MINIMIZE))) return 0;
++    if (win->dwExStyle & WS_EX_LAYERED) return 0;
++    return win->dwm_corner == 3 /* DWMWCP_ROUNDSMALL */ ? 4 : 8;
++}
++
++/* the window minus the pixels whose centre lies outside a radius-r circle in each corner */
++static HRGN dwm_round_region( int w, int h, int r )
++{
++    HRGN rgn, cut;
++    int x, y, dx, dy;
++
++    if (w < 2 * r || h < 2 * r) return 0;
++    rgn = NtGdiCreateRectRgn( 0, 0, w, h );
++    cut = NtGdiCreateRectRgn( 0, 0, 0, 0 );
++    for (y = 0; y < r; y++)
++    {
++        dy = 2 * y + 1 - 2 * r;
++        for (x = 0; x < r; x++)
++        {
++            dx = 2 * x + 1 - 2 * r;
++            if (dx * dx + dy * dy <= 4 * r * r) break;
++        }
++        if (!x) break;
++        NtGdiSetRectRgn( cut, 0, y, x, y + 1 );
++        NtGdiCombineRgn( rgn, rgn, cut, RGN_DIFF );
++        NtGdiSetRectRgn( cut, w - x, y, w, y + 1 );
++        NtGdiCombineRgn( rgn, rgn, cut, RGN_DIFF );
++        NtGdiSetRectRgn( cut, 0, h - 1 - y, x, h - y );
++        NtGdiCombineRgn( rgn, rgn, cut, RGN_DIFF );
++        NtGdiSetRectRgn( cut, w - x, h - 1 - y, w, h - y );
++        NtGdiCombineRgn( rgn, rgn, cut, RGN_DIFF );
++    }
++    NtGdiDeleteObjectApp( cut );
++    return rgn;
++}
++
+ static void update_surface_region( HWND hwnd )
+ {
+     WND *win = get_win_ptr( hwnd );
+@@ -2757,6 +2820,13 @@
+     }
+ 
+ done:
++    /* NEUTRON dwm-round: DWM rounds the corners of a window without a window region */
++    if (surface && set_shape && !shape)
++    {
++        int r = dwm_round_radius( win );
++        if (r) shape = dwm_round_region( win->rects.visible.right - win->rects.visible.left,
++                                         win->rects.visible.bottom - win->rects.visible.top, r );
++    }
+     release_win_ptr( win );
+     if (set_shape) window_surface_set_shape( surface, shape );
+     if (set_clip) window_surface_set_clip( surface, clip );
+@@ -2765,6 +2835,12 @@
+     if (surface) window_surface_release( surface );
+ }
+ 
++/* NEUTRON dwm-round: a DWM attribute that decides the rounding changed */
++void dwm_round_update( HWND hwnd )
++{
++    update_surface_region( hwnd );
++}
++
+ 
+ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+ {
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1484,6 +1484,7 @@
+     DWM_CAPTION_SET_DARK,    /* value = DWMWA_USE_IMMERSIVE_DARK_MODE */
+     DWM_CAPTION_SET_HOT,     /* value = hit-test code under the pointer, 0 = none */
+     DWM_CAPTION_GET_LAYOUT,  /* fills enabled, bounds, button[] (window coordinates) */
++    DWM_CAPTION_SET_CORNER,  /* NEUTRON dwm-round: value = DWMWA_WINDOW_CORNER_PREFERENCE */
+ };
+ 
+ struct dwm_caption_params

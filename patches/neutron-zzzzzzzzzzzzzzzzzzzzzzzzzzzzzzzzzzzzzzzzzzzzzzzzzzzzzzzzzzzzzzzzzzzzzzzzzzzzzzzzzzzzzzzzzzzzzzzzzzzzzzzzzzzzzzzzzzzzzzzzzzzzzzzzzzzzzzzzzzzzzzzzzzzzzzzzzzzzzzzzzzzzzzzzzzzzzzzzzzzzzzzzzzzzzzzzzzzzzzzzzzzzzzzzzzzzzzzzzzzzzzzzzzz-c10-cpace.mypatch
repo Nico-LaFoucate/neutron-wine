@@ -1,0 +1,259 @@
+winewayland: a window surface is committed at most once per frame callback; damage between frames coalesces in win32u (NEUTRON_SURFACE_PACE)
+
+What he saw (Photoshop 2027, KDE Plasma Wayland): 12-03 "It doesn't resize smoothly like Windows does"; 12-04 "I'm seeing
+what's painted in the window resizing choppily ... resizing still leaves a trail of artifacts". On his Windows PC every
+30 fps frame of a left-edge and a bottom-right drag shows Photoshop laid out: it repaints a step in under ~33 ms. Here a
+step cost 74-126 ms (left/top) and 34-50 ms (right/bottom) (psprof profile, 12-05). Needs c06 (rszpace).
+
+Mechanism (SEEN, psprof + this lab, NEUTRON_RESIZE_TRACE): win32u publishes a window surface from every empty
+PeekMessage and message wait (flush_window_surfaces(TRUE): every dirty surface of the process, unthrottled), from EndPaint
+(50 ms throttle), from the dib driver's mid-draw flush and from NeutronFlushSurface. Every publish copied the damage into a
+shm buffer and committed the toplevel. Photoshop with a document open made ~20 toplevel commits per resize step (~200 a
+second, 400+ per 2 s drag), each a copy, while the compositor shows at most one per frame.
+
+Windows: GDI draws into the window's redirection surface and never presents; DWM samples the surface once per vblank.
+
+Fix: a window-surface commit asks for a frame callback of its own. While it is pending (up to 100 ms,
+for a window the compositor does not draw), wayland_window_surface_flush returns FALSE before copying: win32u keeps the
+damage dirty and it coalesces. The callback posts WM_WAYLAND_SURFACE_FLUSH to the window, whose handler publishes it
+(NeutronFlushSurface). Client images keep c06's pacing on the callbacks of their own commits: a window-surface commit
+never holds one back. Never deferred: a flush whose commit carries a configure ack (the resize step, c04..c07's rules
+unchanged), the first commit, a surface with no callback pending (input after a quiet moment publishes at once).
+
+Not covered: a deferred flush whose callback never comes is published by the next flush after 100 ms (any idle
+PeekMessage of the process); hook chains (psprof change 2) and Photoshop's own paint time are separate.
+
+Lab evidence (lab KDE desk at his layout, 168 dpi, Photoshop 2027 lab copies, 16 scripted 100-step drags per session
+l/r/t/b in and out, UI thread sampled, NEUTRON_RESIZE_TRACE; quiet + gpu lock; 12-05, /var/tmp/neutron-lab/team/pace):
+- grid.png document open, left/top steps (median of per-drag medians): 241fx 156 / 158 ms, 10.8 / 12.1 toplevel commits
+  per step; c10 alone 119.5 ms, 4.1 commits; c10+c11 120 / 123 / 115.5 / see c11. Right/bottom: 60.5 / 56.5 ms, 7.4 / 6.9
+  commits -> 32.5 ms, 2.1 commits. UI thread CPU per left/top step 138-142 ms -> 102 ms.
+- same build, kill switch: NEUTRON_SURFACE_PACE=0 left/top 153.5 ms, 11.2 commits; right/bottom 57 ms (= 241fx).
+- home screen (no document) left/top 85 / 88 ms -> 83 ms (2.8 -> 2.5 commits per step: few flushes to coalesce there).
+- no M1/M2/M5 resize-trace violations; artifact classes, input latency and the regression list: see the pace report.
+Revision 12-05 (comb, /var/tmp/neutron-lab/team/comb): the first version shared c06's callback. A client present right
+after a window-surface commit then waited for that callback; when it came the next step's ack was pending, and a client
+commit never carries an ack, so the image waited for the step, while Photoshop's window thread sat inside the step
+(SetRawWindowPos) in vkd3d waiting on its canvas: no commit for 2.0 s, then vkd3d "Failed to set event" on the window
+thread (the wait loop is INFERRED from the code and that log; the stall and the fix are SEEN). SEEN on bottom-right outward drags (grid.png, 400x300 px, 60 steps): first version 5 of 6 sessions
+2.03-2.05 s with no commit inside the drag; NEUTRON_SURFACE_PACE=0 on the same build 0 of 2, 241fx 0 of 2; this
+version 0 of 2 (largest gap 0.28 s), outward bottom-right sizes/s 9.8 / 8.3 (241fx 6.4 / 7.7).
+Kill switch: NEUTRON_SURFACE_PACE=0.
+
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -121,6 +121,9 @@
+     /* NEUTRON topmost-keepabove: a mapped xdg_toplevel's WS_EX_TOPMOST differs from the keep-above state KWin has for it;
+      * the window thread asks KWin to change it (posted, see window.c neutron_ka_apply) */
+     WM_WAYLAND_KEEP_ABOVE,
++    /* NEUTRON surface-pace: the frame callback a deferred window-surface flush waited for is done; the window thread
++     * flushes the surface (posted from the event thread, see wayland_surface.c neutron_pace_done) */
++    WM_WAYLAND_SURFACE_FLUSH,
+ };
+ 
+ /* NEUTRON frame-fit: why WM_WAYLAND_FRAME_FIT was posted (wparam) */
+@@ -573,6 +576,15 @@
+     DWORD neutron_pace_ms;
+     BOOL neutron_pace_dirty;
+     int neutron_pace_skips;
++    /* NEUTRON surface-pace (NEUTRON_SURFACE_PACE): a window-surface flush came while the frame callback of this
++     * surface's last commit was pending, so it was not made (win32u keeps the damage); the callback wakes the window
++     * thread to make it. Counters for the resize trace. */
++    BOOL neutron_wsp_deferred;
++    int neutron_wsp_defers, neutron_wsp_commits;
++    /* NEUTRON surface-pace: the frame callback of the last window-surface commit, its own (not neutron_pace_cb): a
++     * client image is paced only by its own commits' callbacks (c06), never held by a window-surface commit's */
++    struct wl_callback *neutron_wsp_cb;
++    DWORD neutron_wsp_ms;
+     /* NEUTRON topmost-keepabove (window.c): the keep-above state KWin has for this xdg_toplevel (a new one has none),
+      * a WM_WAYLAND_KEEP_ABOVE is waiting, and the KWin script runs for it so far -- per xdg_toplevel */
+     BOOL neutron_ka_sent, neutron_ka_posted;
+@@ -907,6 +919,10 @@
+ DWORD neutron_resize_deadline(void);   /* NEUTRON resize-step-flush: NEUTRON_RESIZE_DEADLINE_MS */
+ BOOL neutron_cs_gate(struct wayland_surface *surface, BOOL gdi, BOOL *wake);
+ void neutron_pace_client_commit(struct wayland_surface *surface);
++BOOL neutron_surface_pace(void);                                     /* NEUTRON surface-pace */
++#define NEUTRON_WSP_CAP_MS 100
++void neutron_wsp_frame(struct wayland_surface *surface);
++BOOL neutron_wsp_defer(HWND hwnd);
+ void neutron_cs_commit_children(struct wayland_surface *surface, const char *why);   /* NEUTRON resize-client-vp */
+ BOOL wayland_window_can_commit(HWND hwnd);
+ BOOL neutron_resize_txn(void);                                       /* NEUTRON resize-txn */
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5584,6 +5584,31 @@
+ 
+ static const struct wl_callback_listener neutron_pace_listener = { neutron_pace_done };
+ 
++/* NEUTRON surface-pace: the frame callback of a window-surface commit is done: a flush deferred to it is published
++ * by the window's thread (WM_WAYLAND_SURFACE_FLUSH) */
++static void neutron_wsp_done(void *data, struct wl_callback *callback, uint32_t time)
++{
++    HWND hwnd = data;
++    struct wayland_win_data *d;
++    BOOL wake = FALSE;
++
++    wl_callback_destroy(callback);
++    if (!(d = wayland_win_data_get(hwnd))) return;
++    if (d->wayland_surface && d->wayland_surface->neutron_wsp_cb == callback)
++    {
++        d->wayland_surface->neutron_wsp_cb = NULL;
++        if (d->wayland_surface->neutron_wsp_deferred)
++        {
++            d->wayland_surface->neutron_wsp_deferred = FALSE;
++            wake = TRUE;
++        }
++    }
++    wayland_win_data_release(d);
++    if (wake) NtUserPostMessage(hwnd, WM_WAYLAND_SURFACE_FLUSH, 0, 0);
++}
++
++static const struct wl_callback_listener neutron_wsp_listener = { neutron_wsp_done };
++
+ static void neutron_pace_commit_now(struct wayland_surface *surface)
+ {
+     struct wl_callback *cb = wl_surface_frame(surface->wl_surface);
+@@ -5595,6 +5620,47 @@
+     neutron_surface_commit(surface);
+ }
+ 
++/* NEUTRON surface-pace (Photoshop 2027, his desktop: "It doesn't resize smoothly like Windows does", "I'm seeing what's
++ * painted in the window resizing choppily"). win32u publishes a window surface from every idle PeekMessage and message
++ * wait (every dirty surface of the process, unthrottled), from EndPaint and from NeutronFlushSurface; each publish
++ * copied the damage into a shm buffer and committed. Photoshop with a document made ~20 toplevel commits per resize
++ * step (~200 a second), each a copy, while the compositor shows at most one per frame. Windows: GDI draws into the
++ * window's redirection surface and never presents; DWM samples it once per vblank. Now a window-surface commit asks
++ * for a frame callback, and until it is done (or NEUTRON_WSP_CAP_MS for a window the compositor does not draw) a
++ * flush is deferred: wayland_window_surface_flush returns FALSE before copying, win32u keeps the damage dirty and it
++ * coalesces; the callback posts WM_WAYLAND_SURFACE_FLUSH to the window, whose handler publishes it. Never deferred:
++ * a commit that carries a configure ack (the resize step's content, c04..c07's rules), the first commit, a window
++ * with no callback pending. The callback is the window surface's own (neutron_wsp_cb): an earlier build shared the
++ * client images' (c06's neutron_pace_cb), so a client present right after a window-surface commit waited for that
++ * callback, and when it came the next step's ack was already pending, which a client commit never carries: the image
++ * waited for the step, while Photoshop's window thread waited inside the step (in vkd3d) on its canvas: bottom-right
++ * drags outward stalled 2.0 s (vkd3d "Failed to signal event" on that thread, 5 of 6 sessions).
++ * Caller holds win_data_mutex; call right before the window-surface commit.
++ * Kill switch NEUTRON_SURFACE_PACE=0. */
++BOOL neutron_surface_pace(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_SURFACE_PACE", TRUE);
++    return on;
++}
++
++void neutron_wsp_frame(struct wayland_surface *surface)
++{
++    struct wl_callback *cb;
++    DWORD now;
++
++    if (!neutron_surface_pace() || !surface->wl_surface) return;
++    surface->neutron_wsp_commits++;
++    /* a toplevel commit applies the cached state of sync children: a client image waiting for the frame goes now */
++    if (surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL) surface->neutron_pace_dirty = FALSE;
++    now = NtGetTickCount();
++    if (surface->neutron_wsp_cb && now - surface->neutron_wsp_ms < NEUTRON_WSP_CAP_MS) return;   /* it fires for this one too */
++    if (!(cb = wl_surface_frame(surface->wl_surface))) return;
++    wl_callback_add_listener(cb, &neutron_wsp_listener, surface->hwnd);
++    surface->neutron_wsp_cb = cb;
++    surface->neutron_wsp_ms = now;
++}
++
+ /* a client image in sync mode needs a toplevel commit to show. Caller holds win_data_mutex. */
+ void neutron_pace_client_commit(struct wayland_surface *surface)
+ {
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2512,13 +2512,16 @@
+     if ((surface = data->wayland_surface))
+     {
+         if (end)
+-            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d client-gate holds=%d deadlines=%d paced=%d\n", hwnd,
++            ERR("neutron-resize: drag end hwnd=%p commits=%d M1=%d M2=%d M5max=%d client-gate holds=%d deadlines=%d paced=%d"
++                " surface-pace defers=%d wscommits=%d\n", hwnd,
+                 surface->neutron_rt_commits, surface->neutron_rt_m1, surface->neutron_rt_m2, surface->neutron_rt_m5,
+-                surface->neutron_cs_holds, surface->neutron_cs_deadlines, surface->neutron_pace_skips);
++                surface->neutron_cs_holds, surface->neutron_cs_deadlines, surface->neutron_pace_skips,
++                surface->neutron_wsp_defers, surface->neutron_wsp_commits);
+         else
+             ERR("neutron-resize: drag start hwnd=%p\n", hwnd);
+         surface->neutron_rt_commits = surface->neutron_rt_m1 = surface->neutron_rt_m2 = surface->neutron_rt_m5 = 0;
+         surface->neutron_cs_holds = surface->neutron_cs_deadlines = surface->neutron_pace_skips = 0;
++        surface->neutron_wsp_defers = surface->neutron_wsp_commits = 0;   /* NEUTRON surface-pace */
+         surface->neutron_cs_caught = FALSE;   /* NEUTRON resize-client-vp */
+         surface->neutron_step_since = 0;   /* NEUTRON resize-step-flush */   /* NEUTRON resize-client-sync/pace */
+     }
+@@ -5695,6 +5698,21 @@
+     case WM_WAYLAND_KEEP_ABOVE:
+         neutron_ka_apply(hwnd);   /* NEUTRON topmost-keepabove */
+         return 0;
++    case WM_WAYLAND_SURFACE_FLUSH:
++    {
++        /* NEUTRON surface-pace: publish the flush deferred to this frame; if nothing was committed (no damage left,
++         * or held), a client image that waited for the same frame in sync mode gets its toplevel commit here */
++        struct wayland_win_data *data;
++        NtUserCallHwnd(hwnd, NtUserCallHwnd_NeutronFlushSurface);
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            struct wayland_surface *s = data->wayland_surface;
++            if (s && s->neutron_pace_dirty && !s->neutron_pace_cb)
++                neutron_pace_client_commit(s);
++            wayland_win_data_release(data);
++        }
++        return 0;
++    }
+     case WM_WAYLAND_SET_FOREGROUND:
+         ERR( "neutron-wlsetfg: winewayland foregrounding hwnd=%p\n", hwnd );
+         NtUserSetForegroundWindowInternal(hwnd);
+@@ -6073,6 +6091,7 @@
+             wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);
+             if (input_shape && input_shape->serial) wayland_surface_set_input_shape(wayland_surface, input_shape);
+             neutron_cs_commit_children(wayland_surface, "window-surface commit");   /* NEUTRON resize-client-vp */
++            neutron_wsp_frame(wayland_surface);   /* NEUTRON surface-pace */
+             neutron_surface_commit(wayland_surface);
+             committed = TRUE;
+             neutron_frame_fit_committed(wayland_surface);   /* NEUTRON frame-fit */
+@@ -6096,6 +6115,29 @@
+     return committed;
+ }
+ 
++/* NEUTRON surface-pace (see neutron_wsp_frame): TRUE when this window-surface flush waits for the frame callback of the
++ * surface's last commit. Called from wayland_window_surface_flush (surface mutex held, then win_data_mutex, the order
++ * set_window_surface_contents already takes). */
++BOOL neutron_wsp_defer(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *s;
++    BOOL defer = FALSE;
++
++    if (!neutron_surface_pace()) return FALSE;
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    if ((s = data->wayland_surface) && s->wl_surface && s->neutron_wsp_cb &&
++        NtGetTickCount() - s->neutron_wsp_ms < NEUTRON_WSP_CAP_MS &&
++        !(s->processing.serial && s->processing.processed))   /* an ack rides the next commit: never later */
++    {
++        s->neutron_wsp_deferred = TRUE;
++        s->neutron_wsp_defers++;
++        defer = TRUE;
++    }
++    wayland_win_data_release(data);
++    return defer;
++}
++
+ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd)
+ {
+     struct wayland_shm_buffer *shm_buffer;
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -578,6 +578,11 @@
+     if (neutron_txn_flush_held(window_surface->hwnd, window_surface))
+         return FALSE;
+ 
++    /* NEUTRON surface-pace: at most one window-surface commit per frame callback; the damage stays dirty in win32u
++     * and the callback's WM_WAYLAND_SURFACE_FLUSH publishes it (wayland_surface.c, neutron_wsp_frame) */
++    if (neutron_wsp_defer(window_surface->hwnd))
++        return FALSE;
++
+     /* NEUTRON roleless (2026-10-15): CONSUME a flush the gate below refuses, instead of returning FALSE.
+      *
+      * FALSE keeps win32u's bounds dirty, and win32u retries on every message-loop pass -- for as long as the
