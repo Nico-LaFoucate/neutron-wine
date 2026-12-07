@@ -1,0 +1,124 @@
+From: Neutron
+Subject: [PATCH] d3d9: transform state values that name no matrix behave as on Windows (no out-of-bounds index)
+
+What he sees (12-06/07, the tester's Construct Classic r2 in a programs prefix, runtime 11.10-242): "It crashed when I
+made a new game" -- File > New Direct-X game ends the process. The log's last lines are DXVK's
+D3D9DeviceEx::ResetSwapChain (3840x2160, windowed) and then libstdc++'s
+  array:210: std::array<dxvk::Matrix4, 266>::operator[] ... Assertion '__n < this->size()' failed.
+(c0000409 in the lab, lvgrp2). With Wine's own d3d9 (d3d9=b) the same step works.
+
+Mechanism. D3D9State::transforms has 266 slots: VIEW, PROJECTION, TEXTURE0-7 and WORLDMATRIX(0-255).
+GetTransformIndex maps any other D3DTRANSFORMSTATETYPE to 10 + (State - 256), far outside the array (State 0 ->
+0xfffffe0a), and SetTransform, GetTransform, MultiplyTransform (and the state-block recorder behind SetTransform) index
+with it unchecked. Our mingw build keeps libstdc++'s bounds assertion, so the first such call aborts the process; a
+build without it reads or writes 64 bytes at that offset. Construct Classic's new-layout path calls GetTransform for
+states 0, 1, 4, 5, 6, 7, 8, 9, ... (lab, first 8 logged), i.e. it walks the whole range, including values that name
+no matrix.
+
+Windows (measured, round 82, d3d9 on the owner's Windows 11 box, probe tsprobe.c / tsprobe.exe in lab cc1/probe):
+valid states (2, 3, 16-23, 256-511) are stored, Get/Set/Multiply return D3D_OK, Get before any Set is the identity.
+Every other value tried (0, 1, 4, 15, 24, 100, 255, 512, 513, 1000, 0x10000, 0xffffffff): SetTransform returns D3D_OK
+and stores nothing; GetTransform returns D3DERR_INVALIDCALL and does not write the matrix; MultiplyTransform returns
+D3DERR_INVALIDCALL. A Set(1) recorded in a state block records with D3D_OK and Apply succeeds; Get(1) afterwards is
+D3DERR_INVALIDCALL.
+
+Fix (Windows' behavior). IsSupportedTransformState() names the 266 states that have a slot. For any other value:
+SetTransform returns D3D_OK before the state-block recorder or the state array is touched (a recorded block holds
+nothing for it); GetTransform returns D3DERR_INVALIDCALL and leaves *pMatrix as it was (pMatrix NULL stays
+D3DERR_INVALIDCALL as before); MultiplyTransform returns D3DERR_INVALIDCALL. Valid states are unchanged. One warning
+each for the first 8 such calls: "<method>: transform state <n> names no matrix (neutron-d3d9-transform-range)".
+No kill switch: the old path is an out-of-bounds access. d3d8: DXVK's D3D8Device::Set/Get/MultiplyTransform forward
+1:1 to these d3d9 methods and return their result, so d3d8 behaves the same; what native d3d8 does with these values is
+not measured (Wine's d3d8/d3d9 tests do not cover them).
+
+Not covered: native d3d8 (above); the order of checks when the state is invalid AND pMatrix is NULL for Set/Multiply
+(not probed; ours: Set returns D3D_OK, Multiply D3DERR_INVALIDCALL); pure devices (only the HAL windowed,
+software-vertex-processing device was probed). Construct Classic, seen in the lab on both builds and not compared with
+Windows: the Picture Editor's caption is not drawn while it is active, and the New condition wizard's last row is
+drawn under the category tabs (separate issues if Windows differs).
+
+Lab (cc1/cc2, 12-07; runtime 11.10-242cc = 242 + this d3d9 x86/x64; nested KWin at 175%, 3840x2160 like his desktop;
+Construct Classic r2 installed with `neutron programs install` into a fresh `neutron prefix create` programs prefix):
+  tsprobe.exe under Wine, 242cc, 2 runs: output byte-identical to the Windows output (22/22 lines incl. CreateDevice,
+  line endings normalized). Stock 242 aborts with the assertion at the first out-of-set call.
+
+  | run | runtime (d3d9)             | prefix copy                    | File > New Direct-X game                          |
+  | a1  | 242 (stock, f3283190)      | programs install base          | process gone, the std::array<Matrix4,266> assertion (= his log) |
+  | a2  | 242 (stock)                | fresh copy of the same base    | same                                              |
+  | a3  | 242 (stock)                | rebuilt base (cc2)             | same (known-bad check of the rebuilt rig)         |
+  | c1  | 242cc (this patch)         | base provisioned on 242cc      | layout editor 'Application 1 : Layout 1'; sprite inserted, Picture Editor pencil drawing saved and placed, event sheet, New condition wizard (System conditions list) |
+  | c2  | 242cc                      | fresh copy                     | same (scripted walk cc1/tools/b3walk.sh)          |
+  c1/c2 logs: GetTransform for states 0 1 4 5 6 7 8 9 (the first 8 warnings, now D3DERR_INVALIDCALL), no assertion.
+  The layout, placed sprite, event sheet and conditions list screenshots of c1 and c2 are pixel-identical to each other
+  and to the earlier build that returned D3D_OK + identity for those Gets (cc1 b2): Construct does not use the result.
+
+---
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -2111,7 +2111,24 @@
+   }
+ 
+ 
++  // neutron-d3d9-transform-range: a transform state value that names no matrix (anything but VIEW, PROJECTION,
++  // TEXTURE0-7, WORLDMATRIX(0-255)) never indexes m_state.transforms. Windows (measured, d3d9 on Windows 11):
++  // SetTransform returns D3D_OK and stores nothing (also while recording a state block), GetTransform returns
++  // D3DERR_INVALIDCALL without writing the matrix, MultiplyTransform returns D3DERR_INVALIDCALL.
++  // One warning each for the first 8 such calls.
++  static void NeutronWarnTransformState(const char* Func, D3DTRANSFORMSTATETYPE State) {
++    static std::atomic<uint32_t> s_count = { 0u };
++    if (s_count++ < 8u)
++      Logger::warn(str::format(Func, ": transform state ", uint32_t(State), " names no matrix (neutron-d3d9-transform-range)"));
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetTransform(D3DTRANSFORMSTATETYPE State, const D3DMATRIX* pMatrix) {
++    if (unlikely(!IsSupportedTransformState(State))) {
++      NeutronWarnTransformState("D3D9DeviceEx::SetTransform", State);
++      return D3D_OK;
++    }
++
+     return SetStateTransform(GetTransformIndex(State), pMatrix);
+   }
+ 
+@@ -2122,6 +2139,11 @@
+     if (unlikely(pMatrix == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
++    if (unlikely(!IsSupportedTransformState(State))) {
++      NeutronWarnTransformState("D3D9DeviceEx::GetTransform", State);
++      return D3DERR_INVALIDCALL;
++    }
++
+     *pMatrix = bit::cast<D3DMATRIX>(m_state.transforms[GetTransformIndex(State)]);
+ 
+     return D3D_OK;
+@@ -2131,6 +2153,11 @@
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::MultiplyTransform(D3DTRANSFORMSTATETYPE TransformState, const D3DMATRIX* pMatrix) {
+     D3D9DeviceLock lock = LockDevice();
+ 
++    if (unlikely(!IsSupportedTransformState(TransformState))) {
++      NeutronWarnTransformState("D3D9DeviceEx::MultiplyTransform", TransformState);
++      return D3DERR_INVALIDCALL;
++    }
++
+     const uint32_t idx = GetTransformIndex(TransformState);
+ 
+     m_state.transforms[idx] = m_state.transforms[idx] * ConvertMatrix(pMatrix);
+--- a/src/d3d9/d3d9_util.h
++++ b/src/d3d9/d3d9_util.h
+@@ -168,6 +168,15 @@
+     }
+   }
+ 
++  // The transform states that have a slot in D3D9State::transforms: D3DTS_VIEW, D3DTS_PROJECTION,
++  // D3DTS_TEXTURE0-7 and D3DTS_WORLDMATRIX(0-255). GetTransformIndex maps every other value outside the array.
++  inline bool IsSupportedTransformState(D3DTRANSFORMSTATETYPE Type) {
++    const uint32_t t = uint32_t(Type);
++    return t == uint32_t(D3DTS_VIEW) || t == uint32_t(D3DTS_PROJECTION)
++        || (t >= uint32_t(D3DTS_TEXTURE0) && t <= uint32_t(D3DTS_TEXTURE7))
++        || (t >= uint32_t(D3DTS_WORLDMATRIX(0)) && t <= uint32_t(D3DTS_WORLDMATRIX(255)));
++  }
++
+   inline uint32_t GetTransformIndex(D3DTRANSFORMSTATETYPE Type) {
+     if (Type == D3DTS_VIEW)
+       return 0;
