@@ -1,0 +1,133 @@
+winegstreamer: the video processor reads a contiguous input buffer at the media type's MF_MT_DEFAULT_STRIDE (Neutron#67, NEUTRON_MF_DEFAULT_STRIDE)
+
+WHAT HE SAW (Neutron#67, doxxx, Lightroom Classic 16.0, runtime 11.10-243): "the first two videos played but the third does not".
+With the AV1 decode fix (av1-high-bit-video) the third card (Vectorscope) plays, but the picture is SHEARED diagonally.
+
+MECHANISM: LrC plays the What's New cards with IMFMediaEngine. The topology puts winegstreamer's video processor between the
+media source and the engine's B8G8R8A8 frame sink, and the processor takes the source's NV12 type (it accepts no P010). Our
+media source hands out GStreamer's raw frames: for NV12 the rows are ROUND_UP_4(width) bytes (3512 for the 3510-wide
+Vectorscope clip, 1004 for a 1002-wide clip) and the source says so in MF_MT_DEFAULT_STRIDE; the buffers are plain memory
+buffers (no IMF2DBuffer). The processor's wg_transform took the stride of such a buffer from its own rule instead
+(align_video_info_planes: NV12 with width % 4 = 1 or 2 -> ROUND_UP_2(width), "Windows expects 2"); MFVIDEOFORMAT has no
+stride field, so the type's MF_MT_DEFAULT_STRIDE never reached it. Every row was read 2 bytes short = 2 pixels of drift per
+row (the shear). Not AV1-specific: any NV12 video whose width is 1 or 2 more than a multiple of 4 (8-bit H.264 too).
+
+WINDOWS: "Image Stride" (Media Foundation docs): the stride of a buffer that does not expose IMF2DBuffer is the media type's
+MF_MT_DEFAULT_STRIDE; only when that attribute is missing is it the packed stride (MFGetStrideForBitmapInfoHeader).
+
+FIX: video_processor ProcessInput passes the input type's |MF_MT_DEFAULT_STRIDE| to the new wg_transform_push_mf_stride when it
+differs from the packed stride and the buffer holds a whole image at that stride (MFCalculateImageSize scaled by stride/packed);
+a buffer without a 2D pitch then uses it as its pitch (the path 2D buffers already take: padding_right = stride - width).
+Types without the attribute, or with the packed stride, and every 2D / DXGI buffer behave exactly as before.
+
+NOT COVERED: winegstreamer's other raw-video consumers (color converter MFT, video decoder input) keep their old rule; the
+media source still hands out GStreamer's 4-aligned NV12 rows (correctly declared). No Windows probe was run (Windows behavior
+from the documented rule). Odd widths (width % 4 = 1) are covered by the same rule but were not tested with a clip.
+
+LAB EVIDENCE (i67 NOTES "i67b"; runtime 11.10-243av = 243 + this + av1-high-bit-video; probe meprobe.exe = IMFMediaEngine
+frame-server mode, first frame read back by TransferVideoFrame, sw = WIC bitmap, d3d = D3D11 texture + DXGI manager as LrC;
+pixel check = PSNR against ffmpeg's decode of the same frame; still test pattern of 8 px vertical bars):
+  stock 243, 8-bit H.264 1002x600: PSNR 4.7 dB (sheared, sw and d3d); 1000x600 32.8, 1024x608 33.0 (correct).
+  this build, n=2 x sw/d3d: 1002x600 32.8 dB, 3510x1976 33.6, AV1 10-bit Vectorscope frame 100 38.7 (all correct, = controls);
+  same build NEUTRON_MF_DEFAULT_STRIDE=0, n=2 x sw/d3d: 1002x600 4.7, 3510x1976 4.6, Vectorscope 10.0 (sheared again).
+  LrC 16.0.0 What's New (desk 100%, fresh copies of one signed-in lab prefix; card rect vs ffmpeg's decode at 5 fps scaled to the
+  card, best-match PSNR): this build G1 G3 Vectorscope plays, best match 33.5 / 33.0 dB (correct, unsheared); same build
+  NEUTRON_MF_DEFAULT_STRIDE=0 G2 G4 plays SHEARED, best match 12.4 / 12.4 dB; Glow and Blemish Removal play in all four. Xid 0.
+
+Kill switch: NEUTRON_MF_DEFAULT_STRIDE=0 (the transform uses its own packed stride for contiguous buffers, as 11.10-243).
+
+--- a/dlls/winegstreamer/gst_private.h
++++ b/dlls/winegstreamer/gst_private.h
+@@ -161,6 +161,8 @@
+ 
+ HRESULT wg_transform_push_mf(wg_transform_t transform, IMFSample *sample,
+         struct wg_sample_queue *queue);
++HRESULT wg_transform_push_mf_stride(wg_transform_t transform, IMFSample *sample,
++        struct wg_sample_queue *queue, UINT32 default_stride, UINT32 min_size);
+ HRESULT wg_transform_push_quartz(wg_transform_t transform, struct wg_sample *sample,
+         struct wg_sample_queue *queue);
+ HRESULT wg_transform_push_dmo(wg_transform_t transform, IMediaBuffer *media_buffer,
+--- a/dlls/winegstreamer/wg_sample.c
++++ b/dlls/winegstreamer/wg_sample.c
+@@ -343,16 +343,27 @@
+ HRESULT wg_transform_push_mf(wg_transform_t transform, IMFSample *sample,
+         struct wg_sample_queue *queue)
+ {
++    return wg_transform_push_mf_stride(transform, sample, queue, 0, 0);
++}
++
++/* Neutron#67: a buffer without IMF2DBuffer holds rows at the media type's MF_MT_DEFAULT_STRIDE (Windows' "Image Stride"
++ * rule); the caller passes that stride when it differs from the packed one, and it is used like a 2D buffer's pitch. */
++HRESULT wg_transform_push_mf_stride(wg_transform_t transform, IMFSample *sample,
++        struct wg_sample_queue *queue, UINT32 default_stride, UINT32 min_size)
++{
+     struct wg_sample *wg_sample;
+     LONGLONG time, duration;
+     UINT32 value;
+     HRESULT hr;
+ 
+-    TRACE_(mfplat)("transform %#I64x, sample %p, queue %p.\n", transform, sample, queue);
++    TRACE_(mfplat)("transform %#I64x, sample %p, queue %p, default_stride %u.\n", transform, sample, queue, default_stride);
+ 
+     if (FAILED(hr = wg_sample_create_mf(sample, &wg_sample)))
+         return hr;
+ 
++    if (default_stride && !wg_sample->stride && wg_sample->size >= min_size)
++        wg_sample->stride = default_stride;
++
+     if (SUCCEEDED(IMFSample_GetSampleTime(sample, &time)))
+     {
+         wg_sample->flags |= WG_SAMPLE_FLAG_HAS_PTS;
+--- a/dlls/winegstreamer/video_processor.c
++++ b/dlls/winegstreamer/video_processor.c
+@@ -680,16 +680,49 @@
+     }
+ }
+ 
++/* Neutron#67: Windows reads an input buffer that has no IMF2DBuffer at the input type's MF_MT_DEFAULT_STRIDE ("Image
++ * Stride": the stride of a contiguous buffer is the media type's default stride). Our transform assumed the packed
++ * stride instead: for NV12 whose width is not a multiple of 4 it reads rows of ROUND_UP_2(width) bytes, while our media
++ * source hands out GStreamer's ROUND_UP_4(width) rows and says so in MF_MT_DEFAULT_STRIDE (3512 for LrC's 3510-wide
++ * Vectorscope clip, 1004 for a 1002-wide H.264 clip): every row drifted 2 pixels = a sheared picture. Pass the declared
++ * stride when it differs from the packed stride and the buffer is big enough for it. Kill switch NEUTRON_MF_DEFAULT_STRIDE=0. */
++static UINT32 input_default_stride(IMFMediaType *type, UINT32 *min_size)
++{
++    static int gate = -1;
++    UINT32 stride, image_size;
++    LONG packed;
++    UINT64 frame_size;
++    GUID subtype;
++
++    *min_size = 0;
++    if (gate < 0) { const char *e = getenv("NEUTRON_MF_DEFAULT_STRIDE"); gate = (e && e[0] == '0') ? 0 : 1; }
++    if (!gate || !type)
++        return 0;
++    if (FAILED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride)) || !stride
++            || FAILED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype))
++            || FAILED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size))
++            || FAILED(MFGetStrideForBitmapInfoHeader(subtype.Data1, frame_size >> 32, &packed)) || !packed
++            || FAILED(MFCalculateImageSize(&subtype, frame_size >> 32, (UINT32)frame_size, &image_size)))
++        return 0;
++    stride = abs((INT32)stride);
++    if (stride == abs(packed))
++        return 0;
++    *min_size = (UINT64)image_size * stride / abs(packed);
++    return stride;
++}
++
+ static HRESULT WINAPI video_processor_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+ {
+     struct video_processor *impl = impl_from_IMFTransform(iface);
++    UINT32 stride, min_size;
+ 
+     TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
+ 
+     if (!impl->wg_transform)
+         return MF_E_TRANSFORM_TYPE_NOT_SET;
+ 
+-    return wg_transform_push_mf(impl->wg_transform, sample, impl->wg_sample_queue);
++    stride = input_default_stride(impl->input_type, &min_size);
++    return wg_transform_push_mf_stride(impl->wg_transform, sample, impl->wg_sample_queue, stride, min_size);
+ }
+ 
+ static HRESULT WINAPI video_processor_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
