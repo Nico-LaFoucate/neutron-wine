@@ -1,0 +1,86 @@
+winewayland: keep a resizing window's D3D/Vulkan child surfaces desync on Mutter (cs-sync-mutter NEUTRON_CS_SYNC_MUTTER_OFF)
+
+WHAT HE SAW / LAB (wmpass 12-07, wmfix 12-08): on GNOME, Photoshop 2027 was KILLED by Mutter during an interactive corner
+resize: "wp_commit_timer_v1#N: error 1: Commit already has timestamp" (protocol error, client disconnected). Base rate on
+released 11.10-243.1 (nested GNOME Shell / Mutter 51.1, NVIDIA 620.85.02, runs of 12 corner drags): 6 of 7 runs died
+(grt1, grb1-4, grt2; grb5 survived); also 243wm (gpw4, gp2).
+
+MECHANISM: the Vulkan WSI that presents Photoshop's canvas (vkd3d-proton -> winevulkan -> the NVIDIA ICD, the only one
+installed) uses wp_fifo_v1 + wp_commit_timer_v1: per present ONE set_timestamp, attach, set_barrier, wait_barrier, commit,
+wait_barrier, commit (WAYLAND_DEBUG, client side). It never sends two timestamps for one commit: the failing
+set_timestamp is the FIRST request of a new swap chain's timer (grt1, grt2). Every failure happened while
+resize-client-sync (NEUTRON_RESIZE_CLIENT_SYNC) had the child subsurface in SYNC mode: its timestamped content updates
+wait for the toplevel's commit, and Mutter 51 rejects a timestamp on that surface while an earlier timestamped update is
+still cached (INFERRED from the traces; the protocol keeps timestamps per content update, so Mutter is stricter than
+the protocol). NEUTRON_RESIZE_CLIENT_SYNC=0 on 243.1: 0 errors, 5 of 5 runs survived all 12 drags (grs1-5).
+
+WINDOWS: a flip swap chain is composed by DWM with its window; resizing never ends the process.
+
+FIX: on Mutter (it offers gtk_shell1; no other compositor does) the client subsurfaces stay desync during a resize, the
+241 behavior there; KWin and Hyprland keep resize-client-sync (and its atomic child + toplevel commits).
+
+NOT COVERED: on GNOME the canvas may show a stretched frame during a resize drag again (what resize-client-sync removed
+on KWin); the momentary sync around a crop-origin change (maximize/restore, neutron_resync_crop_origin) is unchanged;
+the Mutter rule itself is not reported upstream from here; a WSI other than NVIDIA's (Mesa) not tested.
+
+LAB EVIDENCE (243wm2 = 243.1 + c27..c34, GNOME Shell 51.1 headless 166.7% + 100%): 0 errors and alive after 12 drags 3/3
+(grm1-3); NEUTRON_CS_SYNC_MUTTER_OFF=0: killed 2/2 (gro1 drag 9, gro2 drag 3). KWin (kp3) and Hyprland (hf4) PS rows
+unchanged (no gtk_shell1 there).
+
+Kill switch: NEUTRON_CS_SYNC_MUTTER_OFF=0 (resize-client-sync on Mutter too).
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -309,6 +309,7 @@
+     struct wl_data_device_manager *wl_data_device_manager;
+     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
+     struct xdg_wm_dialog_v1 *xdg_wm_dialog_v1;   /* NEUTRON dialog-proto: optional */
++    BOOL neutron_mutter;   /* NEUTRON cs-sync-mutter: the compositor is Mutter (it offers gtk_shell1) */
+     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
+     struct wp_pointer_warp_v1 *wp_pointer_warp_v1;
+     struct zwlr_layer_shell_v1 *zwlr_layer_shell_v1;  /* NEUTRON tray-popup-layer */
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -280,6 +280,10 @@
+         if (process_wayland.seat.wl_seat) wayland_data_device_init();
+         pthread_mutex_unlock(&process_wayland.seat.mutex);
+     }
++    else if (strcmp(interface, "gtk_shell1") == 0)   /* NEUTRON cs-sync-mutter: only Mutter offers it */
++    {
++        process_wayland.neutron_mutter = TRUE;
++    }
+     else if (strcmp(interface, "xdg_wm_dialog_v1") == 0)   /* NEUTRON dialog-proto */
+     {
+         process_wayland.xdg_wm_dialog_v1 = wl_registry_bind(registry, id, &xdg_wm_dialog_v1_interface, 1);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5945,11 +5945,28 @@
+  *    image shown stretched, as DXGI_SCALING_STRETCH does on Windows (owner: 12-03 "50 ms then stretch", 12-05 100 ms).
+  * Windows: one flip swap chain per HWND, composed by DWM with the window it belongs to. Kill switch
+  * NEUTRON_RESIZE_CLIENT_SYNC=0. */
++/* NEUTRON cs-sync-mutter (wmfix 12-08). On GNOME Photoshop was KILLED by Mutter during interactive corner resizes:
++ * "wp_commit_timer_v1: error 1: Commit already has timestamp" (243.1: 6 of 7 runs of 12 drags; 243wm the same). The
++ * NVIDIA Vulkan driver's Wayland WSI (the only Vulkan ICD) presents with wp_fifo_v1 + wp_commit_timer_v1: one
++ * set_timestamp per present, each followed by its commit (WAYLAND_DEBUG grt1, grt2: the failing set_timestamp is the
++ * FIRST of a new swap chain's timer). Every failure happened while resize-client-sync had the child subsurface in sync
++ * mode: its timestamped content updates wait for the toplevel's commit, and Mutter 51 rejects a timestamp on the
++ * surface while an earlier timestamped update is still cached (INFERRED from the traces; the protocol keeps timestamps
++ * per content update). NEUTRON_RESIZE_CLIENT_SYNC=0: 0 errors in 5 runs of 12 drags (grs1-5). So on Mutter the client
++ * subsurfaces stay desync during a resize (the 241 behavior: the canvas may show a stretched frame while the drag runs);
++ * KWin and Hyprland keep resize-client-sync. Kill switch NEUTRON_CS_SYNC_MUTTER_OFF=0 (sync on Mutter too). */
++static BOOL neutron_cs_sync_mutter_off(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_CS_SYNC_MUTTER_OFF", TRUE);
++    return on && process_wayland.neutron_mutter;
++}
++
+ BOOL neutron_resize_client_sync(void)
+ {
+     static int on = -1;
+     if (on < 0) on = neutron_gate("NEUTRON_RESIZE_CLIENT_SYNC", TRUE);
+-    return on;
++    return on && !neutron_cs_sync_mutter_off();
+ }
+ 
+ static DWORD neutron_resize_deadline_ms(void)
