@@ -1,0 +1,107 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] winewayland: a wheel's clicks reach Windows apps in whole notches (wheel-click-notch)
+
+What he saw (owner, 12-10; Lightroom Classic 15.4.1, Adobe2026, test runtime 11.10-247, KDE Plasma Wayland, Logitech MX
+Master 2S): "you can not scroll while hovering over a slider after clicking a slider" -- asked whether anything moves:
+"Nothing happens". His Windows (a different, ordinary mouse): "clicking on a slider makes that slider adjustable by
+scrolling. Hovering off of it restores control to the panel".
+
+Mechanism (lab lrsl, SOLID at the message level; static RE of ui.dll 15.4.1 = 16.0): after the click Lightroom's slider
+(AgViewWinSlider) holds focus + mouse capture until the pointer leaves it; its OnMouseWheel focused branch adds
+trunc(delta / 120) to the value per WM_MOUSEWHEEL and returns TRUE. His mouse is a high-resolution wheel (HID++, multiplier
+8): the compositor gives one detent as an irregular burst of axis_value120 FRAGMENTS (measured 08-19: 15,15,60,30,75 ...),
+winewayland turned every fragment into its own WM_MOUSEWHEEL, each under 120 -> +0 -> nothing. With 120 per message the
+clicked slider changes its value (lab).
+
+Windows: a wheel reports whole notches (WHEEL_DELTA multiples) to a classic app; a precision touchpad sends small deltas.
+
+Fix: by default (every app) a wheel's CLICKS (wl_pointer.axis_value120, and axis_discrete before version 8) go through the
+existing NEUTRON_WHEEL_NOTCH accumulator (neutron_wheel_accumulate): one WM_MOUSEWHEEL / WM_MOUSEHWHEEL of +-120 per whole
+notch. NOT changed: smooth scrolling (touchpad, TrackPoint: wl_pointer.axis without clicks, the Neutron#31 smooth-scroll
+path) keeps its small deltas; NEUTRON_WHEEL_NOTCH=1 (Premiere's profile) keeps snapping both paths exactly as before.
+Carry / reset (the accumulator's rules, unchanged): the unused part of a notch is kept per axis across messages, frames and
+pauses (a detent's fragments span several frames; a slow deliberate turn must still land every notch; a ratchet wheel at
+rest sits on a detent, where the remainder is 0); a change of direction drops it; axis_stop does not reset it (sent for
+finger / continuous sources, not for a wheel). One remainder per axis per process (the single Wayland event thread).
+Kill switch: NEUTRON_WHEEL_CLICK_NOTCH=0 (fragments pass through as on 247).
+
+Not covered / stays imperfect:
+- A fragment lost or bounced (a reverse fragment inside a detent) shifts where the notch boundary falls until the next
+  direction change; a free-spinning wheel (MagSpeed) gives one notch per 120 units turned.
+- Apps that want a hi-res wheel's fractions (smooth-scrolling viewers) now get whole notches from it, as from a standard
+  wheel on Windows; Windows with Logitech's own software enabled may send fractions (not measured).
+- The remainder is not dropped when the pointer moves to another window (at rest it is 0).
+Lab + injection method: team/notch/READY.md.
+
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -607,7 +607,7 @@
+     double carry[2];      /* the fraction of a WHEEL_DELTA unit left over from earlier frames */
+ } neutron_scroll;
+ 
+-static void pointer_send_wheel(uint32_t axis, int32_t value120);
++static void pointer_send_wheel(uint32_t axis, int32_t value120, BOOL click);
+ 
+ static void neutron_scroll_flush(void)
+ {
+@@ -620,7 +620,7 @@
+             double d = neutron_scroll.value[i] * WHEEL_DELTA / NEUTRON_SCROLL_UNITS_PER_NOTCH + neutron_scroll.carry[i];
+             int32_t out = (int32_t)d;   /* toward zero */
+             neutron_scroll.carry[i] = d - out;
+-            if (out) pointer_send_wheel(i ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL, out);
++            if (out) pointer_send_wheel(i ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL, out, FALSE);
+         }
+         neutron_scroll.value[i] = 0.0;
+         neutron_scroll.moved[i] = neutron_scroll.clicked[i] = FALSE;
+@@ -681,6 +681,27 @@
+     return v;
+ }
+ 
++/* NEUTRON c41 wheel-click-notch: "you can not scroll while hovering over a slider after clicking a slider" (Lightroom
++ * Classic, Logitech MX Master 2S; "Nothing happens"). On Windows, "clicking on a slider makes that slider adjustable by
++ * scrolling". Lightroom's focused slider adds trunc(delta / 120) to its value per WM_MOUSEWHEEL and keeps the message;
++ * the compositor gives a high-resolution wheel's detent as value120 FRAGMENTS (15, 30, 60, 75 ...), each one became its
++ * own WM_MOUSEWHEEL under 120, and every one truncated to 0. A wheel on Windows reports whole notches (WHEEL_DELTA), so
++ * by default a wheel's CLICKS (axis_value120 / axis_discrete) now go through the same accumulator Premiere's
++ * NEUTRON_WHEEL_NOTCH=1 uses, for every app: one WM_MOUSEWHEEL of +-120 when a whole notch has turned.
++ * NOT snapped: smooth scrolling (touchpad, TrackPoint: wl_pointer.axis without clicks) keeps its small deltas, as a
++ * Windows precision touchpad sends them. NEUTRON_WHEEL_NOTCH=1 is unchanged (it also snaps the smooth path).
++ * Carry / reset (neutron_wheel_accumulate's rules, unchanged): the unused part of a notch is kept per axis across
++ * messages, frames and pauses -- a detent's fragments span several frames, and a slow deliberate turn must still land
++ * every notch; a ratchet wheel at rest sits on a detent, where the remainder is 0. A change of direction drops it.
++ * axis_stop does not reset it (compositors send axis_stop for finger / continuous sources, not for a wheel).
++ * Kill switch: NEUTRON_WHEEL_CLICK_NOTCH=0 (fragments pass through as before). */
++static BOOL neutron_wheel_click_notch(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_WHEEL_CLICK_NOTCH", TRUE);
++    return on;
++}
++
+ static int32_t neutron_wheel_accumulate(uint32_t axis, int32_t value120)
+ {
+     /* wl_pointer events are delivered on the single wayland event thread, so plain statics are
+@@ -708,17 +729,20 @@
+ {
+     /* NEUTRON smooth-scroll: a click this frame; the frame's smooth amount for this axis is the same movement */
+     if (axis <= WL_POINTER_AXIS_HORIZONTAL_SCROLL) neutron_scroll.clicked[axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL] = TRUE;
+-    pointer_send_wheel(axis, value120);
++    TRACE("axis=%u click value120=%d\n", axis, value120);
++    pointer_send_wheel(axis, value120, TRUE);
+ }
+ 
+-static void pointer_send_wheel(uint32_t axis, int32_t value120)
++static void pointer_send_wheel(uint32_t axis, int32_t value120, BOOL click)
+ {
+     INPUT input = {0};
+     HWND hwnd;
+ 
+     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+ 
+-    if (neutron_wheel_notch() && !(value120 = neutron_wheel_accumulate(axis, value120)))
++    /* NEUTRON c41: a wheel's clicks always in whole notches (neutron_wheel_click_notch); NEUTRON_WHEEL_NOTCH=1 also smooth */
++    if ((neutron_wheel_notch() || (click && neutron_wheel_click_notch())) &&
++        !(value120 = neutron_wheel_accumulate(axis, value120)))
+     {
+         TRACE("hwnd=%p axis=%u accumulating, no whole notch yet\n", hwnd, axis);
+         return;
