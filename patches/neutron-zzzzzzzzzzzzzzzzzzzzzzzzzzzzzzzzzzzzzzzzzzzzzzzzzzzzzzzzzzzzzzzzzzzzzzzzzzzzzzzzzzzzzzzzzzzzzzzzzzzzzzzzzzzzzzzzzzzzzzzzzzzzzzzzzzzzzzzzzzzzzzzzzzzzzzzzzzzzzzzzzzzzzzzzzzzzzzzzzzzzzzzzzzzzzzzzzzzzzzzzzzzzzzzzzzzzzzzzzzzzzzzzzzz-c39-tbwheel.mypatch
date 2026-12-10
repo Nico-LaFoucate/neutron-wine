@@ -1,0 +1,302 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] comctl32: the trackbar under the wheel moves its own thumb, as Windows' does (trackbar-wheel)
+
+GitHub Neutron#69 follow-up (owner's "yes" 12-10: make Wine's wheel handling match Windows for the trackbar and the
+single-line edit). Wine's trackbar had no WM_MOUSEWHEEL handling: the message went to DefWindowProc and on to the parent,
+the thumb never moved (i69 pre-check, wheelctl.exe under 11.10-241: pos 50 -> 50, the parent got the wheel).
+
+Windows (owner's Windows 11 10.0.26200, lines to scroll 1; round 87 wheelctl.exe with SendInput over the control, focused
+and unfocused alike; round 88 tbwheel.exe, every message sent straight to the control, comctl32 5.82 and 6.16):
+- The trackbar uses the wheel itself: returns 1, the parent never gets it, and it sends its notify window exactly ONE
+  WM_HSCROLL / WM_VSCROLL with TB_THUMBPOSITION and the new position. A notch DOWN moves toward the range maximum.
+  At the end of the range: no move, no message, still 1.
+- 5.82: one step of 1 per notch, whatever the line size (5), page size (4), range (0-10 .. 0-10000, 50-150) or lines to
+  scroll (1, 3, one page); TBS_DOWNISLEFT (horizontal and vertical) and TBS_REVERSED change nothing; WM_MOUSEHWHEEL is
+  passed on (returns 0, the parent gets it).
+- 6.16: one step of range / 50, at least 1 (0-10 -> 1, 0-100 -> 2, 50-150 -> 2, 0-1000 -> 20, 0-10000 -> 200); line
+  size, page size and lines to scroll not used; a horizontal TBS_DOWNISLEFT trackbar moves the other way (down -> -2),
+  vertical TBS_DOWNISLEFT and TBS_REVERSED do not; WM_MOUSEHWHEEL to the right = one step toward the maximum (+2),
+  horizontal and vertical, not passed on.
+- Ctrl or Shift held: not handled (returns 0, the parent gets the wheel), both versions.
+- Less than a notch is kept: -60, -60 = one step; -60 then +120 = nothing (the remainder is NOT reset when the direction
+  changes).
+
+Fix: TRACKBAR_MouseWheel for WM_MOUSEWHEEL / WM_MOUSEHWHEEL with exactly those rules. comctl32.dll and comctl32_v6.dll are
+built from this one file; __WINE_COMCTL32_VERSION picks the 5.82 or the 6.16 rule. The leftover part of a notch is kept per
+control. Conformance test test_mouse_wheel (v5 + v6) = the measured cases above.
+Kill switch: NEUTRON_TRACKBAR_WHEEL=0 (every wheel message to DefWindowProc again).
+
+Not covered / stays imperfect:
+- Where the remainder lives: round 88's "3 notches in ONE message" moved 2 steps (v5 +2, v6 +4), and its 6.16 edit with
+  WS_VSCROLL scrolled 3 lines with lines-to-scroll 1. Both numbers fit a remainder SHARED by all of comctl32's controls (the
+  probe's previous case left +60: +60 - 360 = -300 = 2 notches) and do not fit a per-control one; the reset rule that would
+  then be needed is not measured. Probe tbwheel2.exe (whl2/probe) asks it; until then the remainder is per control (Wine's
+  edit does the same) and a single -360 message is 3 steps here.
+- 6.16's step for ranges that are not multiples of 50 (75: floor 1 or ceil 2?) and WM_MOUSEHWHEEL on a horizontal
+  TBS_DOWNISLEFT trackbar (reversed here like the wheel) are not measured (tbwheel2 asks).
+- Tooltip and buddy windows are not updated on a wheel step (Wine's keyboard steps do not update them either).
+- Lightroom Classic's sliders (AgViewWinSlider) handle WM_MOUSEWHEEL in their own OnMouseWheel and never call the
+  trackbar's window procedure (ui.dll rva c9250, static): no change there.
+
+--- a/dlls/comctl32/trackbar.c
++++ b/dlls/comctl32/trackbar.c
+@@ -65,6 +65,7 @@
+     LPLONG tics;
+     BOOL bFlatParts;     /* NEUTRON readable-trackbar: classic parts drawn flat in clrFlat, see TRACKBAR_UnreadableParts */
+     COLORREF clrFlat;
++    INT iWheelDelta;     /* NEUTRON trackbar-wheel: wheel delta not yet used (less than one notch), see TRACKBAR_MouseWheel */
+ } TRACKBAR_INFO;
+ 
+ #define TB_REFRESH_TIMER	1
+@@ -1925,6 +1926,71 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON trackbar-wheel (2026-12-10): the trackbar under the wheel moves its own thumb, as Windows' does.
++ *
++ * Wine's trackbar had no wheel handling: WM_MOUSEWHEEL went to DefWindowProc and on to the parent, the thumb never moved.
++ * Windows 11 26200 (whl2 probe tbwheel.exe, round 88; messages sent straight to the control, lines to scroll 1):
++ * - a notch down (negative delta) moves the thumb toward the range maximum, a notch up toward the minimum; the control sends
++ *   its notify window ONE WM_HSCROLL/WM_VSCROLL with TB_THUMBPOSITION and the new position, returns 1, and the parent never
++ *   sees the wheel. At the end of the range: no move, no message, still 1.
++ * - comctl32 5.82: one step of 1 per notch, whatever the line size, page size, range or "lines to scroll"; TBS_DOWNISLEFT
++ *   and TBS_REVERSED change nothing; WM_MOUSEHWHEEL is not handled (passed on, 0).
++ * - comctl32 6.16: one step of range / 50 (at least 1) per notch: 0-10 -> 1, 0-100 and 50-150 -> 2, 0-1000 -> 20,
++ *   0-10000 -> 200, line size / page size / lines to scroll not used; a horizontal TBS_DOWNISLEFT trackbar moves the other
++ *   way (vertical TBS_DOWNISLEFT and TBS_REVERSED do not); WM_MOUSEHWHEEL to the right = one step toward the maximum.
++ * - Ctrl or Shift held: not handled (DefWindowProc: the parent gets the wheel).
++ * - Less than a notch is kept and added to the next one (-60, -60 = one step; -60, +120 = nothing).
++ * Wine builds comctl32.dll and comctl32_v6.dll from this file; __WINE_COMCTL32_VERSION picks the 5.82 or the 6.16 rule.
++ * NEUTRON_TRACKBAR_WHEEL=0 gives the old behavior (every wheel message to DefWindowProc). */
++static BOOL TRACKBAR_WheelOn (void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        WCHAR v[8];
++        on = !(GetEnvironmentVariableW (L"NEUTRON_TRACKBAR_WHEEL", v, ARRAY_SIZE(v)) && v[0] == '0');
++        if (!on) TRACE("trackbar wheel off (NEUTRON_TRACKBAR_WHEEL=0)\n");
++    }
++    return on;
++}
++
++static LRESULT
++TRACKBAR_MouseWheel (TRACKBAR_INFO *infoPtr, UINT msg, WPARAM wParam, LPARAM lParam)
++{
++    LONG oldPos = infoPtr->lPos, step = 1;
++    LONGLONG pos;
++    INT notches;
++
++    if (!TRACKBAR_WheelOn () || (GET_KEYSTATE_WPARAM(wParam) & (MK_SHIFT | MK_CONTROL)))
++        return DefWindowProcW (infoPtr->hwndSelf, msg, wParam, lParam);
++#if __WINE_COMCTL32_VERSION != 6
++    if (msg == WM_MOUSEHWHEEL)
++        return DefWindowProcW (infoPtr->hwndSelf, msg, wParam, lParam);
++#endif
++
++    /* toward the maximum: a notch down (negative), or to the right (positive) */
++    infoPtr->iWheelDelta += (msg == WM_MOUSEHWHEEL) ? GET_WHEEL_DELTA_WPARAM(wParam) : -GET_WHEEL_DELTA_WPARAM(wParam);
++    notches = infoPtr->iWheelDelta / WHEEL_DELTA;
++    infoPtr->iWheelDelta -= notches * WHEEL_DELTA;
++    TRACE("wheel %04x delta %d -> %d notch(es), %d kept\n", msg, GET_WHEEL_DELTA_WPARAM(wParam), notches, infoPtr->iWheelDelta);
++    if (!notches) return 1;
++
++#if __WINE_COMCTL32_VERSION == 6
++    step = max (1, (infoPtr->lRangeMax - infoPtr->lRangeMin) / 50);
++    if (!(infoPtr->dwStyle & TBS_VERT) && (infoPtr->dwStyle & TBS_DOWNISLEFT)) step = -step;
++#endif
++    pos = (LONGLONG)oldPos + (LONGLONG)notches * step;
++    if (pos > infoPtr->lRangeMax) pos = infoPtr->lRangeMax;
++    if (pos < infoPtr->lRangeMin) pos = infoPtr->lRangeMin;
++    if (pos == oldPos) return 1;
++
++    infoPtr->lPos = (LONG)pos;
++    TRACKBAR_UpdateThumb (infoPtr);
++    TRACKBAR_InvalidateThumbMove (infoPtr, oldPos, infoPtr->lPos);
++    notify_with_scroll (infoPtr, MAKEWPARAM(TB_THUMBPOSITION, infoPtr->lPos));
++    return 1;
++}
++
+ static BOOL
+ TRACKBAR_KeyDown (TRACKBAR_INFO *infoPtr, INT nVirtKey)
+ {
+@@ -2173,6 +2239,10 @@
+         InvalidateRect (infoPtr->hwndSelf, &infoPtr->rcThumb, FALSE);
+         return 0;
+     
++    case WM_MOUSEWHEEL:
++    case WM_MOUSEHWHEEL:
++        return TRACKBAR_MouseWheel (infoPtr, uMsg, wParam, lParam);
++
+     case WM_MOUSEMOVE:
+         return TRACKBAR_MouseMove (infoPtr, (SHORT)LOWORD(lParam), (SHORT)HIWORD(lParam));
+ 
+--- a/dlls/comctl32/tests/trackbar.c
++++ b/dlls/comctl32/tests/trackbar.c
+@@ -1418,6 +1418,150 @@
+     DestroyWindow(hWndTrackbar);
+ }
+ 
++static int wheel_parent_wheels, wheel_parent_scrolls;
++static WPARAM wheel_parent_last;
++static UINT wheel_parent_last_msg;
++
++static LRESULT WINAPI wheel_parent_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
++{
++    if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
++    {
++        wheel_parent_wheels++;
++        return 0;
++    }
++    if (message == WM_HSCROLL || message == WM_VSCROLL)
++    {
++        wheel_parent_scrolls++;
++        wheel_parent_last = wParam;
++        wheel_parent_last_msg = message;
++        return 0;
++    }
++    return DefWindowProcA(hwnd, message, wParam, lParam);
++}
++
++struct wheel_case
++{
++    DWORD style;
++    LONG lo, hi, pos, line, page;
++    UINT msg;
++    short delta1, delta2;
++    WORD keys;
++    LRESULT ret;        /* of the last message */
++    LONG pos5, pos6;    /* position after the last message: comctl32 5.82, 6.16 */
++    int scrolls5, scrolls6, wheels5, wheels6;
++};
++
++/* Windows 11 26200 (comctl32 5.82 and 6.16, lines to scroll 1), measured by sending the messages straight to the control.
++ * Every case leaves no part of a notch unused, so the cases do not depend on each other. */
++static const struct wheel_case wheel_cases[] =
++{
++    /* style, lo, hi, pos, line, page, msg, d1, d2, keys, ret, pos5, pos6, scrolls5, scrolls6, wheels5, wheels6 */
++    { 0, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { 0, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, 120, 0, 0, 1, 49, 48, 1, 1, 0, 0 },
++    { TBS_VERT, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { TBS_VERT, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, 120, 0, 0, 1, 49, 48, 1, 1, 0, 0 },
++    { TBS_DOWNISLEFT, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 48, 1, 1, 0, 0 },
++    { TBS_VERT | TBS_DOWNISLEFT, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { TBS_REVERSED, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { 0, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -60, -60, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { 0, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, -120, 0, 1, 52, 54, 2, 2, 0, 0 },
++    { 0, 0, 100, 50, 5, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { 0, 0, 100, 50, 0, 4, WM_MOUSEWHEEL, -120, 0, 0, 1, 51, 52, 1, 1, 0, 0 },
++    { 0, 0, 10, 5, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 6, 6, 1, 1, 0, 0 },
++    { 0, 0, 1000, 500, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 501, 520, 1, 1, 0, 0 },
++    { 0, 0, 10000, 5000, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 5001, 5200, 1, 1, 0, 0 },
++    { 0, 50, 150, 100, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 101, 102, 1, 1, 0, 0 },
++    { 0, 0, 100, 100, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 100, 100, 0, 0, 0, 0 },
++    { 0, 0, 100, 99, 0, 0, WM_MOUSEWHEEL, -120, 0, 0, 1, 100, 100, 1, 1, 0, 0 },
++    { 0, 0, 100, 0, 0, 0, WM_MOUSEWHEEL, 120, 0, 0, 1, 0, 0, 0, 0, 0, 0 },
++    { 0, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, MK_CONTROL, 0, 50, 50, 0, 0, 1, 1 },
++    { 0, 0, 100, 50, 0, 0, WM_MOUSEWHEEL, -120, 0, MK_SHIFT, 0, 50, 50, 0, 0, 1, 1 },
++};
++
++static void test_mouse_wheel(BOOL v6)
++{
++    WNDCLASSA cls = { 0 };
++    HWND parent, hwnd;
++    unsigned int i;
++    LRESULT ret;
++    LONG pos;
++
++    cls.lpfnWndProc = wheel_parent_proc;
++    cls.hInstance = GetModuleHandleA(NULL);
++    cls.lpszClassName = "trackbar_wheel_parent";
++    RegisterClassA(&cls);
++    parent = CreateWindowA("trackbar_wheel_parent", NULL, WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
++    ok(parent != NULL, "parent not created\n");
++
++    for (i = 0; i < ARRAY_SIZE(wheel_cases); i++)
++    {
++        const struct wheel_case *c = &wheel_cases[i];
++        LONG want = v6 ? c->pos6 : c->pos5;
++        int scrolls = v6 ? c->scrolls6 : c->scrolls5, wheels = v6 ? c->wheels6 : c->wheels5;
++
++        hwnd = CreateWindowA(TRACKBAR_CLASSA, NULL, WS_CHILD | WS_VISIBLE | c->style, 10, 10,
++                             (c->style & TBS_VERT) ? 40 : 300, (c->style & TBS_VERT) ? 200 : 40, parent, NULL, NULL, NULL);
++        ok(hwnd != NULL, "%u: trackbar not created\n", i);
++        SendMessageA(hwnd, TBM_SETRANGEMIN, FALSE, c->lo);
++        SendMessageA(hwnd, TBM_SETRANGEMAX, FALSE, c->hi);
++        SendMessageA(hwnd, TBM_SETPOS, TRUE, c->pos);
++        if (c->line) SendMessageA(hwnd, TBM_SETLINESIZE, 0, c->line);
++        if (c->page) SendMessageA(hwnd, TBM_SETPAGESIZE, 0, c->page);
++        wheel_parent_wheels = wheel_parent_scrolls = 0;
++        wheel_parent_last = 0;
++        ret = SendMessageA(hwnd, c->msg, MAKEWPARAM(c->keys, (WORD)c->delta1), MAKELPARAM(100, 100));
++        if (c->delta2)
++            ret = SendMessageA(hwnd, c->msg, MAKEWPARAM(c->keys, (WORD)c->delta2), MAKELPARAM(100, 100));
++        pos = SendMessageA(hwnd, TBM_GETPOS, 0, 0);
++        ok(ret == c->ret, "%u: got ret %Id, expected %Id\n", i, ret, c->ret);
++        ok(pos == want, "%u: got pos %ld, expected %ld\n", i, pos, want);
++        ok(wheel_parent_scrolls == scrolls, "%u: got %d WM_xSCROLL, expected %d\n", i, wheel_parent_scrolls, scrolls);
++        ok(wheel_parent_wheels == wheels, "%u: parent got %d wheel messages, expected %d\n", i, wheel_parent_wheels, wheels);
++        if (scrolls)
++        {
++            ok(wheel_parent_last_msg == ((c->style & TBS_VERT) ? WM_VSCROLL : WM_HSCROLL), "%u: got msg %04x\n", i, wheel_parent_last_msg);
++            ok(LOWORD(wheel_parent_last) == TB_THUMBPOSITION, "%u: got code %u\n", i, LOWORD(wheel_parent_last));
++            ok(HIWORD(wheel_parent_last) == (WORD)want, "%u: got position %u in the notification, expected %ld\n", i,
++               HIWORD(wheel_parent_last), want);
++        }
++        DestroyWindow(hwnd);
++    }
++
++    /* half a notch, then a notch the other way: no step, and nothing left over (-60 closes it) */
++    hwnd = CreateWindowA(TRACKBAR_CLASSA, NULL, WS_CHILD | WS_VISIBLE, 10, 10, 300, 40, parent, NULL, NULL, NULL);
++    SendMessageA(hwnd, TBM_SETPOS, TRUE, 50);
++    wheel_parent_wheels = wheel_parent_scrolls = 0;
++    ret = SendMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)-60), 0);
++    ok(ret == 1, "got %Id\n", ret);
++    ret = SendMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, 120), 0);
++    ok(ret == 1, "got %Id\n", ret);
++    pos = SendMessageA(hwnd, TBM_GETPOS, 0, 0);
++    ok(pos == 50, "got pos %ld\n", pos);
++    ok(!wheel_parent_scrolls && !wheel_parent_wheels, "got %d WM_xSCROLL, %d wheel\n", wheel_parent_scrolls, wheel_parent_wheels);
++    SendMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)-60), 0);
++    DestroyWindow(hwnd);
++
++    /* WM_MOUSEHWHEEL: passed on by 5.82, one step toward the maximum for a turn to the right by 6.16 */
++    for (i = 0; i < 2; i++)
++    {
++        DWORD style = i ? TBS_VERT : 0;
++        hwnd = CreateWindowA(TRACKBAR_CLASSA, NULL, WS_CHILD | WS_VISIBLE | style, 10, 10, i ? 40 : 300, i ? 200 : 40,
++                             parent, NULL, NULL, NULL);
++        SendMessageA(hwnd, TBM_SETPOS, TRUE, 50);
++        wheel_parent_wheels = wheel_parent_scrolls = 0;
++        ret = SendMessageA(hwnd, WM_MOUSEHWHEEL, MAKEWPARAM(0, 120), 0);
++        pos = SendMessageA(hwnd, TBM_GETPOS, 0, 0);
++        ok(ret == (v6 ? 1 : 0), "%u: got %Id\n", i, ret);
++        ok(pos == (v6 ? 52 : 50), "%u: got pos %ld\n", i, pos);
++        ok(wheel_parent_wheels == (v6 ? 0 : 1), "%u: parent got %d wheel messages\n", i, wheel_parent_wheels);
++        ok(wheel_parent_scrolls == (v6 ? 1 : 0), "%u: got %d WM_xSCROLL\n", i, wheel_parent_scrolls);
++        DestroyWindow(hwnd);
++    }
++
++    DestroyWindow(parent);
++    UnregisterClassA("trackbar_wheel_parent", GetModuleHandleA(NULL));
++}
++
+ START_TEST(trackbar)
+ {
+     ULONG_PTR cookie;
+@@ -1453,6 +1597,7 @@
+     test_TBS_AUTOTICKS();
+     test_ignore_selection();
+     test_initial_state();
++    test_mouse_wheel(FALSE);
+ 
+     if (!load_v6_module(&cookie, &ctxt))
+         return;
+@@ -1471,6 +1616,7 @@
+     test_TBS_AUTOTICKS();
+     test_ignore_selection();
+     test_initial_state();
++    test_mouse_wheel(TRUE);
+ 
+     uninit_winevent_hook();
+ 
