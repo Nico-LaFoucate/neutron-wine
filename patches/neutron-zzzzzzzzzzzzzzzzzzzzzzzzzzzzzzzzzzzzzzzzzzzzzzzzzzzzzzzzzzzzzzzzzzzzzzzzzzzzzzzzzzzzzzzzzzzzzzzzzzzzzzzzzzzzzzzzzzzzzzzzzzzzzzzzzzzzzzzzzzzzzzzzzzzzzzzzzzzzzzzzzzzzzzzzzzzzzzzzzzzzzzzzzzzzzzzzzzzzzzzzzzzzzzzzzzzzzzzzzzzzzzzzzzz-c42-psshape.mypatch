@@ -1,0 +1,2641 @@
+From: Neutron <neutron@localhost>
+Subject: [PATCH] powershell: run the PowerShell real callers send, with PowerShell's semantics (ps-shapes)
+
+# ORDERING: z x 227 -- applies after neutron-powershell-wmi-query, whose code it edits.
+
+What happens (lab p2fna 12-03, Native Access 2 = Discussion #42 part 2, owner-approved): the Native Access installer
+(NSIS / electron-builder) says "Native Access is running. Click OK to close it." in a prefix where it was never installed,
+then "Native Access cannot be closed. Please close it manually and click Retry"; Retry repeats it forever.
+
+Mechanism (SOLID, commands caught by process polling): the 32-bit installer runs syswow64 powershell.exe
+  -C if ((Get-CimInstance -ClassName Win32_Process | ? {$_.Path -and $_.Path.StartsWith('C:\Program Files\Native
+     Instruments\Native Access', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }
+and reads exit 0 as "running". powershell.exe handled only "Get-WmiObject|Get-CimInstance X | Select | ConvertTo-*": anything
+else printed "neutron-ps: UNSUPPORTED command" and exited 0 (`powershell -Command "exit 1"` -> 0). This is electron-builder's
+standard check on install, update and uninstall (plus `... | % { Stop-Process -Id $_.ProcessId -Force }` to close the app).
+Windows: exit 1 when no process runs from that folder, 0 when one does.
+
+Fix: a small PowerShell language subset, evaluated with PowerShell's semantics (not a match on any caller's text):
+statements (; newline), if/elseif/else, exit N, assignments ($var, [Console]::OutputEncoding/InputEncoding), comments,
+backtick continuation; cmdlets Get-CimInstance/Get-WmiObject (-ClassName -Namespace -Filter -Query), Where-Object/?,
+ForEach-Object/%, Select-Object (-Property -ExpandProperty -First -Last), Format-List/Table, Out-String, Out-Null,
+Stop-Process (-Id -Name -Force, pipeline input; TerminateProcess -1 as Process.Kill), Start-Process (-FilePath -ArgumentList
+-Verb -Wait -WindowStyle -WorkingDirectory -PassThru -NoNewWindow; ShellExecuteEx with the verb, so -Verb RunAs gets
+shell32's admin token as on an elevated Windows session), Write-Output/echo, Write-Host, Add-Type -AssemblyName,
+Get-PSDrive, Get-ItemProperty (HKLM:/HKCU:/Registry::); any other command found on PATH (reg, cmd, sc ...) runs as a
+native program when it is a whole statement ($LASTEXITCODE). Expressions: strings ('', "" with $var), numbers,
+$_ $var $env:X $true $false $null $LASTEXITCODE, (pipeline) @() $(), members with PowerShell's alias properties
+(Win32_Process .Path = ExecutablePath, ProcessName, Handles, VM, WS), member enumeration, .Count/.Length, string
+StartsWith/EndsWith/Contains/ToLower/ToUpper/Trim/ToString/Equals (StringComparison *IgnoreCase), -and -or -not !,
+-eq -ne -gt -ge -lt -le -like -notlike (c/i forms), + -, [System.Text.Encoding]::UTF8/Unicode/ASCII/Default,
+[System.StringComparison]::X, [System.Windows.Forms.SystemInformation]::TerminalServerSession after Add-Type.
+powershell.exe's command line as PowerShell parses it: -Command takes the REST of the arguments joined with spaces (the
+old code took one); a first argument that is not a parameter starts the command (sudo-prompt: `powershell.exe Start-Process
+-FilePath '...' -WindowStyle hidden -Verb runAs`); -EncodedCommand; -File; -Command - and no command read statements from
+stdin; parameters match by unambiguous prefix (-nop, -ep, -ec ...).
+Exit code as PowerShell -Command: `exit N` -> N, else 0 if the last statement succeeded ($?), 1 if it failed; errors go
+to stderr as PowerShell writes them.
+A whole script is checked before any of it runs. Anything outside the subset runs NOTHING, is logged at ERR ("neutron-ps:
+UNSUPPORTED command (<what>), nothing run, exit 1"), writes one line to stderr and EXITS 1 (was 0): PowerShell exits 1
+when a command fails, and reporting success for a command that never ran is what made this installer loop.
+Unchanged output: a top-level pipeline in the shape the old code served ("Get-WmiObject|Get-CimInstance X [-Namespace N]
+| Select a,b | ConvertTo-Csv/Json | fl/ft/Out-String") still goes through try_run_pipeline(): same bytes (harness:
+team/nafix). -Namespace is now honored there (root/wmi), it was skipped before.
+
+Census of every caller in the lab logs before this change (717 "neutron-ps:" lines, 11 distinct commands; 0 served):
+  Captioneer (CEP, Premiere)  (Get-PSDrive -Name 'C').Free x339          old: empty, 0   new: free bytes, 0
+  Captioneer                  Get-WmiObject Win32_VideoController | Select | ConvertTo-Csv   (served; same bytes)
+  SoundFlow (Pro Tools)       Get-ItemProperty HKLM:\...\CurrentVersion | Select -ExpandProperty DisplayVersion x92
+                                                                          old: empty, 0   new: error, 1 (Wine has no
+                                                                          DisplayVersion value; PowerShell errors there)
+  SoundFlow                   (Get-CimInstance -Class Win32_ComputerSystemProduct).UUID x23  old: empty, 0  new: UUID, 0
+  SoundFlow                   Get-ChildItem ... *.main.log -Recurse | Where-Object LastWriteTime | Remove-Item x23
+                                                                          old: nothing, 0  new: nothing, 1 (unsupported)
+  Native Access (systeminformation, 7 queries prefixed "$OutputEncoding = ... ;")   old: empty, 0   new: answered
+                              (bios/product/OS lists, HypervisorPresent False, TerminalServerSession False, reg query
+                              DisplayVersion -> reg's own error, 1); systeminformation reads stdout, not the exit code.
+  electron-builder NSIS (Native Access installer)  is-running check   old: 0 ("running")  new: 1 / 0 as on Windows
+The only caller whose exit code turns from 0 to 1 without an answer is SoundFlow's old-log cleanup (Get-ChildItem /
+Remove-Item, not implemented); it ran nothing before either.
+
+Kill switch: NEUTRON_PS_LEGACY=1 (the previous code unchanged: -Command takes one argument, unsupported -> exit 0).
+Not covered / stays imperfect: no pipelines of native programs, no scriptblock parameters other than Where/ForEach,
+no hashtables/calculated properties, no Get-ChildItem/Get-Date/Remove-Item, no functions/loops/try; default formatting
+of objects is a simple list (not PowerShell's table views); Start-Process -Wait waits for the process, not its children;
+the old served shapes keep the old list format (%-24s) and VariantChangeType bools (-1/0).
+Lab: team/nafix/NOTES.md + READY.md.
+
+--- a/programs/powershell/main.c
++++ b/programs/powershell/main.c
+@@ -44,6 +44,7 @@
+  * nothing -- which is how this defect hid in the first place.
+  */
+ 
++#include <stdarg.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <wchar.h>
+@@ -51,6 +52,8 @@
+ #define COBJMACROS
+ #include "windows.h"
+ #include "ole2.h"
++#include "shellapi.h"
++#include "tlhelp32.h"
+ /* INITGUID before wbemcli.h: CLSID_WbemLocator / IID_IWbemLocator are not in Wine's uuid lib, so
+  * define them here rather than adding a link dependency for two GUIDs. */
+ #include "initguid.h"
+@@ -70,8 +73,11 @@
+     WCHAR *props[MAX_PROPS];
+     unsigned prop_count;
+     enum output_format format;
++    WCHAR ns[64];   /* NEUTRON c42: -Namespace (empty = ROOT\\CIMV2) */
+ };
+ 
++static BOOL ps_legacy;   /* NEUTRON c42: NEUTRON_PS_LEGACY=1 */
++
+ static WCHAR *skip_spaces(WCHAR *p)
+ {
+     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+@@ -129,6 +135,19 @@
+         if (*p == '-')
+         {
+             /* A switch we either consume with its value, or ignore. */
++            if (!ps_legacy && starts_with_word(p, L"-Namespace"))
++            {
++                /* NEUTRON c42: query the namespace asked for (root/wmi -> root\wmi) */
++                WCHAR *ns, *s;
++                p = skip_spaces(p + wcslen(L"-Namespace"));
++                ns = p;
++                while (*p && *p != ' ' && *p != '\t') ++p;
++                if (*p) *p++ = 0;
++                ns = unquote(ns);
++                lstrcpynW(q->ns, ns, ARRAY_SIZE(q->ns));
++                for (s = q->ns; *s; s++) if (*s == '/') *s = '\\';
++                continue;
++            }
+             if (starts_with_word(p, L"-Class") || starts_with_word(p, L"-ClassName"))
+             {
+                 p += starts_with_word(p, L"-ClassName") ? wcslen(L"-ClassName") : wcslen(L"-Class");
+@@ -243,7 +262,7 @@
+         goto done;
+     }
+ 
+-    ns = SysAllocString(L"ROOT\\CIMV2");
++    ns = SysAllocString(q->ns[0] ? q->ns : L"ROOT\\CIMV2");
+     hr = IWbemLocator_ConnectServer(locator, ns, NULL, NULL, NULL, 0, NULL, NULL, &services);
+     if (FAILED(hr))
+     {
+@@ -443,7 +462,8 @@
+     return text;
+ }
+ 
+-int __cdecl wmain(int argc, WCHAR *argv[])
++/* NEUTRON c42: the previous wmain, run as-is under NEUTRON_PS_LEGACY=1 */
++static int legacy_main(int argc, WCHAR *argv[])
+ {
+     const WCHAR *command = NULL;
+     WCHAR *script = NULL;
+@@ -492,3 +512,2494 @@
+     }
+     return 0;
+ }
++
++/*
++ * NEUTRON c42: run the PowerShell that real callers send, with PowerShell's semantics.
++ *
++ * Measured 2026-12-03 (lab, Native Access 2 installer, electron-builder NSIS, 32-bit -> syswow64 powershell.exe):
++ *
++ *     powershell -C if ((Get-CimInstance -ClassName Win32_Process | ? {$_.Path -and $_.Path.StartsWith(
++ *         'C:\Program Files\Native Instruments\Native Access', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }
++ *
++ * The code above handled only "Get-WmiObject X | Select | ConvertTo-*"; this command was UNSUPPORTED, printed nothing and
++ * exited 0. To electron-builder exit 0 means "the app is running": "Native Access is running. Click OK to close it." forever,
++ * in a prefix where it was never installed. Every electron-builder NSIS installer runs this check on install, update and
++ * uninstall. On Windows the command exits 1 (no process lives under that folder).
++ *
++ * So this is a small PowerShell language subset, evaluated the way PowerShell evaluates it -- not a string match on any
++ * one caller's command:
++ *   - script structure: statements separated by ';' or newlines, if/elseif/else, exit N, assignments ($var,
++ *     [Console]::OutputEncoding/InputEncoding), '#' comments, backtick line continuation;
++ *   - pipelines with cmdlets: Get-CimInstance/Get-WmiObject (-ClassName/-Namespace/-Filter/-Query), Where-Object/?,
++ *     ForEach-Object/%, Select-Object (-Property/-ExpandProperty/-First/-Last), Format-List/Format-Table/Out-String/
++ *     Out-Null, Stop-Process (-Id/-Name/-Force, pipeline input), Start-Process (-FilePath/-ArgumentList/-Verb/-Wait/
++ *     -WindowStyle/-WorkingDirectory/-PassThru/-NoNewWindow), Write-Output/echo, Write-Host, Add-Type -AssemblyName,
++ *     Get-PSDrive, Get-ItemProperty (registry paths); any other command name found on PATH runs as a native program
++ *     (reg, cmd, sc ...) when it is a whole statement;
++ *   - expressions: strings, numbers, $_/$var/$env:X/$true/$false/$null/$LASTEXITCODE, (pipeline), @(...), $(...),
++ *     member access with PowerShell's alias properties (Win32_Process .Path = ExecutablePath), member enumeration,
++ *     .Count/.Length, string methods (StartsWith/EndsWith/Contains/ToLower/ToUpper/Trim/ToString/Equals), -and -or
++ *     -not !, -eq -ne -gt -ge -lt -le -like -notlike (and c/i variants), + -, a few .NET statics
++ *     ([System.Text.Encoding]::UTF8, [System.Console]::OutputEncoding, [System.StringComparison]::X,
++ *     [System.Windows.Forms.SystemInformation]::TerminalServerSession after Add-Type).
++ *   - powershell.exe's own command line: -Command takes the REST of the arguments (joined with spaces, as PowerShell
++ *     does), a first argument that is not a parameter starts the command (sudo-prompt: `powershell.exe Start-Process
++ *     -FilePath '...' -Verb runAs`), -EncodedCommand, -File, -Command - / no command (statements read from stdin).
++ *   - exit code as PowerShell -Command: `exit N` -> N, else 0 if the last statement succeeded ($?) and 1 if it failed.
++ *     Errors are written to stderr as PowerShell does.
++ *
++ * Start-Process -Verb RunAs goes to ShellExecuteEx with the "runas" verb, as PowerShell does; shell32 already gives the
++ * process the prefix's admin token (a Wine prefix runs elevated), so there is no prompt to wait for.
++ *
++ * A top-level pipeline in the shape the code above already served ("Get-WmiObject|Get-CimInstance X [-Namespace N]
++ * | Select a,b | ConvertTo-Csv/Json | fl/ft/Out-String") still goes through try_run_pipeline(), so its output stays byte
++ * for byte what it was.
++ *
++ * A script is checked completely before any of it runs. Anything outside the subset runs NOTHING, is logged at ERR
++ * ("neutron-ps: UNSUPPORTED command"), writes an error to stderr and exits 1, as PowerShell exits 1 when a command fails:
++ * reporting success (0) for a command that never ran is what made the installer above loop. Census of every caller seen
++ * in the lab before this change: see the patch header.
++ *
++ * Kill switch: NEUTRON_PS_LEGACY=1 runs the previous code unchanged (unsupported -> exit 0, -Command takes one argument).
++ */
++
++enum ps_type { PSV_NULL, PSV_BOOL, PSV_INT, PSV_STR, PSV_WMI, PSV_OBJ, PSV_ARRAY, PSV_BLOCK, PSV_ENC };
++
++struct ps_value;
++
++struct ps_prop
++{
++    WCHAR *name;
++    struct ps_value *value;
++};
++
++struct ps_value
++{
++    enum ps_type type;
++    LONGLONG i;                 /* PSV_BOOL, PSV_INT; PSV_ENC: code page */
++    WCHAR *s;                   /* PSV_STR; PSV_WMI: class name */
++    IWbemClassObject *wmi;      /* PSV_WMI */
++    struct ps_prop *props;      /* PSV_OBJ */
++    struct ps_value **items;    /* PSV_ARRAY */
++    unsigned count, capacity;   /* PSV_OBJ props / PSV_ARRAY items */
++    const WCHAR *start, *end;   /* PSV_BLOCK body */
++};
++
++struct ps_ctx
++{
++    const WCHAR *p;             /* parse position */
++    BOOL exec;                  /* FALSE: check syntax and command names only, run nothing */
++    BOOL unsupported;
++    WCHAR why[256];
++    BOOL exit_requested;
++    int exit_code;
++    BOOL ok;                    /* $? of the current statement */
++    BOOL last_ok;               /* $? after the last top-level statement */
++    unsigned depth;             /* 0 = top-level statements, whose output goes to the host */
++    BOOL saw_convert;           /* ConvertTo-* seen in the current statement */
++    struct ps_value *dollar_under;
++};
++
++struct ps_var
++{
++    WCHAR *name;
++    struct ps_value *value;
++};
++
++static struct ps_var ps_vars[64];
++static unsigned ps_var_count;
++static LONGLONG ps_last_exit_code;
++static UINT ps_out_cp, ps_in_cp;
++static BOOL ps_forms_loaded;
++
++static struct ps_value ps_null_value = { PSV_NULL };
++
++/* ---- values ------------------------------------------------------------------------------- */
++
++static struct ps_value *ps_new(enum ps_type type)
++{
++    struct ps_value *v = calloc(1, sizeof(*v));
++    if (!v) { fputs("powershell: out of memory\n", stderr); ExitProcess(1); }
++    v->type = type;
++    return v;
++}
++
++static struct ps_value *ps_bool(BOOL b) { struct ps_value *v = ps_new(PSV_BOOL); v->i = !!b; return v; }
++static struct ps_value *ps_int(LONGLONG i) { struct ps_value *v = ps_new(PSV_INT); v->i = i; return v; }
++
++static WCHAR *ps_strndup(const WCHAR *s, size_t n)
++{
++    WCHAR *r = malloc((n + 1) * sizeof(WCHAR));
++    if (!r) { fputs("powershell: out of memory\n", stderr); ExitProcess(1); }
++    memcpy(r, s, n * sizeof(WCHAR));
++    r[n] = 0;
++    return r;
++}
++
++static struct ps_value *ps_str(const WCHAR *s)
++{
++    struct ps_value *v = ps_new(PSV_STR);
++    v->s = ps_strndup(s, wcslen(s));
++    return v;
++}
++
++static void ps_array_add(struct ps_value *a, struct ps_value *v)
++{
++    if (a->count == a->capacity)
++    {
++        a->capacity = a->capacity ? a->capacity * 2 : 8;
++        a->items = realloc(a->items, a->capacity * sizeof(*a->items));
++        if (!a->items) { fputs("powershell: out of memory\n", stderr); ExitProcess(1); }
++    }
++    a->items[a->count++] = v;
++}
++
++/* Pipeline output: arrays are enumerated one level, $null is not written. */
++static void ps_emit(struct ps_value *out, struct ps_value *v)
++{
++    unsigned i;
++    if (!v || v->type == PSV_NULL) return;
++    if (v->type == PSV_ARRAY) { for (i = 0; i < v->count; i++) if (v->items[i]->type != PSV_NULL) ps_array_add(out, v->items[i]); }
++    else ps_array_add(out, v);
++}
++
++static void ps_obj_add(struct ps_value *o, const WCHAR *name, struct ps_value *v)
++{
++    if (o->count == o->capacity)
++    {
++        o->capacity = o->capacity ? o->capacity * 2 : 8;
++        o->props = realloc(o->props, o->capacity * sizeof(*o->props));
++        if (!o->props) { fputs("powershell: out of memory\n", stderr); ExitProcess(1); }
++    }
++    o->props[o->count].name = ps_strndup(name, wcslen(name));
++    o->props[o->count++].value = v ? v : &ps_null_value;
++}
++
++/* (pipeline) and $(...): no output is $null, one is that object, more is an array. */
++static struct ps_value *ps_collapse(struct ps_value *a)
++{
++    if (!a->count) return &ps_null_value;
++    if (a->count == 1) return a->items[0];
++    return a;
++}
++
++static BOOL ps_truthy(const struct ps_value *v)
++{
++    switch (v->type)
++    {
++    case PSV_NULL: return FALSE;
++    case PSV_BOOL: case PSV_INT: return v->i != 0;
++    case PSV_STR: return v->s[0] != 0;
++    case PSV_ARRAY: return v->count > 1 || (v->count == 1 && ps_truthy(v->items[0]));
++    default: return TRUE;
++    }
++}
++
++static WCHAR *ps_to_string(const struct ps_value *v)
++{
++    WCHAR buf[64], *r;
++    size_t len, n;
++    unsigned i;
++
++    switch (v->type)
++    {
++    case PSV_NULL: return ps_strndup(L"", 0);
++    case PSV_BOOL: return ps_strndup(v->i ? L"True" : L"False", v->i ? 4 : 5);
++    case PSV_INT: swprintf(buf, ARRAY_SIZE(buf), L"%I64d", v->i); return ps_strndup(buf, wcslen(buf));
++    case PSV_STR: return ps_strndup(v->s, wcslen(v->s));
++    case PSV_WMI: return ps_strndup(v->s, wcslen(v->s));
++    case PSV_ENC:
++        r = v->i == CP_UTF8 ? L"System.Text.UTF8Encoding" : v->i == 1200 ? L"System.Text.UnicodeEncoding"
++            : v->i == 20127 ? L"System.Text.ASCIIEncoding" : L"System.Text.SBCSCodePageEncoding";
++        return ps_strndup(r, wcslen(r));
++    case PSV_BLOCK: return ps_strndup(v->start, v->end - v->start);
++    case PSV_ARRAY:
++    case PSV_OBJ:
++        len = 4;
++        for (i = 0; i < v->count; i++)
++        {
++            WCHAR *s = ps_to_string(v->type == PSV_ARRAY ? v->items[i] : v->props[i].value);
++            len += wcslen(s) + 2 + (v->type == PSV_OBJ ? wcslen(v->props[i].name) + 1 : 0);
++            free(s);
++        }
++        r = malloc(len * sizeof(WCHAR));
++        if (!r) ExitProcess(1);
++        n = 0;
++        if (v->type == PSV_OBJ) { r[n++] = '@'; r[n++] = '{'; }
++        for (i = 0; i < v->count; i++)
++        {
++            WCHAR *s = ps_to_string(v->type == PSV_ARRAY ? v->items[i] : v->props[i].value);
++            if (i) { if (v->type == PSV_OBJ) r[n++] = ';'; r[n++] = ' '; }
++            if (v->type == PSV_OBJ)
++            {
++                wcscpy(r + n, v->props[i].name); n += wcslen(v->props[i].name); r[n++] = '=';
++            }
++            wcscpy(r + n, s); n += wcslen(s);
++            free(s);
++        }
++        if (v->type == PSV_OBJ) r[n++] = '}';
++        r[n] = 0;
++        return r;
++    }
++    return ps_strndup(L"", 0);
++}
++
++static BOOL ps_parse_int(const WCHAR *s, LONGLONG *out)
++{
++    WCHAR *end;
++    while (iswspace(*s)) s++;
++    if (!*s) return FALSE;
++    *out = _wcstoi64(s, &end, 10);
++    while (iswspace(*end)) end++;
++    return !*end;
++}
++
++static LONGLONG ps_to_int(const struct ps_value *v)
++{
++    LONGLONG i = 0;
++    if (v->type == PSV_INT || v->type == PSV_BOOL) return v->i;
++    if (v->type == PSV_STR) ps_parse_int(v->s, &i);
++    return i;
++}
++
++/* ---- host output: PowerShell writes text in [Console]::OutputEncoding, lines end in CRLF ------------------- */
++
++static void ps_write(DWORD std, const WCHAR *s)
++{
++    HANDLE h = GetStdHandle(std);
++    DWORD mode, written, len = wcslen(s);
++    UINT cp;
++    char *buf;
++    int n;
++
++    fflush(stdout);  /* try_run_pipeline() writes through the CRT */
++    if (!len || !h || h == INVALID_HANDLE_VALUE) return;
++    if (GetConsoleMode(h, &mode)) { WriteConsoleW(h, s, len, &written, NULL); return; }
++    cp = ps_out_cp ? ps_out_cp : GetConsoleOutputCP();
++    if (!cp) cp = GetOEMCP();
++    n = WideCharToMultiByte(cp, 0, s, len, NULL, 0, NULL, NULL);
++    if (n <= 0 || !(buf = malloc(n))) return;
++    WideCharToMultiByte(cp, 0, s, len, buf, n, NULL, NULL);
++    WriteFile(h, buf, n, &written, NULL);
++    free(buf);
++}
++
++static void ps_write_line(DWORD std, const WCHAR *s)
++{
++    ps_write(std, s);
++    ps_write(std, L"\r\n");
++}
++
++static void ps_error(struct ps_ctx *c, const WCHAR *fmt, ...)
++{
++    WCHAR msg[1024];
++    va_list args;
++
++    va_start(args, fmt);
++    vswprintf(msg, ARRAY_SIZE(msg), fmt, args);
++    va_end(args);
++    c->ok = FALSE;
++    WARN("neutron-ps: error: %s\n", debugstr_w(msg));
++    ps_write_line(STD_ERROR_HANDLE, msg);
++}
++
++static void ps_unsupported(struct ps_ctx *c, const WCHAR *what, const WCHAR *detail)
++{
++    if (c->unsupported) return;
++    c->unsupported = TRUE;
++    swprintf(c->why, ARRAY_SIZE(c->why), L"%s%s%.120s%s", what, detail ? L" '" : L"", detail ? detail : L"",
++             detail ? L"'" : L"");
++}
++
++static struct ps_value *ps_wmi_member(struct ps_value *v, const WCHAR *name, BOOL *found);
++
++static void ps_print_value(struct ps_value *v)
++{
++    static const WCHAR *wmi_props[] = { L"Name", L"Caption", L"Description" };
++    WCHAR buf[600], *s;
++    unsigned i, width = 0;
++
++    switch (v->type)
++    {
++    case PSV_NULL: return;
++    case PSV_ARRAY: for (i = 0; i < v->count; i++) ps_print_value(v->items[i]); return;
++    case PSV_WMI:
++        /* the same list try_run_pipeline() prints when no Select-Object is given */
++        for (i = 0; i < ARRAY_SIZE(wmi_props); i++)
++        {
++            BOOL found;
++            s = ps_to_string(ps_wmi_member(v, wmi_props[i], &found));
++            swprintf(buf, ARRAY_SIZE(buf), L"%-24s : %.500s", wmi_props[i], s);
++            ps_write_line(STD_OUTPUT_HANDLE, buf);
++            free(s);
++        }
++        ps_write_line(STD_OUTPUT_HANDLE, L"");
++        return;
++    case PSV_OBJ:
++        /* Format-List */
++        for (i = 0; i < v->count; i++) if (wcslen(v->props[i].name) > width) width = wcslen(v->props[i].name);
++        ps_write_line(STD_OUTPUT_HANDLE, L"");
++        for (i = 0; i < v->count; i++)
++        {
++            s = ps_to_string(v->props[i].value);
++            swprintf(buf, ARRAY_SIZE(buf), L"%-*s : %.500s", (int)width, v->props[i].name, s);
++            ps_write_line(STD_OUTPUT_HANDLE, buf);
++            free(s);
++        }
++        ps_write_line(STD_OUTPUT_HANDLE, L"");
++        return;
++    default:
++        s = ps_to_string(v);
++        ps_write_line(STD_OUTPUT_HANDLE, s);
++        free(s);
++        return;
++    }
++}
++
++/* ---- WMI ------------------------------------------------------------------------------------------------ */
++
++static IWbemServices *ps_wmi_services(const WCHAR *ns)
++{
++    static struct { WCHAR ns[64]; IWbemServices *services; } cache[4];
++    static IWbemLocator *locator;
++    static BOOL com_init;
++    IWbemServices *services = NULL;
++    unsigned i;
++    BSTR bns;
++
++    for (i = 0; i < ARRAY_SIZE(cache); i++)
++        if (cache[i].services && !wcsicmp(cache[i].ns, ns)) return cache[i].services;
++    if (!com_init)
++    {
++        if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return NULL;
++        com_init = TRUE;
++    }
++    if (!locator && FAILED(CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator,
++                                            (void **)&locator)))
++        return NULL;
++    bns = SysAllocString(ns);
++    if (FAILED(IWbemLocator_ConnectServer(locator, bns, NULL, NULL, NULL, 0, NULL, NULL, &services))) services = NULL;
++    SysFreeString(bns);
++    for (i = 0; services && i < ARRAY_SIZE(cache); i++)
++        if (!cache[i].services)
++        {
++            lstrcpynW(cache[i].ns, ns, ARRAY_SIZE(cache[i].ns));
++            cache[i].services = services;
++            break;
++        }
++    return services;
++}
++
++static struct ps_value *ps_from_variant(VARIANT *var, CIMTYPE type)
++{
++    struct ps_value *v;
++    VARIANT copy;
++    LONGLONG i;
++
++    switch (V_VT(var))
++    {
++    case VT_NULL: case VT_EMPTY: return &ps_null_value;
++    case VT_BOOL: return ps_bool(V_BOOL(var) != VARIANT_FALSE);
++    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_I4: case VT_UI4: case VT_INT: case VT_UINT:
++    case VT_I8: case VT_UI8:
++        VariantInit(&copy);
++        if (SUCCEEDED(VariantChangeType(&copy, var, 0, VT_I8))) return ps_int(V_I8(&copy));
++        break;
++    case VT_BSTR:
++        /* WMI hands 64-bit integers over as strings; PowerShell turns them into numbers */
++        if ((type == CIM_UINT64 || type == CIM_SINT64) && V_BSTR(var) && ps_parse_int(V_BSTR(var), &i)) return ps_int(i);
++        return ps_str(V_BSTR(var) ? V_BSTR(var) : L"");
++    default: break;
++    }
++    VariantInit(&copy);
++    v = &ps_null_value;
++    if (SUCCEEDED(VariantChangeType(&copy, var, 0, VT_BSTR)) && V_BSTR(&copy)) v = ps_str(V_BSTR(&copy));
++    VariantClear(&copy);
++    return v;
++}
++
++/* PowerShell's alias properties for CIM/WMI classes (types.ps1xml). */
++static const WCHAR *ps_wmi_alias(const WCHAR *cls, const WCHAR *name)
++{
++    static const struct { const WCHAR *cls, *alias, *prop; } aliases[] =
++    {
++        { L"Win32_Process", L"Path", L"ExecutablePath" },
++        { L"Win32_Process", L"ProcessName", L"Name" },
++        { L"Win32_Process", L"Handles", L"HandleCount" },
++        { L"Win32_Process", L"VM", L"VirtualSize" },
++        { L"Win32_Process", L"WS", L"WorkingSetSize" },
++    };
++    unsigned i;
++    for (i = 0; i < ARRAY_SIZE(aliases); i++)
++        if (!wcsicmp(cls, aliases[i].cls) && !wcsicmp(name, aliases[i].alias)) return aliases[i].prop;
++    return name;
++}
++
++static struct ps_value *ps_wmi_member(struct ps_value *v, const WCHAR *name, BOOL *found)
++{
++    struct ps_value *r;
++    CIMTYPE type = 0;
++    VARIANT var;
++
++    VariantInit(&var);
++    *found = SUCCEEDED(IWbemClassObject_Get(v->wmi, ps_wmi_alias(v->s, name), 0, &var, &type, NULL));
++    if (!*found) return &ps_null_value;
++    r = ps_from_variant(&var, type);
++    VariantClear(&var);
++    return r;
++}
++
++static void ps_get_cim(struct ps_ctx *c, const WCHAR *cls, const WCHAR *ns_in, const WCHAR *filter,
++                       const WCHAR *query, struct ps_value *out)
++{
++    IEnumWbemClassObject *enumerator = NULL;
++    IWbemServices *services;
++    WCHAR ns[64], *text;
++    BSTR lang, wql;
++    HRESULT hr;
++    size_t len;
++    unsigned i;
++
++    lstrcpynW(ns, ns_in ? ns_in : L"root\\cimv2", ARRAY_SIZE(ns));
++    for (i = 0; ns[i]; i++) if (ns[i] == '/') ns[i] = '\\';
++    if (!(services = ps_wmi_services(ns)))
++    {
++        ps_error(c, L"Get-CimInstance : Invalid namespace \"%s\"", ns);
++        return;
++    }
++    if (query) text = ps_strndup(query, wcslen(query));
++    else
++    {
++        len = wcslen(cls) + (filter ? wcslen(filter) : 0) + 32;
++        text = malloc(len * sizeof(WCHAR));
++        if (!text) ExitProcess(1);
++        if (filter) swprintf(text, len, L"SELECT * FROM %s WHERE %s", cls, filter);
++        else swprintf(text, len, L"SELECT * FROM %s", cls);
++    }
++    lang = SysAllocString(L"WQL");
++    wql = SysAllocString(text);
++    hr = IWbemServices_ExecQuery(services, lang, wql, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL,
++                                 &enumerator);
++    SysFreeString(lang);
++    SysFreeString(wql);
++    if (FAILED(hr))
++    {
++        ps_error(c, L"Get-CimInstance : Invalid class \"%s\" (%#lx)", query ? query : cls, hr);
++        free(text);
++        return;
++    }
++    for (;;)
++    {
++        IWbemClassObject *obj = NULL;
++        struct ps_value *v;
++        ULONG returned = 0;
++        VARIANT var;
++
++        hr = IEnumWbemClassObject_Next(enumerator, WBEM_INFINITE, 1, &obj, &returned);
++        if (FAILED(hr) || !returned) break;
++        v = ps_new(PSV_WMI);
++        v->wmi = obj;
++        VariantInit(&var);
++        if (SUCCEEDED(IWbemClassObject_Get(obj, L"__CLASS", 0, &var, NULL, NULL)) && V_VT(&var) == VT_BSTR)
++            v->s = ps_strndup(V_BSTR(&var), wcslen(V_BSTR(&var)));
++        else v->s = ps_strndup(cls ? cls : L"", cls ? wcslen(cls) : 0);
++        VariantClear(&var);
++        ps_array_add(out, v);
++    }
++    IEnumWbemClassObject_Release(enumerator);
++    free(text);
++}
++
++/* ---- members and methods -------------------------------------------------------------------------------- */
++
++static struct ps_value *ps_member(struct ps_value *v, const WCHAR *name, BOOL *found)
++{
++    struct ps_value *r;
++    unsigned i;
++
++    *found = TRUE;
++    switch (v->type)
++    {
++    case PSV_NULL:
++        if (!wcsicmp(name, L"Count") || !wcsicmp(name, L"Length")) return ps_int(0);
++        break;
++    case PSV_ARRAY:
++        if (!wcsicmp(name, L"Count") || !wcsicmp(name, L"Length")) return ps_int(v->count);
++        /* member enumeration */
++        r = ps_new(PSV_ARRAY);
++        for (i = 0; i < v->count; i++)
++        {
++            BOOL f;
++            ps_emit(r, ps_member(v->items[i], name, &f));
++        }
++        return ps_collapse(r);
++    case PSV_STR:
++        if (!wcsicmp(name, L"Length")) return ps_int(wcslen(v->s));
++        break;
++    case PSV_WMI:
++        r = ps_wmi_member(v, name, found);
++        if (*found) return r;
++        break;
++    case PSV_OBJ:
++        for (i = 0; i < v->count; i++) if (!wcsicmp(v->props[i].name, name)) return v->props[i].value;
++        break;
++    case PSV_ENC:
++        if (!wcsicmp(name, L"CodePage")) return ps_int(v->i);
++        if (!wcsicmp(name, L"WebName")) return ps_str(v->i == CP_UTF8 ? L"utf-8" : v->i == 1200 ? L"utf-16" : L"us-ascii");
++        break;
++    default:
++        break;
++    }
++    if (!wcsicmp(name, L"Count") || !wcsicmp(name, L"Length")) return ps_int(1);
++    *found = FALSE;
++    return &ps_null_value;
++}
++
++static const WCHAR *ps_methods[] =
++{
++    L"StartsWith", L"EndsWith", L"Contains", L"ToLower", L"ToUpper", L"ToLowerInvariant", L"ToUpperInvariant",
++    L"Trim", L"ToString", L"Equals",
++};
++
++static BOOL ps_known_method(const WCHAR *name)
++{
++    unsigned i;
++    for (i = 0; i < ARRAY_SIZE(ps_methods); i++) if (!wcsicmp(name, ps_methods[i])) return TRUE;
++    return FALSE;
++}
++
++/* String.StartsWith(s) etc.: case-sensitive unless a StringComparison ending in IgnoreCase is given. */
++static struct ps_value *ps_call_method(struct ps_ctx *c, struct ps_value *v, const WCHAR *name,
++                                       struct ps_value **args, unsigned nargs)
++{
++    WCHAR *s, *a = NULL, *cmp = NULL;
++    BOOL icase = FALSE, r = FALSE;
++    size_t ls, la;
++    unsigned i;
++
++    if (v->type == PSV_NULL)
++    {
++        ps_error(c, L"You cannot call a method on a null-valued expression.");
++        return &ps_null_value;
++    }
++    if (!wcsicmp(name, L"ToString") && !nargs) return ps_str(ps_to_string(v));
++    if (v->type != PSV_STR)
++    {
++        ps_unsupported(c, L"method on a non-string value", name);
++        return &ps_null_value;
++    }
++    s = v->s;
++    if (!wcsicmp(name, L"ToLower") || !wcsicmp(name, L"ToLowerInvariant") || !wcsicmp(name, L"ToUpper")
++        || !wcsicmp(name, L"ToUpperInvariant") || !wcsicmp(name, L"Trim"))
++    {
++        struct ps_value *out;
++        WCHAR *t = ps_strndup(s, wcslen(s));
++        if (nargs) { ps_unsupported(c, L"method arguments", name); return &ps_null_value; }
++        if (!wcsicmp(name, L"Trim"))
++        {
++            WCHAR *b = t;
++            while (iswspace(*b)) b++;
++            out = ps_str(b);
++            free(t);
++            ls = wcslen(out->s);
++            while (ls && iswspace(out->s[ls - 1])) out->s[--ls] = 0;
++            return out;
++        }
++        for (i = 0; t[i]; i++) t[i] = (name[2] == 'L' || name[2] == 'l') ? towlower(t[i]) : towupper(t[i]);
++        out = ps_new(PSV_STR);
++        out->s = t;
++        return out;
++    }
++    if (nargs < 1 || nargs > 2)
++    {
++        ps_unsupported(c, L"method argument count", name);
++        return &ps_null_value;
++    }
++    a = ps_to_string(args[0]);
++    if (nargs == 2)
++    {
++        cmp = ps_to_string(args[1]);
++        la = wcslen(cmp);
++        icase = la >= 10 && !wcsicmp(cmp + la - 10, L"IgnoreCase");
++        free(cmp);
++    }
++    ls = wcslen(s);
++    la = wcslen(a);
++    if (!wcsicmp(name, L"StartsWith")) r = la <= ls && !(icase ? wcsnicmp(s, a, la) : wcsncmp(s, a, la));
++    else if (!wcsicmp(name, L"EndsWith")) r = la <= ls && !(icase ? wcsicmp(s + ls - la, a) : wcscmp(s + ls - la, a));
++    else if (!wcsicmp(name, L"Equals")) r = !(icase ? wcsicmp(s, a) : wcscmp(s, a));
++    else if (!wcsicmp(name, L"Contains"))
++    {
++        if (nargs == 2) { free(a); ps_unsupported(c, L"method arguments", name); return &ps_null_value; }
++        r = wcsstr(s, a) != NULL;
++    }
++    else { free(a); ps_unsupported(c, L"method", name); return &ps_null_value; }
++    free(a);
++    return ps_bool(r);
++}
++
++/* ---- .NET statics ----------------------------------------------------------------------------------------- */
++
++static const WCHAR *ps_type_short(const WCHAR *type)
++{
++    return !wcsnicmp(type, L"System.", 7) ? type + 7 : type;
++}
++
++static BOOL ps_static_known(const WCHAR *type, const WCHAR *member)
++{
++    static const WCHAR *cmp[] = { L"CurrentCulture", L"CurrentCultureIgnoreCase", L"InvariantCulture",
++                                  L"InvariantCultureIgnoreCase", L"Ordinal", L"OrdinalIgnoreCase" };
++    unsigned i;
++    type = ps_type_short(type);
++    if (!wcsicmp(type, L"Text.Encoding"))
++        return !wcsicmp(member, L"UTF8") || !wcsicmp(member, L"Unicode") || !wcsicmp(member, L"ASCII")
++               || !wcsicmp(member, L"Default");
++    if (!wcsicmp(type, L"Console")) return !wcsicmp(member, L"OutputEncoding") || !wcsicmp(member, L"InputEncoding");
++    if (!wcsicmp(type, L"Windows.Forms.SystemInformation")) return !wcsicmp(member, L"TerminalServerSession");
++    if (!wcsicmp(type, L"StringComparison"))
++        for (i = 0; i < ARRAY_SIZE(cmp); i++) if (!wcsicmp(member, cmp[i])) return TRUE;
++    return FALSE;
++}
++
++static struct ps_value *ps_enc(UINT cp) { struct ps_value *v = ps_new(PSV_ENC); v->i = cp; return v; }
++
++static struct ps_value *ps_static_get(struct ps_ctx *c, const WCHAR *type, const WCHAR *member)
++{
++    UINT cp;
++    type = ps_type_short(type);
++    if (!wcsicmp(type, L"Text.Encoding"))
++        return ps_enc(!wcsicmp(member, L"UTF8") ? CP_UTF8 : !wcsicmp(member, L"Unicode") ? 1200
++                      : !wcsicmp(member, L"ASCII") ? 20127 : GetACP());
++    if (!wcsicmp(type, L"Console"))
++    {
++        if (!wcsicmp(member, L"OutputEncoding")) cp = ps_out_cp ? ps_out_cp : GetConsoleOutputCP();
++        else cp = ps_in_cp ? ps_in_cp : GetConsoleCP();
++        return ps_enc(cp ? cp : GetOEMCP());
++    }
++    if (!wcsicmp(type, L"Windows.Forms.SystemInformation"))
++    {
++        if (!ps_forms_loaded)
++        {
++            ps_error(c, L"Unable to find type [System.Windows.Forms.SystemInformation].");
++            return &ps_null_value;
++        }
++        return ps_bool(GetSystemMetrics(SM_REMOTESESSION) != 0);
++    }
++    if (!wcsicmp(type, L"StringComparison")) return ps_str(member);
++    return &ps_null_value;
++}
++
++static void ps_static_set(struct ps_ctx *c, const WCHAR *type, const WCHAR *member, struct ps_value *v)
++{
++    UINT cp = v->type == PSV_ENC ? v->i : 0;
++    if (!cp)
++    {
++        ps_error(c, L"Exception setting \"%s\": the value is not an encoding.", member);
++        return;
++    }
++    if (!wcsicmp(member, L"OutputEncoding")) ps_out_cp = cp;
++    else ps_in_cp = cp;
++}
++
++/* ---- variables ---------------------------------------------------------------------------------------------- */
++
++static struct ps_value *ps_var_get(struct ps_ctx *c, const WCHAR *name)
++{
++    WCHAR buf[4096];
++    unsigned i;
++    DWORD n;
++
++    if (!wcscmp(name, L"_")) return c->dollar_under ? c->dollar_under : &ps_null_value;
++    if (!wcsicmp(name, L"true")) return ps_bool(TRUE);
++    if (!wcsicmp(name, L"false")) return ps_bool(FALSE);
++    if (!wcsicmp(name, L"null")) return &ps_null_value;
++    if (!wcsicmp(name, L"LASTEXITCODE")) return ps_int(ps_last_exit_code);
++    if (!wcsnicmp(name, L"env:", 4))
++    {
++        n = GetEnvironmentVariableW(name + 4, buf, ARRAY_SIZE(buf));
++        return n && n < ARRAY_SIZE(buf) ? ps_str(buf) : &ps_null_value;
++    }
++    for (i = 0; i < ps_var_count; i++) if (!wcsicmp(ps_vars[i].name, name)) return ps_vars[i].value;
++    return &ps_null_value;
++}
++
++static void ps_var_set(struct ps_ctx *c, const WCHAR *name, struct ps_value *v)
++{
++    unsigned i;
++    for (i = 0; i < ps_var_count; i++)
++        if (!wcsicmp(ps_vars[i].name, name)) { ps_vars[i].value = v; return; }
++    if (ps_var_count == ARRAY_SIZE(ps_vars)) { ps_unsupported(c, L"too many variables", name); return; }
++    ps_vars[ps_var_count].name = ps_strndup(name, wcslen(name));
++    ps_vars[ps_var_count++].value = v;
++}
++
++/* ---- lexing helpers ---------------------------------------------------------------------------------------- */
++
++static void ps_skip_spaces(struct ps_ctx *c)
++{
++    for (;;)
++    {
++        if (*c->p == ' ' || *c->p == '\t') c->p++;
++        else if (*c->p == '`' && (c->p[1] == '\r' || c->p[1] == '\n'))
++        {
++            c->p++;
++            if (*c->p == '\r') c->p++;
++            if (*c->p == '\n') c->p++;
++        }
++        else break;
++    }
++}
++
++static void ps_skip_ws(struct ps_ctx *c)  /* spaces, newlines and comments */
++{
++    for (;;)
++    {
++        ps_skip_spaces(c);
++        if (*c->p == '\r' || *c->p == '\n') c->p++;
++        else if (*c->p == '#') { while (*c->p && *c->p != '\n') c->p++; }
++        else break;
++    }
++}
++
++static BOOL ps_is_word_end(WCHAR ch)
++{
++    return !ch || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == ')'
++           || ch == '}' || ch == '(' || ch == '{';
++}
++
++static BOOL ps_keyword(struct ps_ctx *c, const WCHAR *word)
++{
++    size_t n = wcslen(word);
++    return !wcsnicmp(c->p, word, n) && ps_is_word_end(c->p[n]);
++}
++
++static BOOL ps_at_terminator(struct ps_ctx *c)
++{
++    WCHAR ch = *c->p;
++    return !ch || ch == ';' || ch == '\r' || ch == '\n' || ch == '}' || ch == ')' || ch == '|' || ch == '#';
++}
++
++/* "-gt" style operator at the current position, if any. */
++static BOOL ps_operator(struct ps_ctx *c, const WCHAR *op)
++{
++    size_t n = wcslen(op);
++    WCHAR ch;
++    if (*c->p != '-' || wcsnicmp(c->p + 1, op, n)) return FALSE;
++    ch = c->p[1 + n];
++    return !(iswalnum(ch) || ch == '_' || ch == '-');
++}
++
++static WCHAR *ps_read_name(struct ps_ctx *c)  /* identifier: letters, digits, _ */
++{
++    const WCHAR *s = c->p;
++    while (iswalnum(*c->p) || *c->p == '_') c->p++;
++    return ps_strndup(s, c->p - s);
++}
++
++static struct ps_value *ps_parse_string(struct ps_ctx *c);
++static struct ps_value *ps_parse_pipeline(struct ps_ctx *c, struct ps_value *out);
++static void ps_parse_statements(struct ps_ctx *c, struct ps_value *out);
++static struct ps_value *ps_parse_expression(struct ps_ctx *c);
++
++static struct ps_value *ps_parse_variable(struct ps_ctx *c)
++{
++    const WCHAR *s;
++    WCHAR *name;
++    struct ps_value *v;
++
++    c->p++;  /* $ */
++    if (*c->p == '{' || *c->p == '(') { ps_unsupported(c, L"variable syntax", NULL); return &ps_null_value; }
++    s = c->p;
++    if (*c->p == '_' && !(iswalnum(c->p[1]) || c->p[1] == '_')) c->p++;
++    else
++    {
++        while (iswalnum(*c->p) || *c->p == '_') c->p++;
++        if (c->p - s == 3 && !wcsnicmp(s, L"env", 3) && *c->p == ':')
++        {
++            c->p++;
++            while (iswalnum(*c->p) || *c->p == '_') c->p++;
++        }
++    }
++    if (c->p == s) { ps_unsupported(c, L"variable syntax", NULL); return &ps_null_value; }
++    name = ps_strndup(s, c->p - s);
++    v = c->exec ? ps_var_get(c, name) : &ps_null_value;
++    free(name);
++    return v;
++}
++
++static struct ps_value *ps_parse_string(struct ps_ctx *c)
++{
++    WCHAR quote = *c->p++, *buf;
++    size_t len = 0, cap = 64;
++    struct ps_value *v;
++
++    buf = malloc(cap * sizeof(WCHAR));
++    for (;;)
++    {
++        WCHAR ch = *c->p;
++        if (len + 8 >= cap) { cap *= 2; buf = realloc(buf, cap * sizeof(WCHAR)); }
++        if (!buf) ExitProcess(1);
++        if (!ch) { free(buf); ps_unsupported(c, L"unterminated string", NULL); return &ps_null_value; }
++        if (ch == quote)
++        {
++            if (c->p[1] == quote) { buf[len++] = quote; c->p += 2; continue; }
++            c->p++;
++            break;
++        }
++        if (quote == '"' && ch == '`' && c->p[1])
++        {
++            WCHAR e = c->p[1];
++            c->p += 2;
++            buf[len++] = e == 'n' ? '\n' : e == 'r' ? '\r' : e == 't' ? '\t' : e == '0' ? 0 : e;
++            if (!e) break;
++            continue;
++        }
++        if (quote == '"' && ch == '$' && (iswalpha(c->p[1]) || c->p[1] == '_' || c->p[1] == '{' || c->p[1] == '('))
++        {
++            struct ps_value *var;
++            WCHAR *s;
++            if (c->p[1] == '{' || c->p[1] == '(')
++            {
++                free(buf);
++                ps_unsupported(c, L"expression inside a double-quoted string", NULL);
++                return &ps_null_value;
++            }
++            var = ps_parse_variable(c);
++            s = ps_to_string(var);
++            if (len + wcslen(s) + 8 >= cap) { cap = len + wcslen(s) + 64; buf = realloc(buf, cap * sizeof(WCHAR)); }
++            if (!buf) ExitProcess(1);
++            wcscpy(buf + len, s);
++            len += wcslen(s);
++            free(s);
++            continue;
++        }
++        buf[len++] = ch;
++        c->p++;
++    }
++    buf[len] = 0;
++    v = ps_new(PSV_STR);
++    v->s = buf;
++    return v;
++}
++
++static struct ps_value *ps_parse_number(struct ps_ctx *c)
++{
++    LONGLONG n = 0;
++    BOOL neg = FALSE;
++    if (*c->p == '-') { neg = TRUE; c->p++; }
++    while (iswdigit(*c->p)) n = n * 10 + (*c->p++ - '0');
++    return ps_int(neg ? -n : n);
++}
++
++/* { ... } : syntax-checked now, run later by the cmdlet that takes it. */
++static struct ps_value *ps_parse_block(struct ps_ctx *c)
++{
++    struct ps_value *v = ps_new(PSV_BLOCK), *dummy = ps_new(PSV_ARRAY), *saved_under = c->dollar_under;
++    BOOL exec = c->exec;
++
++    c->p++;
++    v->start = c->p;
++    c->exec = FALSE;
++    c->depth++;
++    ps_parse_statements(c, dummy);
++    c->depth--;
++    c->exec = exec;
++    c->dollar_under = saved_under;
++    if (c->unsupported) return &ps_null_value;
++    if (*c->p != '}') { ps_unsupported(c, L"unterminated script block", NULL); return &ps_null_value; }
++    v->end = c->p++;
++    return v;
++}
++
++static void ps_run_block(struct ps_ctx *c, struct ps_value *block, struct ps_value *under, struct ps_value *out)
++{
++    const WCHAR *saved_p = c->p;
++    struct ps_value *saved_under = c->dollar_under;
++
++    c->p = block->start;
++    c->dollar_under = under;
++    c->depth++;
++    ps_parse_statements(c, out);
++    c->depth--;
++    c->dollar_under = saved_under;
++    c->p = saved_p;
++}
++
++/* [Type]::Member */
++static BOOL ps_parse_static_ref(struct ps_ctx *c, WCHAR **type, WCHAR **member)
++{
++    const WCHAR *s;
++
++    c->p++;  /* [ */
++    s = c->p;
++    while (iswalnum(*c->p) || *c->p == '.' || *c->p == '_') c->p++;
++    if (*c->p != ']' || c->p == s) { ps_unsupported(c, L"type expression", NULL); return FALSE; }
++    *type = ps_strndup(s, c->p - s);
++    c->p++;
++    if (c->p[0] != ':' || c->p[1] != ':') { ps_unsupported(c, L"type cast", *type); return FALSE; }
++    c->p += 2;
++    *member = ps_read_name(c);
++    if (!**member || !ps_static_known(*type, *member))
++    {
++        ps_unsupported(c, L".NET member", *member);
++        return FALSE;
++    }
++    if (*c->p == '(') { ps_unsupported(c, L".NET method call", *member); return FALSE; }
++    return TRUE;
++}
++
++static struct ps_value *ps_parse_postfix(struct ps_ctx *c, struct ps_value *v)
++{
++    for (;;)
++    {
++        if (c->unsupported) return &ps_null_value;
++        if (*c->p == '.' && (iswalpha(c->p[1]) || c->p[1] == '_'))
++        {
++            WCHAR *name;
++            c->p++;
++            name = ps_read_name(c);
++            if (*c->p == '(')
++            {
++                struct ps_value *args[4];
++                unsigned nargs = 0;
++
++                if (!ps_known_method(name)) { ps_unsupported(c, L"method", name); return &ps_null_value; }
++                c->p++;
++                ps_skip_ws(c);
++                while (*c->p != ')')
++                {
++                    if (nargs == ARRAY_SIZE(args)) { ps_unsupported(c, L"method argument count", name); return &ps_null_value; }
++                    args[nargs++] = ps_parse_expression(c);
++                    if (c->unsupported) return &ps_null_value;
++                    ps_skip_ws(c);
++                    if (*c->p == ',') { c->p++; ps_skip_ws(c); continue; }
++                    if (*c->p != ')') { ps_unsupported(c, L"method call syntax", name); return &ps_null_value; }
++                }
++                c->p++;
++                if (c->exec) v = ps_call_method(c, v, name, args, nargs);
++            }
++            else if (c->exec)
++            {
++                BOOL found;
++                v = ps_member(v, name, &found);
++            }
++            free(name);
++        }
++        else if (*c->p == '[')
++        {
++            struct ps_value *index;
++            c->p++;
++            index = ps_parse_expression(c);
++            ps_skip_ws(c);
++            if (*c->p != ']') { ps_unsupported(c, L"index syntax", NULL); return &ps_null_value; }
++            c->p++;
++            if (c->exec)
++            {
++                LONGLONG i = ps_to_int(index);
++                if (v->type == PSV_ARRAY)
++                {
++                    if (i < 0) i += v->count;
++                    v = i >= 0 && i < v->count ? v->items[i] : &ps_null_value;
++                }
++                else if (v->type == PSV_STR)
++                {
++                    WCHAR ch[2] = { 0 };
++                    if (i < 0) i += wcslen(v->s);
++                    if (i >= 0 && i < wcslen(v->s)) { ch[0] = v->s[i]; v = ps_str(ch); }
++                    else v = &ps_null_value;
++                }
++                else if (i != 0 && i != -1) v = &ps_null_value;
++            }
++        }
++        else return v;
++    }
++}
++
++static struct ps_value *ps_parse_paren(struct ps_ctx *c, BOOL array_subexpression)
++{
++    struct ps_value *out = ps_new(PSV_ARRAY);
++    BOOL subexpression = *c->p == '$' || *c->p == '@';
++
++    c->p += subexpression ? 2 : 1;
++    c->depth++;
++    if (subexpression) ps_parse_statements(c, out);
++    else
++    {
++        ps_skip_ws(c);
++        ps_parse_pipeline(c, out);
++        ps_skip_ws(c);
++    }
++    c->depth--;
++    if (c->unsupported) return &ps_null_value;
++    if (*c->p != ')') { ps_unsupported(c, L"missing ')'", NULL); return &ps_null_value; }
++    c->p++;
++    return array_subexpression ? out : ps_collapse(out);
++}
++
++static struct ps_value *ps_parse_primary(struct ps_ctx *c)
++{
++    WCHAR *type, *member;
++    struct ps_value *v;
++
++    switch (*c->p)
++    {
++    case '\'': case '"': v = ps_parse_string(c); break;
++    case '$':
++        if (c->p[1] == '(') v = ps_parse_paren(c, FALSE);
++        else v = ps_parse_variable(c);
++        break;
++    case '@':
++        if (c->p[1] != '(') { ps_unsupported(c, L"hashtable or splatting", NULL); return &ps_null_value; }
++        v = ps_parse_paren(c, TRUE);
++        break;
++    case '(': v = ps_parse_paren(c, FALSE); break;
++    case '[':
++        if (!ps_parse_static_ref(c, &type, &member)) return &ps_null_value;
++        v = c->exec ? ps_static_get(c, type, member) : &ps_null_value;
++        break;
++    case '{': v = ps_parse_block(c); break;
++    default:
++        if (iswdigit(*c->p)) { v = ps_parse_number(c); break; }
++        ps_unsupported(c, L"expression", NULL);
++        return &ps_null_value;
++    }
++    return ps_parse_postfix(c, v);
++}
++
++static struct ps_value *ps_parse_unary(struct ps_ctx *c)
++{
++    struct ps_value *v;
++    ps_skip_spaces(c);
++    if (ps_operator(c, L"not") || *c->p == '!')
++    {
++        c->p += *c->p == '!' ? 1 : 4;
++        ps_skip_spaces(c);
++        v = ps_parse_unary(c);
++        return c->exec ? ps_bool(!ps_truthy(v)) : v;
++    }
++    if (*c->p == '-' && iswdigit(c->p[1])) return ps_parse_postfix(c, ps_parse_number(c));
++    if (*c->p == '-' && (c->p[1] == '(' || c->p[1] == '$'))
++    {
++        c->p++;
++        v = ps_parse_unary(c);
++        return c->exec ? ps_int(-ps_to_int(v)) : v;
++    }
++    return ps_parse_primary(c);
++}
++
++static struct ps_value *ps_parse_additive(struct ps_ctx *c)
++{
++    struct ps_value *l = ps_parse_unary(c), *r;
++    for (;;)
++    {
++        WCHAR op;
++        if (c->unsupported) return l;
++        ps_skip_spaces(c);
++        op = *c->p;
++        if (op != '+' && !(op == '-' && !iswalpha(c->p[1]))) return l;
++        c->p++;
++        ps_skip_spaces(c);
++        r = ps_parse_unary(c);
++        if (!c->exec) continue;
++        if (op == '+' && l->type == PSV_STR)
++        {
++            WCHAR *b = ps_to_string(r);
++            struct ps_value *s = ps_new(PSV_STR);
++            s->s = malloc((wcslen(l->s) + wcslen(b) + 1) * sizeof(WCHAR));
++            if (!s->s) ExitProcess(1);
++            wcscpy(s->s, l->s);
++            wcscat(s->s, b);
++            free(b);
++            l = s;
++        }
++        else if ((l->type == PSV_INT || l->type == PSV_NULL || l->type == PSV_BOOL) && r->type != PSV_ARRAY)
++            l = ps_int(op == '+' ? ps_to_int(l) + ps_to_int(r) : ps_to_int(l) - ps_to_int(r));
++        else ps_unsupported(c, L"arithmetic on these types", NULL);
++    }
++}
++
++static BOOL ps_like(const WCHAR *s, const WCHAR *pat, BOOL icase)
++{
++    for (; *pat; pat++, s++)
++    {
++        if (*pat == '*')
++        {
++            for (; *s; s++) if (ps_like(s, pat + 1, icase)) return TRUE;
++            return ps_like(s, pat + 1, icase);
++        }
++        if (!*s) return FALSE;
++        if (*pat != '?' && (icase ? towlower(*pat) != towlower(*s) : *pat != *s)) return FALSE;
++    }
++    return !*s;
++}
++
++enum ps_cmp { CMP_EQ, CMP_NE, CMP_GT, CMP_GE, CMP_LT, CMP_LE, CMP_LIKE, CMP_NOTLIKE };
++
++static BOOL ps_compare(const struct ps_value *l, const struct ps_value *r, enum ps_cmp op, BOOL icase)
++{
++    LONGLONG a, b;
++    int d;
++
++    if (op == CMP_LIKE || op == CMP_NOTLIKE)
++    {
++        WCHAR *ls = ps_to_string(l), *rs = ps_to_string(r);
++        BOOL m = ps_like(ls, rs, icase);
++        free(ls);
++        free(rs);
++        return op == CMP_LIKE ? m : !m;
++    }
++    if (l->type == PSV_NULL || r->type == PSV_NULL)
++    {
++        /* $null sorts before everything and equals only $null */
++        d = (l->type == PSV_NULL ? 0 : 1) - (r->type == PSV_NULL ? 0 : 1);
++    }
++    else if (l->type == PSV_INT || l->type == PSV_BOOL)
++    {
++        a = l->i;
++        if (l->type == PSV_BOOL) b = ps_truthy(r);
++        else if (r->type == PSV_STR ? !ps_parse_int(r->s, &b) : (r->type != PSV_INT && r->type != PSV_BOOL))
++        {
++            WCHAR *ls = ps_to_string(l), *rs = ps_to_string(r);
++            d = icase ? lstrcmpiW(ls, rs) : lstrcmpW(ls, rs);
++            free(ls);
++            free(rs);
++            goto done;
++        }
++        else if (r->type != PSV_STR) b = r->i;
++        d = a < b ? -1 : a > b ? 1 : 0;
++    }
++    else if (l->type == PSV_STR || l->type == PSV_ENC)
++    {
++        WCHAR *ls = ps_to_string(l), *rs = ps_to_string(r);
++        d = icase ? lstrcmpiW(ls, rs) : lstrcmpW(ls, rs);
++        free(ls);
++        free(rs);
++    }
++    else d = l == r ? 0 : 1;  /* objects: reference equality */
++done:
++    switch (op)
++    {
++    case CMP_EQ: return d == 0;
++    case CMP_NE: return d != 0;
++    case CMP_GT: return d > 0;
++    case CMP_GE: return d >= 0;
++    case CMP_LT: return d < 0;
++    case CMP_LE: return d <= 0;
++    default: return FALSE;
++    }
++}
++
++static struct ps_value *ps_parse_comparison(struct ps_ctx *c)
++{
++    static const struct { const WCHAR *name; enum ps_cmp op; } ops[] =
++    {
++        { L"eq", CMP_EQ }, { L"ne", CMP_NE }, { L"gt", CMP_GT }, { L"ge", CMP_GE }, { L"lt", CMP_LT },
++        { L"le", CMP_LE }, { L"like", CMP_LIKE }, { L"notlike", CMP_NOTLIKE },
++    };
++    struct ps_value *l = ps_parse_additive(c), *r;
++
++    for (;;)
++    {
++        unsigned i, found = ~0u;
++        size_t adv = 0;
++        BOOL icase = TRUE;
++        WCHAR op[16];
++
++        if (c->unsupported) return l;
++        ps_skip_spaces(c);
++        for (i = 0; i < ARRAY_SIZE(ops); i++)
++        {
++            if (ps_operator(c, ops[i].name)) { found = i; adv = 1 + wcslen(ops[i].name); break; }
++            swprintf(op, ARRAY_SIZE(op), L"c%s", ops[i].name);
++            if (ps_operator(c, op)) { found = i; icase = FALSE; adv = 1 + wcslen(op); break; }
++            swprintf(op, ARRAY_SIZE(op), L"i%s", ops[i].name);
++            if (ps_operator(c, op)) { found = i; adv = 1 + wcslen(op); break; }
++        }
++        if (found == ~0u)
++        {
++            if (*c->p == '-' && iswalpha(c->p[1]) && !ps_operator(c, L"and") && !ps_operator(c, L"or"))
++            {
++                WCHAR *name;
++                const WCHAR *s = c->p++;
++                name = ps_read_name(c);
++                c->p = s;
++                ps_unsupported(c, L"operator -", name);
++            }
++            return l;
++        }
++        c->p += adv;
++        ps_skip_ws(c);
++        r = ps_parse_additive(c);
++        if (!c->exec) continue;
++        if (l->type == PSV_ARRAY)
++        {
++            /* comparison on a collection filters it */
++            struct ps_value *f = ps_new(PSV_ARRAY);
++            for (i = 0; i < l->count; i++)
++                if (ps_compare(l->items[i], r, ops[found].op, icase)) ps_array_add(f, l->items[i]);
++            l = f;
++        }
++        else l = ps_bool(ps_compare(l, r, ops[found].op, icase));
++    }
++}
++
++static struct ps_value *ps_parse_expression(struct ps_ctx *c)
++{
++    struct ps_value *l, *r;
++
++    ps_skip_spaces(c);
++    l = ps_parse_comparison(c);
++    for (;;)
++    {
++        BOOL is_and, exec = c->exec, skip;
++
++        if (c->unsupported) return l;
++        ps_skip_spaces(c);
++        if (ps_operator(c, L"and")) is_and = TRUE;
++        else if (ps_operator(c, L"or")) is_and = FALSE;
++        else return l;
++        c->p += is_and ? 4 : 3;
++        ps_skip_ws(c);
++        /* short circuit: the right side is parsed, not run */
++        skip = exec && (is_and ? !ps_truthy(l) : ps_truthy(l));
++        if (skip) c->exec = FALSE;
++        r = ps_parse_comparison(c);
++        c->exec = exec;
++        if (exec) l = skip ? ps_bool(!is_and) : ps_bool(ps_truthy(r));
++    }
++}
++
++/* ---- commands ------------------------------------------------------------------------------------------------- */
++
++enum ps_cmdlet
++{
++    CMD_GET_CIM, CMD_WHERE, CMD_FOREACH, CMD_SELECT, CMD_FORMAT, CMD_OUT_STRING, CMD_OUT_NULL, CMD_CONVERT,
++    CMD_STOP_PROCESS, CMD_START_PROCESS, CMD_WRITE_OUTPUT, CMD_WRITE_HOST, CMD_ADD_TYPE, CMD_GET_PSDRIVE,
++    CMD_GET_ITEMPROPERTY, CMD_NATIVE,
++};
++
++#define PS_SWITCH 0x100
++#define PS_MAX_PARAMS 8
++
++struct ps_cmdlet_info
++{
++    const WCHAR *names;        /* name, then aliases, ';'-separated */
++    enum ps_cmdlet id;
++    const WCHAR *params[PS_MAX_PARAMS];   /* in positional order first; "*" prefix = switch */
++    unsigned positional;       /* how many leading params bind positionally (~0u: all positionals go to param 0) */
++};
++
++static const struct ps_cmdlet_info ps_cmdlets[] =
++{
++    { L"Get-CimInstance;gcim;Get-WmiObject;gwmi", CMD_GET_CIM, { L"ClassName", L"Namespace", L"Filter", L"Query", L"Class" }, 1 },
++    { L"Where-Object;where;?", CMD_WHERE, { L"FilterScript" }, 1 },
++    { L"ForEach-Object;foreach;%", CMD_FOREACH, { L"Process" }, 1 },
++    { L"Select-Object;select", CMD_SELECT, { L"Property", L"ExpandProperty", L"First", L"Last" }, 1 },
++    { L"Format-List;fl;Format-Table;ft", CMD_FORMAT, { L"Property", L"*AutoSize", L"*Wrap", L"*Force" }, 1 },
++    { L"Out-String", CMD_OUT_STRING, { L"Width", L"*Stream" }, 0 },
++    { L"Out-Null", CMD_OUT_NULL, { NULL }, 0 },
++    { L"ConvertTo-Csv;ConvertTo-Json", CMD_CONVERT, { L"*NoTypeInformation", L"*Compress", L"Depth" }, 0 },
++    { L"Stop-Process;spps;kill", CMD_STOP_PROCESS, { L"Id", L"Name", L"*Force", L"*PassThru" }, 1 },
++    { L"Start-Process;saps;start", CMD_START_PROCESS, { L"FilePath", L"ArgumentList", L"Verb", L"*Wait", L"WindowStyle",
++      L"WorkingDirectory", L"*PassThru", L"*NoNewWindow" }, 2 },
++    { L"Write-Output;echo;write", CMD_WRITE_OUTPUT, { L"InputObject", L"*NoEnumerate" }, ~0u },
++    { L"Write-Host", CMD_WRITE_HOST, { L"Object", L"*NoNewline", L"ForegroundColor", L"BackgroundColor" }, ~0u },
++    { L"Add-Type", CMD_ADD_TYPE, { L"AssemblyName" }, 0 },
++    { L"Get-PSDrive;gdr", CMD_GET_PSDRIVE, { L"Name", L"PSProvider" }, 1 },
++    { L"Get-ItemProperty;gp", CMD_GET_ITEMPROPERTY, { L"Path", L"Name", L"LiteralPath" }, 2 },
++};
++
++static const struct ps_cmdlet_info *ps_find_cmdlet(const WCHAR *name)
++{
++    unsigned i;
++    for (i = 0; i < ARRAY_SIZE(ps_cmdlets); i++)
++    {
++        const WCHAR *n = ps_cmdlets[i].names;
++        while (*n)
++        {
++            const WCHAR *e = wcschr(n, ';');
++            size_t len = e ? e - n : wcslen(n);
++            if (len == wcslen(name) && !wcsnicmp(n, name, len)) return &ps_cmdlets[i];
++            n += len + (e ? 1 : 0);
++        }
++    }
++    return NULL;
++}
++
++static const WCHAR *ps_param_name(const WCHAR *p) { return *p == '*' ? p + 1 : p; }
++
++/* PowerShell binds a parameter by any unambiguous prefix of its name. */
++static int ps_match_param(const struct ps_cmdlet_info *info, const WCHAR *name)
++{
++    int i, match = -1;
++    size_t len = wcslen(name);
++    for (i = 0; i < PS_MAX_PARAMS && info->params[i]; i++)
++        if (!wcsicmp(ps_param_name(info->params[i]), name)) return i;
++    if (info->id == CMD_START_PROCESS && !wcsicmp(name, L"Args")) return 1;
++    if (info->id == CMD_GET_CIM && !wcsicmp(name, L"Class")) return 0;
++    for (i = 0; i < PS_MAX_PARAMS && info->params[i]; i++)
++        if (!wcsnicmp(ps_param_name(info->params[i]), name, len))
++        {
++            if (match >= 0) return -2;  /* ambiguous */
++            match = i;
++        }
++    return match;
++}
++
++/* An argument in argument mode: a bareword is a string. */
++static struct ps_value *ps_parse_arg_atom(struct ps_ctx *c)
++{
++    const WCHAR *s;
++
++    switch (*c->p)
++    {
++    case '\'': case '"': case '$': case '(': case '[': case '{': case '@':
++        return ps_parse_primary(c);
++    }
++    if (iswdigit(*c->p) || (*c->p == '-' && iswdigit(c->p[1])))
++    {
++        s = c->p;
++        if (*c->p == '-') c->p++;
++        while (iswdigit(*c->p)) c->p++;
++        if (ps_is_word_end(*c->p) || *c->p == ',')
++        {
++            c->p = s;
++            return ps_parse_number(c);
++        }
++        c->p = s;
++    }
++    s = c->p;
++    while (!ps_is_word_end(*c->p) && *c->p != ',')
++    {
++        if (*c->p == '\'' || *c->p == '"' || *c->p == '$' || *c->p == '`')
++        {
++            ps_unsupported(c, L"argument syntax", NULL);
++            return &ps_null_value;
++        }
++        c->p++;
++    }
++    return ps_str(ps_strndup(s, c->p - s));
++}
++
++static struct ps_value *ps_parse_argument(struct ps_ctx *c)
++{
++    struct ps_value *v = ps_parse_arg_atom(c), *a;
++
++    ps_skip_spaces(c);
++    if (*c->p != ',') return v;
++    a = ps_new(PSV_ARRAY);
++    ps_array_add(a, v);
++    while (*c->p == ',' && !c->unsupported)
++    {
++        c->p++;
++        ps_skip_ws(c);
++        ps_array_add(a, ps_parse_arg_atom(c));
++        ps_skip_spaces(c);
++    }
++    return a;
++}
++
++static WCHAR *ps_find_native(const WCHAR *name)
++{
++    static const WCHAR *exts[] = { L".com", L".exe", L".bat", L".cmd" };
++    WCHAR path[MAX_PATH];
++    unsigned i;
++
++    if (wcschr(name, '.') && SearchPathW(NULL, name, NULL, ARRAY_SIZE(path), path, NULL))
++        return ps_strndup(path, wcslen(path));
++    for (i = 0; i < ARRAY_SIZE(exts); i++)
++        if (SearchPathW(NULL, name, exts[i], ARRAY_SIZE(path), path, NULL)) return ps_strndup(path, wcslen(path));
++    return NULL;
++}
++
++static void ps_append_arg(WCHAR **cmdline, size_t *len, size_t *cap, const WCHAR *arg)
++{
++    BOOL quote = !*arg || wcspbrk(arg, L" \t\"");
++    size_t need = *len + wcslen(arg) * 2 + 4;
++    const WCHAR *p;
++
++    if (need > *cap) { *cap = need * 2; *cmdline = realloc(*cmdline, *cap * sizeof(WCHAR)); }
++    if (!*cmdline) ExitProcess(1);
++    if (*len) (*cmdline)[(*len)++] = ' ';
++    if (quote) (*cmdline)[(*len)++] = '"';
++    for (p = arg; *p; p++)
++    {
++        if (*p == '"') (*cmdline)[(*len)++] = '\\';
++        (*cmdline)[(*len)++] = *p;
++    }
++    if (quote) (*cmdline)[(*len)++] = '"';
++    (*cmdline)[*len] = 0;
++}
++
++static void ps_run_native(struct ps_ctx *c, const WCHAR *path, struct ps_value **args, unsigned nargs)
++{
++    WCHAR *cmdline = NULL;
++    size_t len = 0, cap = 0, n = wcslen(path);
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    DWORD code = 1;
++    unsigned i, j;
++
++    if (n > 4 && (!wcsicmp(path + n - 4, L".bat") || !wcsicmp(path + n - 4, L".cmd")))
++    {
++        ps_append_arg(&cmdline, &len, &cap, L"cmd.exe");
++        ps_append_arg(&cmdline, &len, &cap, L"/c");
++    }
++    ps_append_arg(&cmdline, &len, &cap, path);
++    for (i = 0; i < nargs; i++)
++    {
++        struct ps_value *a = args[i];
++        for (j = 0; j < (a->type == PSV_ARRAY ? a->count : 1); j++)
++        {
++            WCHAR *s = ps_to_string(a->type == PSV_ARRAY ? a->items[j] : a);
++            ps_append_arg(&cmdline, &len, &cap, s);
++            free(s);
++        }
++    }
++    fflush(stdout);
++    si.dwFlags = STARTF_USESTDHANDLES;
++    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
++    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
++    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
++    if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
++    {
++        ps_error(c, L"Program '%s' failed to run: error %lu", path, GetLastError());
++        free(cmdline);
++        return;
++    }
++    WaitForSingleObject(pi.hProcess, INFINITE);
++    GetExitCodeProcess(pi.hProcess, &code);
++    CloseHandle(pi.hProcess);
++    CloseHandle(pi.hThread);
++    free(cmdline);
++    ps_last_exit_code = (int)code;
++    if (code) c->ok = FALSE;
++}
++
++static void ps_stop_one(struct ps_ctx *c, DWORD pid, BOOL *any)
++{
++    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
++    *any = TRUE;
++    /* Process.Kill(): TerminateProcess(handle, -1) */
++    if (!h || !TerminateProcess(h, (UINT)-1))
++        ps_error(c, L"Stop-Process : Cannot stop process with the process identifier %lu (error %lu).", pid, GetLastError());
++    if (h) CloseHandle(h);
++}
++
++static void ps_stop_process(struct ps_ctx *c, struct ps_value *ids, struct ps_value *names, struct ps_value *input)
++{
++    unsigned i;
++    BOOL any = FALSE;
++
++    if (ids)
++    {
++        for (i = 0; i < (ids->type == PSV_ARRAY ? ids->count : 1); i++)
++            ps_stop_one(c, ps_to_int(ids->type == PSV_ARRAY ? ids->items[i] : ids), &any);
++    }
++    else if (names)
++    {
++        for (i = 0; i < (names->type == PSV_ARRAY ? names->count : 1); i++)
++        {
++            WCHAR *name = ps_to_string(names->type == PSV_ARRAY ? names->items[i] : names);
++            PROCESSENTRY32W pe = { sizeof(pe) };
++            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++            BOOL found = FALSE;
++            size_t n = wcslen(name);
++
++            if (snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe))
++            {
++                do
++                {
++                    /* the process name is the image name without ".exe" */
++                    size_t m = wcslen(pe.szExeFile);
++                    if (m > 4 && !wcsicmp(pe.szExeFile + m - 4, L".exe")) m -= 4;
++                    if (m == n && !wcsnicmp(pe.szExeFile, name, n)) { found = TRUE; ps_stop_one(c, pe.th32ProcessID, &any); }
++                } while (Process32NextW(snap, &pe));
++            }
++            if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
++            if (!found) ps_error(c, L"Stop-Process : Cannot find a process with the name \"%s\".", name);
++            free(name);
++        }
++    }
++    else if (input)
++    {
++        for (i = 0; i < input->count; i++)
++        {
++            BOOL found;
++            struct ps_value *id = ps_member(input->items[i], L"ProcessId", &found);
++            if (!found) id = ps_member(input->items[i], L"Id", &found);
++            if (found) ps_stop_one(c, ps_to_int(id), &any);
++            else ps_error(c, L"Stop-Process : The input object cannot be bound to any parameters of the command.");
++        }
++    }
++}
++
++static struct ps_value *ps_start_process(struct ps_ctx *c, struct ps_value *file, struct ps_value *args,
++                                         struct ps_value *verb, BOOL wait, struct ps_value *style,
++                                         struct ps_value *dir, BOOL passthru, BOOL no_new_window)
++{
++    SHELLEXECUTEINFOW sei = { sizeof(sei) };
++    WCHAR *f = ps_to_string(file), *a = NULL, *v = verb ? ps_to_string(verb) : NULL, *d = dir ? ps_to_string(dir) : NULL;
++    struct ps_value *r = &ps_null_value;
++    unsigned i;
++    size_t len;
++
++    if (args)
++    {
++        /* Windows PowerShell joins -ArgumentList elements with spaces */
++        if (args->type == PSV_ARRAY)
++        {
++            for (len = 1, i = 0; i < args->count; i++) { WCHAR *s = ps_to_string(args->items[i]); len += wcslen(s) + 1; free(s); }
++            a = malloc(len * sizeof(WCHAR));
++            if (!a) ExitProcess(1);
++            a[0] = 0;
++            for (i = 0; i < args->count; i++)
++            {
++                WCHAR *s = ps_to_string(args->items[i]);
++                if (i) wcscat(a, L" ");
++                wcscat(a, s);
++                free(s);
++            }
++        }
++        else a = ps_to_string(args);
++    }
++    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | (no_new_window ? SEE_MASK_NO_CONSOLE : 0);
++    sei.lpVerb = v;
++    sei.lpFile = f;
++    sei.lpParameters = a;
++    sei.lpDirectory = d;
++    sei.nShow = SW_SHOWNORMAL;
++    if (style)
++    {
++        WCHAR *s = ps_to_string(style);
++        if (!wcsicmp(s, L"Hidden")) sei.nShow = SW_HIDE;
++        else if (!wcsicmp(s, L"Minimized")) sei.nShow = SW_SHOWMINIMIZED;
++        else if (!wcsicmp(s, L"Maximized")) sei.nShow = SW_SHOWMAXIMIZED;
++        free(s);
++    }
++    WARN("neutron-ps: Start-Process %s %s verb %s\n", debugstr_w(f), debugstr_w(a), debugstr_w(v));
++    if (!ShellExecuteExW(&sei))
++        ps_error(c, L"Start-Process : This command cannot be run due to the error: %lu (%s).", GetLastError(), f);
++    else if (sei.hProcess)
++    {
++        if (passthru)
++        {
++            r = ps_new(PSV_OBJ);
++            ps_obj_add(r, L"Id", ps_int(GetProcessId(sei.hProcess)));
++        }
++        if (wait) WaitForSingleObject(sei.hProcess, INFINITE);
++        CloseHandle(sei.hProcess);
++    }
++    free(f); free(a); free(v); free(d);
++    return r;
++}
++
++static struct ps_value *ps_drive(WCHAR letter)
++{
++    ULARGE_INTEGER avail, total, free_total;
++    WCHAR root[4] = { letter, ':', '\\', 0 }, name[2] = { letter, 0 };
++    struct ps_value *o = ps_new(PSV_OBJ);
++    BOOL have = GetDiskFreeSpaceExW(root, &avail, &total, &free_total);
++
++    ps_obj_add(o, L"Name", ps_str(name));
++    ps_obj_add(o, L"Used", have ? ps_int(total.QuadPart - free_total.QuadPart) : NULL);
++    ps_obj_add(o, L"Free", have ? ps_int(avail.QuadPart) : NULL);
++    ps_obj_add(o, L"Provider", ps_str(L"Microsoft.PowerShell.Core\\FileSystem"));
++    ps_obj_add(o, L"Root", ps_str(root));
++    ps_obj_add(o, L"CurrentLocation", ps_str(L""));
++    return o;
++}
++
++static void ps_get_psdrive(struct ps_ctx *c, struct ps_value *names, struct ps_value *out)
++{
++    unsigned i;
++    if (!names)
++    {
++        DWORD mask = GetLogicalDrives();
++        for (i = 0; i < 26; i++) if (mask & (1u << i)) ps_array_add(out, ps_drive('A' + i));
++        return;
++    }
++    for (i = 0; i < (names->type == PSV_ARRAY ? names->count : 1); i++)
++    {
++        WCHAR *n = ps_to_string(names->type == PSV_ARRAY ? names->items[i] : names), root[4] = { 0, ':', '\\', 0 };
++        if (wcslen(n) == 1 && iswalpha(n[0]))
++        {
++            root[0] = towupper(n[0]);
++            if (GetDriveTypeW(root) != DRIVE_NO_ROOT_DIR) ps_array_add(out, ps_drive(root[0]));
++            else ps_error(c, L"Get-PSDrive : Cannot find drive. A drive with the name '%s' does not exist.", n);
++        }
++        else ps_unsupported(c, L"Get-PSDrive for a non-filesystem drive", n);
++        free(n);
++    }
++}
++
++static struct ps_value *ps_reg_value(DWORD type, const BYTE *data, DWORD size)
++{
++    struct ps_value *v;
++    WCHAR *s;
++    DWORD i;
++
++    switch (type)
++    {
++    case REG_SZ:
++    case REG_EXPAND_SZ:
++        s = ps_strndup((const WCHAR *)data, size / sizeof(WCHAR));
++        if (type == REG_EXPAND_SZ)
++        {
++            DWORD n = ExpandEnvironmentStringsW(s, NULL, 0);
++            WCHAR *e = malloc(n * sizeof(WCHAR));
++            if (e && ExpandEnvironmentStringsW(s, e, n)) { free(s); s = e; }
++            else free(e);
++        }
++        v = ps_new(PSV_STR);
++        v->s = s;
++        return v;
++    case REG_DWORD: return ps_int(size >= 4 ? *(const DWORD *)data : 0);
++    case REG_QWORD: return ps_int(size >= 8 ? *(const LONGLONG *)data : 0);
++    case REG_MULTI_SZ:
++        v = ps_new(PSV_ARRAY);
++        for (s = (WCHAR *)data; (BYTE *)s < data + size && *s; s += wcslen(s) + 1) ps_array_add(v, ps_str(s));
++        return v;
++    default:
++        v = ps_new(PSV_ARRAY);
++        for (i = 0; i < size; i++) ps_array_add(v, ps_int(data[i]));
++        return v;
++    }
++}
++
++static void ps_get_itemproperty(struct ps_ctx *c, struct ps_value *path_v, struct ps_value *name_v, struct ps_value *out)
++{
++    static const struct { const WCHAR *prefix, *full; HKEY root; const WCHAR *drive; } roots[] =
++    {
++        { L"HKLM:", L"HKEY_LOCAL_MACHINE", HKEY_LOCAL_MACHINE, L"HKLM" },
++        { L"HKCU:", L"HKEY_CURRENT_USER", HKEY_CURRENT_USER, L"HKCU" },
++        { L"Registry::HKEY_LOCAL_MACHINE", L"HKEY_LOCAL_MACHINE", HKEY_LOCAL_MACHINE, NULL },
++        { L"Registry::HKEY_CURRENT_USER", L"HKEY_CURRENT_USER", HKEY_CURRENT_USER, NULL },
++        { L"Registry::HKLM", L"HKEY_LOCAL_MACHINE", HKEY_LOCAL_MACHINE, NULL },
++        { L"Registry::HKCU", L"HKEY_CURRENT_USER", HKEY_CURRENT_USER, NULL },
++    };
++    WCHAR *path = ps_to_string(path_v), *name = name_v ? ps_to_string(name_v) : NULL, *sub, *full, *leaf;
++    WCHAR vname[16384];
++    struct ps_value *o;
++    BYTE *data = NULL;
++    DWORD i, idx, nlen, type, size, cap = 0;
++    BOOL found = FALSE;
++    HKEY key;
++    LSTATUS st;
++
++    for (i = 0; i < ARRAY_SIZE(roots); i++)
++        if (!wcsnicmp(path, roots[i].prefix, wcslen(roots[i].prefix))) break;
++    if (i == ARRAY_SIZE(roots) || (path[wcslen(roots[i].prefix)] && path[wcslen(roots[i].prefix)] != '\\'))
++    {
++        ps_unsupported(c, L"Get-ItemProperty outside the registry", path);
++        free(path); free(name);
++        return;
++    }
++    sub = path + wcslen(roots[i].prefix);
++    while (*sub == '\\') sub++;
++    if (RegOpenKeyExW(roots[i].root, sub, 0, KEY_READ, &key))
++    {
++        ps_error(c, L"Get-ItemProperty : Cannot find path '%s' because it does not exist.", path);
++        free(path); free(name);
++        return;
++    }
++    full = malloc((wcslen(roots[i].full) + wcslen(sub) + 64) * sizeof(WCHAR));
++    if (!full) ExitProcess(1);
++    o = ps_new(PSV_OBJ);
++    for (idx = 0;; idx++)
++    {
++        nlen = ARRAY_SIZE(vname);
++        size = 0;
++        st = RegEnumValueW(key, idx, vname, &nlen, NULL, &type, NULL, &size);
++        if (st == ERROR_NO_MORE_ITEMS) break;
++        if (st && st != ERROR_MORE_DATA) break;
++        if (size + 2 > cap) { cap = size + 64; data = realloc(data, cap); if (!data) ExitProcess(1); }
++        nlen = ARRAY_SIZE(vname);
++        size = cap;
++        if (RegEnumValueW(key, idx, vname, &nlen, NULL, &type, data, &size)) continue;
++        data[size] = data[size + 1] = 0;
++        if (name && wcsicmp(name, nlen ? vname : L"(default)")) continue;
++        ps_obj_add(o, nlen ? vname : L"(default)", ps_reg_value(type, data, size));
++        found = TRUE;
++    }
++    RegCloseKey(key);
++    free(data);
++    if (name && !found)
++    {
++        swprintf(full, wcslen(roots[i].full) + wcslen(sub) + 64, L"%s\\%s", roots[i].full, sub);
++        ps_error(c, L"Get-ItemProperty : Property %s does not exist at path %s.", name, full);
++        free(full); free(path); free(name);
++        return;
++    }
++    /* the provider properties PowerShell adds */
++    swprintf(full, wcslen(roots[i].full) + wcslen(sub) + 64, L"Microsoft.PowerShell.Core\\Registry::%s\\%s", roots[i].full, sub);
++    ps_obj_add(o, L"PSPath", ps_str(full));
++    leaf = wcsrchr(full, '\\');
++    ps_obj_add(o, L"PSChildName", ps_str(leaf + 1));
++    *leaf = 0;
++    ps_obj_add(o, L"PSParentPath", ps_str(full));
++    ps_obj_add(o, L"PSDrive", roots[i].drive ? ps_str(roots[i].drive) : NULL);
++    ps_obj_add(o, L"PSProvider", ps_str(L"Microsoft.PowerShell.Core\\Registry"));
++    ps_array_add(out, o);
++    free(full); free(path); free(name);
++}
++
++static void ps_select(struct ps_ctx *c, struct ps_value *props, struct ps_value *expand, struct ps_value *first,
++                      struct ps_value *last, struct ps_value *input, struct ps_value *out)
++{
++    unsigned i, j, start = 0, end = input->count;
++
++    if (first && ps_to_int(first) < end) end = ps_to_int(first) < 0 ? 0 : ps_to_int(first);
++    if (last && ps_to_int(last) < end - start) start = end - (ps_to_int(last) < 0 ? 0 : ps_to_int(last));
++    for (i = start; i < end; i++)
++    {
++        struct ps_value *item = input->items[i];
++        if (expand)
++        {
++            WCHAR *n = ps_to_string(expand);
++            BOOL found;
++            struct ps_value *m = ps_member(item, n, &found);
++            if (!found) ps_error(c, L"Select-Object : Property \"%s\" cannot be found.", n);
++            else ps_emit(out, m);
++            free(n);
++        }
++        else if (props)
++        {
++            struct ps_value *o = ps_new(PSV_OBJ);
++            for (j = 0; j < (props->type == PSV_ARRAY ? props->count : 1); j++)
++            {
++                WCHAR *n = ps_to_string(props->type == PSV_ARRAY ? props->items[j] : props);
++                BOOL found;
++                if (wcschr(n, '*')) { ps_unsupported(c, L"wildcard property", n); free(n); return; }
++                ps_obj_add(o, n, ps_member(item, n, &found));
++                free(n);
++            }
++            ps_array_add(out, o);
++        }
++        else ps_array_add(out, item);
++    }
++}
++
++/* Parses one command of a pipeline (and runs it when c->exec). */
++static struct ps_value *ps_parse_command(struct ps_ctx *c, struct ps_value *input, BOOL first, BOOL whole_statement)
++{
++    struct ps_value *bound[PS_MAX_PARAMS] = { 0 }, *positional[32], *out = ps_new(PSV_ARRAY);
++    const struct ps_cmdlet_info *info;
++    unsigned npos = 0, i;
++    WCHAR *name, *native = NULL;
++    const WCHAR *s = c->p;
++
++    if ((*c->p == '%' || *c->p == '?') && ps_is_word_end(c->p[1])) c->p++;
++    else
++        while (!ps_is_word_end(*c->p))
++        {
++            if (*c->p == '\'' || *c->p == '"' || *c->p == '$' || *c->p == '`' || *c->p == ',' || *c->p == '=')
++            {
++                ps_unsupported(c, L"command syntax", NULL);
++                return out;
++            }
++            c->p++;
++        }
++    name = ps_strndup(s, c->p - s);
++    if (!(info = ps_find_cmdlet(name)))
++    {
++        if (!whole_statement || !(native = ps_find_native(name)))
++        {
++            ps_unsupported(c, native ? L"program inside a pipeline" : L"command", name);
++            free(name);
++            return out;
++        }
++    }
++    if (info && info->id == CMD_CONVERT) c->saw_convert = TRUE;
++
++    for (;;)
++    {
++        ps_skip_spaces(c);
++        if (c->unsupported || ps_at_terminator(c)) break;
++        if (info && *c->p == '-' && (iswalpha(c->p[1]) || c->p[1] == '_'))
++        {
++            WCHAR *pname;
++            int idx;
++            c->p++;
++            s = c->p;
++            while (iswalnum(*c->p) || *c->p == '_') c->p++;
++            pname = ps_strndup(s, c->p - s);
++            idx = ps_match_param(info, pname);
++            if (idx < 0) { ps_unsupported(c, L"parameter -", pname); free(pname); break; }
++            free(pname);
++            if (*info->params[idx] == '*')
++            {
++                if (*c->p == ':') { c->p++; bound[idx] = ps_parse_arg_atom(c); }
++                else bound[idx] = ps_bool(TRUE);
++                continue;
++            }
++            if (*c->p == ':') c->p++;
++            ps_skip_spaces(c);
++            if (ps_at_terminator(c)) { ps_unsupported(c, L"parameter without a value", info->params[idx]); break; }
++            bound[idx] = ps_parse_argument(c);
++            continue;
++        }
++        if (npos == ARRAY_SIZE(positional)) { ps_unsupported(c, L"too many arguments", name); break; }
++        positional[npos++] = info ? ps_parse_argument(c) : ps_parse_arg_atom(c);
++    }
++    if (c->unsupported) { free(name); free(native); return out; }
++
++    if (info)
++    {
++        /* positional binding */
++        if (info->positional == ~0u)
++        {
++            if (npos && !bound[0])
++            {
++                struct ps_value *a = ps_new(PSV_ARRAY);
++                for (i = 0; i < npos; i++) ps_emit(a, positional[i]);
++                bound[0] = npos == 1 && positional[0]->type != PSV_ARRAY ? positional[0] : a;
++            }
++        }
++        else
++        {
++            unsigned slot = 0;
++            for (i = 0; i < npos; i++)
++            {
++                while (slot < info->positional && bound[slot]) slot++;
++                if (slot >= info->positional) { ps_unsupported(c, L"positional argument", name); free(name); return out; }
++                bound[slot++] = positional[i];
++            }
++        }
++        if (info->id == CMD_GET_CIM && bound[4] && !bound[0]) bound[0] = bound[4];
++        if ((info->id == CMD_WHERE || info->id == CMD_FOREACH) && (!bound[0] || bound[0]->type != PSV_BLOCK))
++        {
++            ps_unsupported(c, L"cmdlet form (a script block is required)", name);
++            free(name);
++            return out;
++        }
++        if (info->id == CMD_ADD_TYPE && !bound[0]) { ps_unsupported(c, L"Add-Type form", NULL); free(name); return out; }
++        if (info->id == CMD_GET_CIM && !bound[0] && !bound[3]) { ps_unsupported(c, L"Get-CimInstance form", NULL); free(name); return out; }
++        if (info->id == CMD_START_PROCESS && !bound[0]) { ps_unsupported(c, L"Start-Process form", NULL); free(name); return out; }
++        if (info->id == CMD_GET_ITEMPROPERTY && !bound[0] && !bound[2]) { ps_unsupported(c, L"Get-ItemProperty form", NULL); free(name); return out; }
++        if (info->id == CMD_CONVERT && c->depth)
++        {
++            /* only the top-level shapes try_run_pipeline() serves */
++            ps_unsupported(c, L"ConvertTo-* here", name);
++            free(name);
++            return out;
++        }
++    }
++    free(name);
++    if (!c->exec) { free(native); return out; }
++
++    if (native)
++    {
++        ps_run_native(c, native, positional, npos);
++        free(native);
++        return out;
++    }
++
++    switch (info->id)
++    {
++    case CMD_GET_CIM:
++    {
++        WCHAR *cls = bound[0] ? ps_to_string(bound[0]) : NULL, *ns = bound[1] ? ps_to_string(bound[1]) : NULL;
++        WCHAR *filter = bound[2] ? ps_to_string(bound[2]) : NULL, *query = bound[3] ? ps_to_string(bound[3]) : NULL;
++        ps_get_cim(c, cls, ns, filter, query, out);
++        free(cls); free(ns); free(filter); free(query);
++        break;
++    }
++    case CMD_WHERE:
++        for (i = 0; input && i < input->count && !c->exit_requested && !c->unsupported; i++)
++        {
++            struct ps_value *r = ps_new(PSV_ARRAY);
++            ps_run_block(c, bound[0], input->items[i], r);
++            if (ps_truthy(ps_collapse(r))) ps_array_add(out, input->items[i]);
++        }
++        break;
++    case CMD_FOREACH:
++        for (i = 0; input && i < input->count && !c->exit_requested && !c->unsupported; i++)
++            ps_run_block(c, bound[0], input->items[i], out);
++        break;
++    case CMD_SELECT:
++        if (input) ps_select(c, bound[0], bound[1], bound[2], bound[3], input, out);
++        break;
++    case CMD_FORMAT:
++        if (input) for (i = 0; i < input->count; i++) ps_array_add(out, input->items[i]);
++        break;
++    case CMD_OUT_STRING:
++        if (input)
++        {
++            /* the text Out-Default would print, as one string */
++            struct ps_value *s = ps_new(PSV_STR);
++            size_t len = 0;
++            s->s = ps_strndup(L"", 0);
++            for (i = 0; i < input->count; i++)
++            {
++                WCHAR *t = ps_to_string(input->items[i]);
++                s->s = realloc(s->s, (len + wcslen(t) + 3) * sizeof(WCHAR));
++                if (!s->s) ExitProcess(1);
++                wcscpy(s->s + len, t);
++                len += wcslen(t);
++                wcscpy(s->s + len, L"\r\n");
++                len += 2;
++                free(t);
++            }
++            ps_array_add(out, s);
++        }
++        break;
++    case CMD_OUT_NULL:
++    case CMD_CONVERT:
++        break;
++    case CMD_STOP_PROCESS:
++        ps_stop_process(c, bound[0], bound[1], first ? NULL : input);
++        break;
++    case CMD_START_PROCESS:
++        ps_emit(out, ps_start_process(c, bound[0], bound[1], bound[2], bound[3] && ps_truthy(bound[3]), bound[4],
++                                      bound[5], bound[6] && ps_truthy(bound[6]), bound[7] && ps_truthy(bound[7])));
++        break;
++    case CMD_WRITE_OUTPUT:
++        if (bound[0]) ps_emit(out, bound[0]);
++        else if (input) for (i = 0; i < input->count; i++) ps_array_add(out, input->items[i]);
++        break;
++    case CMD_WRITE_HOST:
++    {
++        WCHAR *t = bound[0] ? ps_to_string(bound[0]) : ps_strndup(L"", 0);
++        if (bound[1] && ps_truthy(bound[1])) ps_write(STD_OUTPUT_HANDLE, t);
++        else ps_write_line(STD_OUTPUT_HANDLE, t);
++        free(t);
++        break;
++    }
++    case CMD_ADD_TYPE:
++        for (i = 0; i < (bound[0]->type == PSV_ARRAY ? bound[0]->count : 1); i++)
++        {
++            WCHAR *t = ps_to_string(bound[0]->type == PSV_ARRAY ? bound[0]->items[i] : bound[0]);
++            if (!wcsicmp(t, L"System.Windows.Forms")) ps_forms_loaded = TRUE;
++            free(t);
++        }
++        break;
++    case CMD_GET_PSDRIVE:
++        ps_get_psdrive(c, bound[0], out);
++        break;
++    case CMD_GET_ITEMPROPERTY:
++        ps_get_itemproperty(c, bound[0] ? bound[0] : bound[2], bound[1], out);
++        break;
++    case CMD_NATIVE:
++        break;
++    }
++    return out;
++}
++
++static BOOL ps_command_start(struct ps_ctx *c)
++{
++    return iswalpha(*c->p) || ((*c->p == '%' || *c->p == '?') && ps_is_word_end(c->p[1]));
++}
++
++static struct ps_value *ps_parse_pipeline(struct ps_ctx *c, struct ps_value *out)
++{
++    struct ps_value *cur = NULL, *v;
++    BOOL first = TRUE, single;
++    const WCHAR *s = c->p;
++
++    /* is this a single command (a program may only run as a whole statement)? */
++    {
++        int depth = 0;
++        WCHAR quote = 0;
++        for (; *s; s++)
++        {
++            if (quote) { if (*s == quote) quote = 0; continue; }
++            if (*s == '\'' || *s == '"') quote = *s;
++            else if (*s == '(' || *s == '{') depth++;
++            else if (*s == ')' || *s == '}') { if (!depth) break; depth--; }
++            else if (!depth && (*s == ';' || *s == '\n' || *s == '|')) break;
++        }
++        single = *s != '|';
++    }
++
++    for (;;)
++    {
++        ps_skip_spaces(c);
++        if (first && !ps_command_start(c))
++        {
++            v = ps_parse_expression(c);
++            cur = ps_new(PSV_ARRAY);
++            if (c->exec) ps_emit(cur, v);
++        }
++        else
++        {
++            if (!ps_command_start(c)) { ps_unsupported(c, L"pipeline element", NULL); return out; }
++            cur = ps_parse_command(c, cur, first, single && c->depth == 0);
++        }
++        if (c->unsupported || c->exit_requested) return out;
++        first = FALSE;
++        ps_skip_spaces(c);
++        if (*c->p != '|') break;
++        c->p++;
++        ps_skip_ws(c);
++    }
++    if (c->exec) ps_emit(out, cur);
++    return out;
++}
++
++static void ps_parse_statement(struct ps_ctx *c, struct ps_value *out);
++
++static void ps_parse_if(struct ps_ctx *c, struct ps_value *out)
++{
++    BOOL exec = c->exec, done = FALSE;
++
++    for (;;)
++    {
++        struct ps_value *cond = ps_new(PSV_ARRAY), *dummy;
++        BOOL take;
++
++        ps_skip_spaces(c);
++        if (*c->p != '(') { ps_unsupported(c, L"if syntax", NULL); return; }
++        c->p++;
++        ps_skip_ws(c);
++        if (done) c->exec = FALSE;
++        c->depth++;
++        ps_parse_pipeline(c, cond);
++        c->depth--;
++        ps_skip_ws(c);
++        if (c->unsupported) { c->exec = exec; return; }
++        if (*c->p != ')') { ps_unsupported(c, L"if syntax", NULL); c->exec = exec; return; }
++        c->p++;
++        take = c->exec && ps_truthy(ps_collapse(cond));
++        ps_skip_ws(c);
++        if (*c->p != '{') { ps_unsupported(c, L"if syntax", NULL); c->exec = exec; return; }
++        c->p++;
++        c->exec = exec && take;
++        dummy = c->exec ? out : ps_new(PSV_ARRAY);
++        ps_parse_statements(c, dummy);
++        c->exec = exec;
++        if (c->unsupported || (c->exit_requested && exec)) return;
++        if (*c->p != '}') { ps_unsupported(c, L"if syntax", NULL); return; }
++        c->p++;
++        if (take) done = TRUE;
++        {
++            const WCHAR *save = c->p;
++            ps_skip_ws(c);
++            if (ps_keyword(c, L"elseif")) { c->p += 6; continue; }
++            if (ps_keyword(c, L"else"))
++            {
++                c->p += 4;
++                ps_skip_ws(c);
++                if (*c->p != '{') { ps_unsupported(c, L"else syntax", NULL); return; }
++                c->p++;
++                c->exec = exec && !done;
++                dummy = c->exec ? out : ps_new(PSV_ARRAY);
++                ps_parse_statements(c, dummy);
++                c->exec = exec;
++                if (c->unsupported || (c->exit_requested && exec)) return;
++                if (*c->p != '}') { ps_unsupported(c, L"else syntax", NULL); return; }
++                c->p++;
++                return;
++            }
++            c->p = save;
++            return;
++        }
++    }
++}
++
++/* $var = ... / [System.Console]::OutputEncoding = ... ; returns FALSE (position unchanged) if not an assignment. */
++static BOOL ps_try_assignment(struct ps_ctx *c, struct ps_value **value)
++{
++    const WCHAR *save = c->p, *s;
++    WCHAR *var = NULL, *type = NULL, *member = NULL;
++    struct ps_value *v;
++
++    if (*c->p == '$')
++    {
++        c->p++;
++        s = c->p;
++        while (iswalnum(*c->p) || *c->p == '_') c->p++;
++        if (c->p == s) { c->p = save; return FALSE; }
++        var = ps_strndup(s, c->p - s);
++    }
++    else if (*c->p == '[')
++    {
++        c->p++;
++        s = c->p;
++        while (iswalnum(*c->p) || *c->p == '.' || *c->p == '_') c->p++;
++        if (*c->p != ']' || c->p[1] != ':' || c->p[2] != ':') { c->p = save; return FALSE; }
++        type = ps_strndup(s, c->p - s);
++        c->p += 3;
++        member = ps_read_name(c);
++    }
++    else return FALSE;
++    ps_skip_spaces(c);
++    if (*c->p != '=' || c->p[1] == '=')
++    {
++        free(var); free(type); free(member);
++        c->p = save;
++        return FALSE;
++    }
++    c->p++;
++    ps_skip_ws(c);
++    if (type && (!ps_static_known(type, member) || wcsicmp(ps_type_short(type), L"Console")))
++    {
++        ps_unsupported(c, L"assignment to", member);
++        free(type); free(member);
++        return TRUE;
++    }
++    if (var && (!wcscmp(var, L"_") || !wcsicmp(var, L"true") || !wcsicmp(var, L"false") || !wcsicmp(var, L"null")))
++    {
++        ps_unsupported(c, L"assignment to", var);
++        free(var);
++        return TRUE;
++    }
++    if (!ps_try_assignment(c, &v))
++    {
++        struct ps_value *o = ps_new(PSV_ARRAY);
++        ps_parse_pipeline(c, o);
++        v = ps_collapse(o);
++    }
++    if (c->exec && !c->unsupported)
++    {
++        if (var) ps_var_set(c, var, v);
++        else ps_static_set(c, type, member, v);
++    }
++    *value = v;
++    free(var); free(type); free(member);
++    return TRUE;
++}
++
++/* The pipelines try_run_pipeline() already serves; they keep going through it so their output does not change. */
++static BOOL ps_is_served_shape(const WCHAR *s, size_t len)
++{
++    WCHAR *buf = ps_strndup(s, len), *seg, *next, *p;
++    BOOL ok = TRUE, source = TRUE;
++
++    if (wcspbrk(buf, L"$(){}[]@;`\r\n*")) ok = FALSE;  /* only plain words */
++    for (p = buf; ok && *p; p++)
++    {
++        /* try_run_pipeline() splits on spaces and '|' before it unquotes */
++        WCHAR q = *p;
++        if (q != '"' && q != '\'') continue;
++        for (p++; *p && *p != q; p++) if (*p == ' ' || *p == '\t' || *p == '|') ok = FALSE;
++        if (!*p) ok = FALSE;
++        if (!*p) break;
++    }
++    for (seg = buf; ok && seg; seg = next, source = FALSE)
++    {
++        if ((next = wcschr(seg, '|'))) *next++ = 0;
++        seg = skip_spaces(seg);
++        rstrip(seg);
++        if (source)
++        {
++            if (!starts_with_word(seg, L"Get-WmiObject") && !starts_with_word(seg, L"Get-CimInstance")
++                && !starts_with_word(seg, L"gwmi")) ok = FALSE;
++            for (p = seg; ok && (p = wcschr(p, '-')); p++)
++            {
++                if (p != seg && p[-1] != ' ' && p[-1] != '\t') continue;
++                if (p == seg) continue;
++                if (!starts_with_word(p, L"-Class") && !starts_with_word(p, L"-ClassName")
++                    && !starts_with_word(p, L"-Namespace")) ok = FALSE;
++            }
++        }
++        else if (starts_with_word(seg, L"Select-Object") || starts_with_word(seg, L"select"))
++        {
++            for (p = seg; ok && (p = wcschr(p, '-')); p++)
++                if ((p[-1] == ' ' || p[-1] == '\t') && !starts_with_word(p, L"-Property")) ok = FALSE;
++        }
++        else if (starts_with_word(seg, L"ConvertTo-Csv"))
++        {
++            p = skip_spaces(seg + 13);
++            if (*p && wcsicmp(p, L"-NoTypeInformation")) ok = FALSE;
++        }
++        else if (!wcsicmp(seg, L"ConvertTo-Json") || !wcsicmp(seg, L"Format-List") || !wcsicmp(seg, L"fl")
++                 || !wcsicmp(seg, L"Format-Table") || !wcsicmp(seg, L"ft") || !wcsicmp(seg, L"Out-String")) ;
++        else ok = FALSE;
++    }
++    free(buf);
++    return ok;
++}
++
++static void ps_parse_statement(struct ps_ctx *c, struct ps_value *out)
++{
++    static const WCHAR *unsupported_keywords[] =
++    {
++        L"function", L"filter", L"while", L"for", L"do", L"switch", L"try", L"trap", L"param", L"begin", L"process",
++        L"end", L"throw", L"break", L"continue", L"return", L"class", L"using", L"workflow", L"data",
++    };
++    struct ps_value *v;
++    unsigned i;
++
++    if (!c->depth) c->ok = TRUE;
++    if (ps_keyword(c, L"if")) { c->p += 2; ps_parse_if(c, out); return; }
++    if (ps_keyword(c, L"exit"))
++    {
++        LONGLONG code = 0;
++        c->p += 4;
++        ps_skip_spaces(c);
++        if (!ps_at_terminator(c))
++        {
++            v = ps_parse_expression(c);
++            if (c->exec) code = ps_to_int(v);
++        }
++        if (c->exec && !c->unsupported)
++        {
++            c->exit_requested = TRUE;
++            c->exit_code = (int)code;
++        }
++        return;
++    }
++    if (ps_keyword(c, L"foreach") && wcschr(L"( \t", c->p[7]))
++    {
++        const WCHAR *q = c->p + 7;
++        while (*q == ' ' || *q == '\t') q++;
++        if (*q == '(') { ps_unsupported(c, L"keyword", L"foreach"); return; }
++    }
++    for (i = 0; i < ARRAY_SIZE(unsupported_keywords); i++)
++        if (ps_keyword(c, unsupported_keywords[i])) { ps_unsupported(c, L"keyword", unsupported_keywords[i]); return; }
++    if (ps_keyword(c, L"elseif") || ps_keyword(c, L"else")) { ps_unsupported(c, L"else without if", NULL); return; }
++    if (*c->p == '&' || (*c->p == '.' && (c->p[1] == ' ' || c->p[1] == '\''))) { ps_unsupported(c, L"call operator", NULL); return; }
++
++    if (ps_try_assignment(c, &v)) return;
++
++    if (c->depth == 0)
++    {
++        const WCHAR *start = c->p;
++        BOOL exec = c->exec;
++        struct ps_value *dummy = ps_new(PSV_ARRAY);
++
++        /* find the extent of the statement first */
++        c->exec = FALSE;
++        c->saw_convert = FALSE;
++        ps_parse_pipeline(c, dummy);
++        c->exec = exec;
++        if (c->unsupported) return;
++        if (ps_is_served_shape(start, c->p - start))
++        {
++            if (exec)
++            {
++                WCHAR *text = ps_strndup(start, c->p - start);
++                c->ok = try_run_pipeline(text);
++                free(text);
++            }
++            return;
++        }
++        if (c->saw_convert) { ps_unsupported(c, L"ConvertTo-* in this pipeline", NULL); return; }
++        if (!exec) return;
++        c->p = start;
++    }
++    ps_parse_pipeline(c, out);
++}
++
++static void ps_parse_statements(struct ps_ctx *c, struct ps_value *out)
++{
++    for (;;)
++    {
++        ps_skip_ws(c);
++        while (*c->p == ';') { c->p++; ps_skip_ws(c); }
++        if (!*c->p || *c->p == '}' || *c->p == ')') return;
++        if (c->depth == 0 && c->exec)
++        {
++            struct ps_value *o = ps_new(PSV_ARRAY);
++            ps_parse_statement(c, o);
++            if (!c->unsupported) { ps_print_value(o); c->last_ok = c->ok; }
++        }
++        else ps_parse_statement(c, out);
++        if (c->unsupported || (c->exit_requested && c->exec)) return;
++        ps_skip_spaces(c);
++        if (*c->p == '#') ps_skip_ws(c);
++        if (*c->p && *c->p != ';' && *c->p != '\r' && *c->p != '\n' && *c->p != '}' && *c->p != ')')
++        {
++            ps_unsupported(c, L"text after a statement", c->p);
++            return;
++        }
++    }
++}
++
++/* Runs a script; returns the exit code PowerShell would give. */
++static int ps_run_script(const WCHAR *text)
++{
++    struct ps_ctx c;
++
++    memset(&c, 0, sizeof(c));
++    c.p = text;
++    c.last_ok = TRUE;
++    ps_parse_statements(&c, ps_new(PSV_ARRAY));
++    if (!c.unsupported && *c.p) ps_unsupported(&c, L"unbalanced", c.p);
++    if (c.unsupported)
++    {
++        WCHAR msg[512];
++        ERR("neutron-ps: UNSUPPORTED command (%s), nothing run, exit 1: %s\n", debugstr_w(c.why), debugstr_w(text));
++        swprintf(msg, ARRAY_SIZE(msg), L"powershell.exe (Neutron): this command is not supported (%s); nothing was run.",
++                 c.why);
++        ps_write_line(STD_ERROR_HANDLE, msg);
++        return 1;
++    }
++    c.p = text;
++    c.exec = TRUE;
++    ps_parse_statements(&c, ps_new(PSV_ARRAY));
++    fflush(stdout);
++    if (c.unsupported)
++    {
++        ERR("neutron-ps: UNSUPPORTED command (%s) found while running, stopped, exit 1: %s\n", debugstr_w(c.why),
++            debugstr_w(text));
++        return 1;
++    }
++    if (c.exit_requested) return c.exit_code;
++    return c.last_ok ? 0 : 1;
++}
++
++static WCHAR *ps_decode_base64_utf16(const WCHAR *in)
++{
++    size_t n = wcslen(in), len = 0;
++    unsigned bits = 0, acc = 0;
++    BYTE *out = malloc(n + 4);
++    WCHAR *r;
++
++    if (!out) return NULL;
++    for (; *in; in++)
++    {
++        int v;
++        if (*in >= 'A' && *in <= 'Z') v = *in - 'A';
++        else if (*in >= 'a' && *in <= 'z') v = *in - 'a' + 26;
++        else if (*in >= '0' && *in <= '9') v = *in - '0' + 52;
++        else if (*in == '+') v = 62;
++        else if (*in == '/') v = 63;
++        else continue;
++        acc = (acc << 6) | v;
++        bits += 6;
++        if (bits >= 8) { bits -= 8; out[len++] = (acc >> bits) & 0xff; }
++    }
++    r = ps_strndup((const WCHAR *)out, len / 2);
++    free(out);
++    return r;
++}
++
++static int ps_run_stdin(void)
++{
++    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
++    char line[65536];
++    size_t len = 0;
++    int rc = 0;
++    BOOL eof = FALSE;
++
++    while (!eof)
++    {
++        char ch;
++        DWORD got = 0;
++        if (!ReadFile(h, &ch, 1, &got, NULL) || !got) { eof = TRUE; ch = '\n'; }
++        if (ch != '\n' && len < sizeof(line) - 1) { line[len++] = ch; continue; }
++        line[len] = 0;
++        len = 0;
++        {
++            int n = MultiByteToWideChar(ps_in_cp ? ps_in_cp : CP_UTF8, 0, line, -1, NULL, 0);
++            WCHAR *w = n > 0 ? malloc(n * sizeof(WCHAR)) : NULL, *t;
++            struct ps_ctx probe;
++            if (!w) continue;
++            MultiByteToWideChar(ps_in_cp ? ps_in_cp : CP_UTF8, 0, line, -1, w, n);
++            t = skip_spaces(w);
++            rstrip(t);
++            if (!*t) { free(w); continue; }
++            memset(&probe, 0, sizeof(probe));
++            probe.p = t;
++            if (ps_keyword(&probe, L"exit") && !t[4]) { free(w); return rc; }
++            rc = ps_run_script(t);
++            free(w);
++            if (ps_keyword(&probe, L"exit")) return rc;
++        }
++    }
++    return rc;
++}
++
++/* powershell.exe's own parameters, matched like PowerShell does (any unambiguous prefix). */
++static int ps_cli_param(const WCHAR *arg)
++{
++    static const struct { const WCHAR *name; int kind; } params[] =
++    {
++        /* kind: 0 switch, 1 takes a value, 2 Command, 3 EncodedCommand, 4 File */
++        { L"Command", 2 }, { L"EncodedCommand", 3 }, { L"File", 4 }, { L"NoProfile", 0 }, { L"NoLogo", 0 },
++        { L"NonInteractive", 0 }, { L"NoExit", 0 }, { L"Sta", 0 }, { L"Mta", 0 }, { L"InputFormat", 1 },
++        { L"OutputFormat", 1 }, { L"ExecutionPolicy", 1 }, { L"WindowStyle", 1 }, { L"Version", 1 },
++        { L"PSConsoleFile", 1 }, { L"ConfigurationName", 1 },
++    };
++    static const struct { const WCHAR *alias; int kind; } aliases[] =
++    {
++        { L"c", 2 }, { L"e", 3 }, { L"ec", 3 }, { L"enc", 3 }, { L"f", 4 }, { L"ep", 1 }, { L"ex", 1 }, { L"w", 1 },
++        { L"v", 1 }, { L"nop", 0 }, { L"noni", 0 }, { L"nol", 0 }, { L"noe", 0 },
++    };
++    size_t n;
++    unsigned i;
++    int kind = -1;
++
++    if (arg[0] != '-' && arg[0] != '/') return -1;
++    arg++;
++    n = wcslen(arg);
++    if (!n) return -1;
++    for (i = 0; i < ARRAY_SIZE(aliases); i++) if (!wcsicmp(arg, aliases[i].alias)) return aliases[i].kind;
++    for (i = 0; i < ARRAY_SIZE(params); i++)
++        if (!wcsnicmp(params[i].name, arg, n))
++        {
++            if (kind >= 0) return -1;
++            kind = params[i].kind;
++        }
++    return kind;
++}
++
++static int ps_main(int argc, WCHAR *argv[])
++{
++    WCHAR *command = NULL, *script = NULL;
++    BOOL stdin_mode = TRUE;
++    int i, kind, rc;
++    size_t len;
++
++    for (i = 1; i < argc; i++)
++    {
++        kind = ps_cli_param(argv[i]);
++        if (kind == 0) continue;
++        if (kind == 1) { i++; continue; }
++        if (kind == 3 && i + 1 < argc)
++        {
++            command = ps_decode_base64_utf16(argv[++i]);
++            stdin_mode = FALSE;
++            continue;
++        }
++        if (kind == 4 && i + 1 < argc)
++        {
++            if (!(script = read_script_file(argv[i + 1])))
++            {
++                WCHAR msg[MAX_PATH + 100];
++                ERR("neutron-ps: cannot read script %s\n", debugstr_w(argv[i + 1]));
++                swprintf(msg, ARRAY_SIZE(msg), L"The argument '%s' to the -File parameter does not exist.", argv[i + 1]);
++                ps_write_line(STD_ERROR_HANDLE, msg);
++                return 1;
++            }
++            command = script;
++            stdin_mode = FALSE;
++            break;
++        }
++        if (kind == 2) i++;
++        if (i < argc && kind == 2 && !wcscmp(argv[i], L"-")) break;  /* -Command - : read stdin */
++        /* -Command, or the first argument that is not a parameter: the rest of the line is the command */
++        for (len = 1, kind = i; kind < argc; kind++) len += wcslen(argv[kind]) + 1;
++        command = malloc(len * sizeof(WCHAR));
++        if (!command) return 1;
++        command[0] = 0;
++        for (kind = i; kind < argc; kind++)
++        {
++            if (kind > i) wcscat(command, L" ");
++            wcscat(command, argv[kind]);
++        }
++        stdin_mode = FALSE;
++        break;
++    }
++    if (stdin_mode && !command) return ps_run_stdin();
++    if (!command) return 0;
++    TRACE("neutron-ps: running %s\n", debugstr_w(command));
++    rc = ps_run_script(command);
++    fflush(stdout);
++    return rc;
++}
++
++int __cdecl wmain(int argc, WCHAR *argv[])
++{
++    const WCHAR *gate = _wgetenv(L"NEUTRON_PS_LEGACY");
++
++    ps_legacy = gate && gate[0] == '1';
++    if (ps_legacy)
++    {
++        ERR("neutron-gateresolved: NEUTRON_PS_LEGACY = 1 (environment): previous powershell.exe behavior\n");
++        return legacy_main(argc, argv);
++    }
++    return ps_main(argc, argv);
++}
+--- a/programs/powershell/Makefile.in
++++ b/programs/powershell/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = powershell.exe
+-IMPORTS   = ole32 oleaut32 uuid
++IMPORTS   = ole32 oleaut32 uuid shell32 user32 advapi32
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 

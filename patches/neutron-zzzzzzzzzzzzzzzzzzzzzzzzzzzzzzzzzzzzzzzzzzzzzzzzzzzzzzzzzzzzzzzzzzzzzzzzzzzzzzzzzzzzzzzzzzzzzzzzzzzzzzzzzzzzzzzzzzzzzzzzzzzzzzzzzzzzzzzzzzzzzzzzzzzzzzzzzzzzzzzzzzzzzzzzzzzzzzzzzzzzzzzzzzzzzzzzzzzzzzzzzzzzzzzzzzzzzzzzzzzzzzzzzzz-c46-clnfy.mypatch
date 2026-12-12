@@ -1,0 +1,386 @@
+# ORDERING: z x 227 -- applies after neutron-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-c45-cltr (make_opencl, pe_wrappers.c).
+From: Neutron <neutron@localhost>
+Subject: [PATCH] opencl: pass the application's context notify callback to the driver, as Windows does (cl-context-notify)
+
+What was seen (GitHub Discussion #73, pro-hi-tech, Strix Halo gfx1151, ROCm OpenCL 2.1 AMD-APP 3635.0, Premiere 26.3.2):
+"Mercury stayed 'Software Only' even though the GPU is visible." Their GPUSniffer +opencl trace shows Premiere's
+clCreateContext with a non-NULL pfn_notify, answered by "fixme:opencl:wrap_clCreateContext notify callback not supported",
+then three clCreateCommandQueueWithProperties and "* Not chosen because it isn't initialized.". The reporter asked whether
+the dropped callback is the difference.
+
+Mechanism: unix_wrappers.c passed NULL, NULL to the host clCreateContext/clCreateContextFromType, so whatever a driver
+reports through the callback never reached the application. Now the host gets a trampoline; it copies each message (text
+plus up to 64 KiB of private info) into a queue, and a PE thread of opencl.dll ("wine_opencl_notify", started on the first
+context created with a callback) waits for messages in a new unix call (notify_wait) and calls the application's function
+with its user_data. The host may call back from any thread, including its own non-Wine threads, so the application's code
+is never called from there (same pattern as winebus.sys's event thread). opencl.dll is pinned once the thread runs.
+Each message is also logged as warn:opencl ("driver message for callback ...").
+
+Windows behavior: Khronos clCreateContext: pfn_notify "will be used by the OpenCL implementation to report information on
+errors during context creation as well as errors that occur at runtime in this context. This callback function may be
+called asynchronously by the OpenCL implementation. It is the application's responsibility to ensure that the callback
+function is thread-safe." The Windows drivers keep it and call it.
+
+What this does NOT do: it does not fix #73 by itself. ROCm never stores or calls the callback (ROCm/clr
+opencl/amdocl/cl_context.cpp builds amd::Context from devices + properties only; rocclr/platform/context.cpp has no
+caller), and neither NVIDIA 615 nor Mesa Rusticl called it natively for size-0/oversized buffers, a bad queue property or
+an out-of-range read (lab, 0 callbacks, n=2). It is parity, and a channel for drivers that do report. The 16-byte record
+per context with a callback is kept for the context's life (no destructor callback in OpenCL 1.2 to free it). When
+pfn_notify is NULL the user_data still is not passed (unchanged). clBuildProgram's pfn_notify is still dropped (FIXME).
+
+Kill switch: NEUTRON_CL_NOTIFY=0 (the old behavior: FIXME, no callback to the host).
+
+Lab evidence (team d73d, 12-11, runtime 11.10-248 + these modules):
+- Rusticl llvmpipe (CPU rig, no GPU nodes), probe clnotify.exe: stock 248 = this build, identical results n=2 each, equal to
+  the native run. Lab-only injector (unix side, never shipped) sending one message from the calling Wine thread and one
+  from a plain host pthread: both delivered on the notify thread, user_data and 4-byte private info intact, 2/2 runs;
+  with NEUTRON_CL_NOTIFY=0: FIXME, 0 delivered.
+- NVIDIA OpenCL 3.0 (RTX 5070) + DXVK: cl-d3d11-conformance2.exe 93/93 PASS stock and new, n=2 each; clnotify.exe and
+  d73b's clinit.exe outputs byte-identical stock vs new, n=2 each.
+- Premiere 26.3.0 GPUSniffer, NVIDIA spoofed inside Wine's unix side as the reporter's gfx1151 (lab build): context shares
+  with the D3D11 device, 3 queues OK, device initialized, n=2 (same as before); with the 1st or 2nd queue forced to -6:
+  "returning 0000000000000000, errcode -6" then "Not chosen because it isn't initialized." (n=2); with the injector,
+  Premiere's own callback (00000001414F81D0, the reporter's address) received both messages, no crash.
+
+Part of release-249 (c45-c47, all dlls/opencl); folded by lab r249 from team d73d's d73b.
+--- a/dlls/opencl/make_opencl
++++ b/dlls/opencl/make_opencl
+@@ -664,6 +664,8 @@
+     next unless needs_unix_function( $_ );
+     print UNIX "    wrap_" . $_ . ",\n";
+ }
++# NEUTRON: not an OpenCL function: delivers the host driver's context notify messages (unix_wrappers.c)
++print UNIX "    wrap_notify_wait,\n";
+ print UNIX "};\n";
+ 
+ close(UNIX);
+@@ -679,12 +681,29 @@
+     print UNIXHEADER get_func_params( $_, $core_functions{$_} ), "\n";
+ }
+ 
++# NEUTRON: context notify messages from the host driver (unix_wrappers.c)
++print UNIXHEADER <<EOF
++/* NEUTRON: context notify messages from the host driver (unix_wrappers.c) */
++struct notify_wait_params
++{
++    char* buffer;
++    uint32_t size;
++    uint32_t errinfo_len;
++    uint32_t cb;
++    UINT64 pfn;
++    UINT64 user_data;
++};
++
++EOF
++;
++
+ print UNIXHEADER "enum opencl_funcs\n{\n";
+ foreach (sort keys %core_functions)
+ {
+     next unless needs_unix_function( $_ );
+     print UNIXHEADER "    unix_$_,\n";
+ }
++print UNIXHEADER "    unix_notify_wait,\n";
+ print UNIXHEADER "};\n";
+ 
+ close(UNIXHEADER);
+--- a/dlls/opencl/pe_wrappers.c
++++ b/dlls/opencl/pe_wrappers.c
+@@ -256,11 +256,86 @@
+ }
+ 
+ 
++/* NEUTRON (GitHub Discussion #73): context notify callbacks, see unix_wrappers.c. The host driver's messages are
++ * queued on the unix side; this thread takes them one by one and calls the application's function, from a thread of
++ * this process as a Windows driver would (the callback "may be called asynchronously"). The module is pinned once the
++ * thread runs, so it is never unloaded under it. */
++static BOOL notify_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_CL_NOTIFY" );
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
++static DWORD WINAPI notify_thread( void *arg )
++{
++    struct notify_wait_params params;
++    uint32_t size = 4096;
++    char *buffer = malloc( size );
++    NTSTATUS status;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_opencl_notify" );
++    for (;;)
++    {
++        void (WINAPI *pfn)(const char *, const void *, size_t, void *);
++
++        if (!buffer) return 1;
++        params.buffer = buffer;
++        params.size = size;
++        status = OPENCL_CALL( notify_wait, &params );
++        if (status == STATUS_BUFFER_TOO_SMALL)
++        {
++            free( buffer );
++            size = params.size;
++            buffer = malloc( size );
++            continue;
++        }
++        if (status) break;
++        pfn = (void *)(UINT_PTR)params.pfn;
++        WARN( "driver message for callback %p (user data %p): %s\n", pfn, (void *)(UINT_PTR)params.user_data,
++              debugstr_a( buffer ) );
++        pfn( buffer, params.cb ? buffer + params.errinfo_len + 1 : NULL, params.cb, (void *)(UINT_PTR)params.user_data );
++    }
++    free( buffer );
++    return 0;
++}
++
++static BOOL WINAPI start_notify_thread( INIT_ONCE *once, void *param, void **context )
++{
++    HMODULE module;
++    HANDLE thread;
++
++    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                             (const WCHAR *)notify_thread, &module ))
++        ERR( "failed to pin opencl.dll, error %lu\n", GetLastError() );
++    if (!(thread = CreateThread( NULL, 0, notify_thread, NULL, 0, NULL )))
++    {
++        ERR( "failed to start the notify thread, error %lu\n", GetLastError() );
++        return TRUE;
++    }
++    CloseHandle( thread );
++    return TRUE;
++}
++
++static void init_notify( void *pfn_notify )
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++    if (pfn_notify && notify_enabled()) InitOnceExecuteOnce( &once, start_notify_thread, NULL, NULL );
++}
++
++
+ cl_context WINAPI clCreateContext( const cl_context_properties *properties, cl_uint num_devices,
+         const cl_device_id *devices, void (WINAPI *pfn_notify)(const char *errinfo, const void *private_info,
+         size_t cb, void *user_data), void *user_data, cl_int *errcode_ret )
+ {
+     TRACE( "(%p, %u, %p, %p, %p, %p)\n", properties, num_devices, devices, pfn_notify, user_data, errcode_ret );
++    init_notify( pfn_notify );
+     return d3d11_create_context( properties, num_devices, devices, 0, FALSE, pfn_notify, user_data, errcode_ret );
+ }
+ 
+@@ -270,6 +345,7 @@
+         void *user_data, cl_int *errcode_ret )
+ {
+     TRACE( "(%p, %s, %p, %p, %p)\n", properties, wine_dbgstr_longlong(device_type), pfn_notify, user_data, errcode_ret );
++    init_notify( pfn_notify );
+     return d3d11_create_context( properties, 0, NULL, device_type, TRUE, pfn_notify, user_data, errcode_ret );
+ }
+ 
+--- a/dlls/opencl/unixlib.h
++++ b/dlls/opencl/unixlib.h
+@@ -807,6 +807,17 @@
+     const cl_event* event_list;
+ };
+ 
++/* NEUTRON: context notify messages from the host driver (unix_wrappers.c) */
++struct notify_wait_params
++{
++    char* buffer;
++    uint32_t size;
++    uint32_t errinfo_len;
++    uint32_t cb;
++    UINT64 pfn;
++    UINT64 user_data;
++};
++
+ enum opencl_funcs
+ {
+     unix_clBuildProgram,
+@@ -896,4 +907,5 @@
+     unix_clUnloadCompiler,
+     unix_clUnloadPlatformCompiler,
+     unix_clWaitForEvents,
++    unix_notify_wait,
+ };
+--- a/dlls/opencl/unix_private.h
++++ b/dlls/opencl/unix_private.h
+@@ -46,6 +46,7 @@
+ NTSTATUS wrap_clBuildProgram( void *args );
+ NTSTATUS wrap_clCreateContext( void *args );
+ NTSTATUS wrap_clCreateContextFromType( void *args );
++NTSTATUS wrap_notify_wait( void *args );
+ NTSTATUS wrap_clEnqueueNativeKernel( void *args );
+ NTSTATUS wrap_clSetEventCallback( void *args );
+ NTSTATUS wrap_clSetMemObjectDestructorCallback( void *args );
+--- a/dlls/opencl/unix_thunks.c
++++ b/dlls/opencl/unix_thunks.c
+@@ -670,4 +670,5 @@
+     wrap_clUnloadCompiler,
+     wrap_clUnloadPlatformCompiler,
+     wrap_clWaitForEvents,
++    wrap_notify_wait,
+ };
+--- a/dlls/opencl/unix_wrappers.c
++++ b/dlls/opencl/unix_wrappers.c
+@@ -21,8 +21,12 @@
+ #endif
+ 
+ #include "config.h"
++#include <pthread.h>
++#include <stddef.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include "unix_private.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(opencl);
+ 
+@@ -35,23 +39,139 @@
+                            params->options, NULL, NULL );
+ }
+ 
++/* NEUTRON (GitHub Discussion #73): the pfn_notify an application gives clCreateContext/clCreateContextFromType was
++ * dropped here ("notify callback not supported"), so a driver's own description of an error in the context never
++ * reached the application (Premiere logs what its callback receives). Khronos (clCreateContext): pfn_notify "will be
++ * used by the OpenCL implementation to report information on errors during context creation as well as errors that
++ * occur at runtime in this context. This callback function may be called asynchronously by the OpenCL implementation.
++ * It is the application's responsibility to ensure that the callback function is thread-safe." On Windows the driver
++ * keeps it and calls it. The host driver may call it from any thread, including its own threads that are not Wine
++ * threads, so it is never called from there: the host callback copies the message into a queue, and a PE thread of
++ * opencl.dll waits for messages in a unix call (notify_wait) and calls the application's function, the way winebus.sys
++ * delivers its host events. NEUTRON_CL_NOTIFY=0 turns it off (the old behavior: the host gets no callback). */
++struct notify_target
++{
++    UINT64 pfn;
++    UINT64 user_data;
++};
++
++struct notify_msg
++{
++    struct list entry;
++    UINT64 pfn;
++    UINT64 user_data;
++    uint32_t errinfo_len;
++    uint32_t cb;
++    char data[1];
++};
++
++static pthread_mutex_t notify_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t notify_cond = PTHREAD_COND_INITIALIZER;
++static struct list notify_msgs = LIST_INIT( notify_msgs );
++
++static BOOL notify_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_CL_NOTIFY" );
++        enabled = !(env && env[0] == '0');
++        if (!enabled) WARN( "NEUTRON_CL_NOTIFY=0: context notify callbacks are not passed to the driver\n" );
++    }
++    return enabled;
++}
++
++/* private_info is the implementation's own binary data; more than this is not copied (the text always is) */
++#define NOTIFY_MAX_PRIVATE_INFO 65536
++
++static void CL_CALLBACK host_context_notify( const char *errinfo, const void *private_info, size_t cb, void *user_data )
++{
++    const struct notify_target *target = user_data;
++    size_t len = errinfo ? strlen( errinfo ) : 0;
++    struct notify_msg *msg;
++
++    if (!private_info || cb > NOTIFY_MAX_PRIVATE_INFO) cb = 0;
++    if (len > 0xffff0000) len = 0xffff0000;
++    if (!(msg = malloc( offsetof( struct notify_msg, data[len + 1 + cb] ) ))) return;
++    msg->pfn = target->pfn;
++    msg->user_data = target->user_data;
++    msg->errinfo_len = len;
++    msg->cb = cb;
++    if (len) memcpy( msg->data, errinfo, len );
++    msg->data[len] = 0;
++    if (cb) memcpy( msg->data + len + 1, private_info, cb );
++
++    pthread_mutex_lock( &notify_mutex );
++    list_add_tail( &notify_msgs, &msg->entry );
++    pthread_cond_signal( &notify_cond );
++    pthread_mutex_unlock( &notify_mutex );
++}
++
++/* the target lives as long as the host context may call back; a context that was not created frees it */
++static struct notify_target *notify_target_create( void *pfn_notify, void *user_data )
++{
++    struct notify_target *target;
++
++    if (!pfn_notify) return NULL;
++    if (!notify_enabled())
++    {
++        FIXME( "notify callback not supported\n" );
++        return NULL;
++    }
++    if (!(target = malloc( sizeof(*target) ))) return NULL;
++    target->pfn = (UINT_PTR)pfn_notify;
++    target->user_data = (UINT_PTR)user_data;
++    return target;
++}
++
++NTSTATUS wrap_notify_wait( void *args )
++{
++    struct notify_wait_params *params = args;
++    struct notify_msg *msg;
++    uint32_t needed;
++
++    pthread_mutex_lock( &notify_mutex );
++    while (list_empty( &notify_msgs )) pthread_cond_wait( &notify_cond, &notify_mutex );
++    msg = LIST_ENTRY( list_head( &notify_msgs ), struct notify_msg, entry );
++    needed = msg->errinfo_len + 1 + msg->cb;
++    if (params->size < needed)
++    {
++        params->size = needed;
++        pthread_mutex_unlock( &notify_mutex );
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++    list_remove( &msg->entry );
++    pthread_mutex_unlock( &notify_mutex );
++
++    memcpy( params->buffer, msg->data, needed );
++    params->errinfo_len = msg->errinfo_len;
++    params->cb = msg->cb;
++    params->pfn = msg->pfn;
++    params->user_data = msg->user_data;
++    free( msg );
++    return STATUS_SUCCESS;
++}
++
+ NTSTATUS wrap_clCreateContext( void *args )
+ {
+     struct clCreateContext_params *params = args;
++    struct notify_target *target = notify_target_create( params->pfn_notify, params->user_data );
+ 
+-    if (params->pfn_notify) FIXME( "notify callback not supported\n" );
+     *params->__retval = clCreateContext( params->properties, params->num_devices, params->devices,
+-                                         NULL, NULL, params->errcode_ret );
++                                         target ? host_context_notify : NULL, target, params->errcode_ret );
++    if (!*params->__retval) free( target );
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS wrap_clCreateContextFromType( void *args )
+ {
+     struct clCreateContextFromType_params *params = args;
++    struct notify_target *target = notify_target_create( params->pfn_notify, params->user_data );
+ 
+-    if (params->pfn_notify) FIXME( "notify callback not supported\n" );
+     *params->__retval = clCreateContextFromType( params->properties, params->device_type,
+-                                                 NULL, NULL, params->errcode_ret );
++                                                 target ? host_context_notify : NULL, target, params->errcode_ret );
++    if (!*params->__retval) free( target );
+     return STATUS_SUCCESS;
+ }
+ 
