@@ -679,9 +679,7 @@ ending at 1843; patched, primary (0,0), Premiere maximized at exactly the monito
 Premiere's Audio Hardware list (MME only; Premiere has no WASAPI choice) showed every device cut to 31 characters and both
 Scarlett Solo inputs as "Microphone (Scarlett Solo (3rd " (operator, while testing Neutron#17). MME's szPname is
 MAXPNAMELEN WCHARs and winmm fills it with the endpoint's friendly name cut to fit — Windows cuts too, but its friendly
-name is "<endpoint> (i77-258 note: 258 = 257 (v11.10-257, 625a24b) + c66 xproc-dpi-awareness (server + win32u, lab i77). GitHub Neutron#77 (Photoshop 2027 CEP panel, clicks land up-left of the arrow at 105% with Neutron at 100%). LOCAL test build, unpublished.)
-
-> (<adapter>)", so what tells a card's endpoints apart comes first; mmdevapi named every endpoint
+name is "<endpoint> (<adapter>)", so what tells a card's endpoints apart comes first; mmdevapi named every endpoint
 "Microphone (<PulseAudio description>)" / "Speakers (…)", and that description is "<card> <endpoint>". winepulse now splits
 the description into card (PipeWire `device.description`, or for PulseAudio the part before `device.profile.description`)
 and endpoint and returns them for DEVPKEY_Device_DeviceDesc / DEVPKEY_DeviceInterface_FriendlyName (monitors keep
@@ -1692,6 +1690,10 @@ Kill switch: NEUTRON_UAH_MENU=0. Lab: smoke183 2/2, 185rc 2/2. Lab candidate 11.
 
 > (release-246 note: 246 = released 245 (v11.10-245, edac848) + c38 only.)
 
+> (r259 note: 259 = published pre-release 258 (v11.10-258, 8297d73) + c67 vpbuf (win32u + winewayland, external PR #6 by Randy Northrup, present-failure part reworked) + c68 winhttp-gzip-partial-read (winhttp, hunks 1 and 3 of external PR #9's c66-wh by Randy Northrup), lab r259. LOCAL test build, unpublished. This commit also moves the i77-258 note out of the winepulse entry, where 258's commit had inserted it mid-sentence.)
+
+> (i77-258 note: 258 = 257 (v11.10-257, 625a24b) + c66 xproc-dpi-awareness (server + win32u, lab i77). GitHub Neutron#77 (Photoshop 2027 CEP panel, clicks land up-left of the arrow at 105% with Neutron at 100%). LOCAL test build, unpublished.)
+
 > (c2tip-257 note: 257 = 256 (release-256, 69fc919) + c62 x11-decor-client (winex11, lab cinn, the patch file used as delivered, sha256 644e585d..., with the house header lines added on top) + c63 il-overlay-alpha (comctl32 imagelist) + c64 lv-smallcol (comctl32 listview, returns FALSE since the c2tip2 rebuild) + c65 lv-group-newitem (comctl32 listview, lab c2tip2), c63/c64 lab c2tip. Construct 2 tester feedback 12-13. LOCAL test build, unpublished.)
 
 > (release-256 note: 256 = 255 (release-255, 133c593) + c59 follow-own-place (winewayland) + c61 pointer-monitor-virt / grab-output-unmapped (winewayland + win32u), both from lab prpanel, the patch files used as delivered (sha256-checked). c60 (dpichg-hold) is NOT included: Premiere 2026 never gets WM_DPICHANGED. LOCAL test build, unpublished.)
@@ -1713,6 +1715,12 @@ Kill switch: NEUTRON_UAH_MENU=0. Lab: smoke183 2/2, 185rc 2/2. Lab candidate 11.
 > (release-248 note: 248 = 247 (v11.10-247, 175bcc2) + c42 + c43 + c44. LOCAL test build, unpublished; rebuilt 12-11 with c43, again with c44 after Windows round 93 (the owner had not installed any 248).)
 
 > (release-247 note: 247 = 246 (release-246, 417e311) + c39 + c40 + c41. LOCAL test build, unpublished; rebuilt 12-10 after Windows round 89, again after round 90 (c39 only), and again with c41 (wheel clicks in whole notches; the owner had installed the round-90 build).)
+
+### patch 228c67 — `…z×228-c67-vpbuf.mypatch` — win32u, winewayland: every wp_viewport source stays inside the buffer it applies to — external PR #6 (Randy Northrup, GitHub RandyNorthrup), labs pr6 + r259 (12-16) — IN 11.10-259 (r259, LOCAL test build, unpublished)
+dlls/win32u/vulkan.c (win32u_vkQueuePresentKHR), dlls/winewayland.drv/wayland_surface.c (px overlay source from the attached buffer's size; client crop endpoints clamped in wl_fixed_t; set_source refuses a source past the buffer; detach / no-toplevel / early returns unset or clamp it). Their report: Premiere Pro 2027 Export workspace / panel resizes at scale 2 ended the client with "wp_viewport: error 2 (out_of_buffer)". Changed vs the PR: a size-changing present keeps setting the new buffer size BEFORE the present (the PR's transient 0 let the resize-client-sync late-child check skip the child and moved every crop one commit late); a FAILED present restores the old size and re-runs client_surface_update() before client_surface_present commits. KWin 6.8.4 and mutter 51 never raise out_of_buffer (lab probe). Kill switch NEUTRON_VPBUF=0 (= 258 in all three places). Lab: team/pr6 + team/r259 NOTES.md.
+
+### patch 228c68 — `…z×228-c68-whgzfl.mypatch` — winhttp: a gzip/deflate refill appends after unread bytes; each encoding decoded only when its flag is set — external PR #9 c66-wh hunks 1 + 3 (Randy Northrup, GitHub RandyNorthrup), labs prrev + r259 (12-16) — IN 11.10-259 (r259, LOCAL test build, unpublished)
+dlls/winhttp/request.c (gzip_fill_buffer offset = buf->size; per-flag WINHTTP_DECOMPRESSION_FLAG_GZIP / _DEFLATE check). Mechanism (SOLID, lab gzip probe): read_data_stream() refills while unread decompressed bytes remain and inflate wrote over them from offset 0 -- right length, wrong content (300000-byte body read 100 B then 64 KiB: checksum ffdd205d on 256/258, 0ce51619 expected). NOT taken: the PR's hunk 2 (deleting Content-Encoding), which also changed what "Zj winhttp-gzip-stale-content-length" and NEUTRON_WINHTTP_GZIP_HEADERS=0 report. Kill switch NEUTRON_WINHTTP_GZIP_FILL=0. Lab: team/prrev + team/r259 NOTES.md.
 
 ### patch 228c66 — `…z×228-c66-xdpiaw.mypatch` — server, win32u: GetProcessDpiAwareness answers for another process — GitHub #77 Coolorus CEP panel in Photoshop 2027, lab i77 (12-16) — IN 11.10-258 (i77-258, LOCAL test build, unpublished)
 server/protocol.def + process.[ch] (set_process_dpi_context / get_process_dpi_context; the build's make_requests regenerates the protocol headers), dlls/win32u/sysparams.c. Reporter: "[Adobe Photoshop] Extensions (legacy) works but cursor point incorrecly". Mechanism (SOLID): CEPHtmlEngine goes per-monitor aware only when GetProcessDpiAwarenessInternal(host process) says per-monitor; Wine answered unaware for any other process, so CEF ran system aware inside Photoshop 2027's per-monitor panel and its windows came out 1.05x the panel wherever monitor dpi != system dpi. Windows: the awareness of the process the handle names. Kill switch NEUTRON_XPROC_DPI_AWARE=0. Lab: team/i77 NOTES.md.
