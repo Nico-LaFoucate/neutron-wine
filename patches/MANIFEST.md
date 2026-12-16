@@ -2838,3 +2838,8 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### patch c63 — `…z×228-c63-cl1` (present Mesa Rusticl on Intel GPUs as Intel OpenCL)
+`dlls/opencl/pe_wrappers.c`: presents Mesa Rusticl Intel devices (`CL_DEVICE_VENDOR_ID == 0x8086`, when no native Intel Compute Runtime / NEO platform is present) with Intel OpenCL platform/vendor strings, device properties, and Gen8–Gen9.5 EU×8 compute-unit scaling so Adobe `GPUSniffer.exe` and Premiere Pro 2027 enable OpenCL acceleration on Intel Gen8–Gen9.5 iGPUs dropped by Intel's NEO driver (e.g. Intel UHD Graphics 617 PCI `8086:87c0`).
+Kill switch: `NEUTRON_CL_PRESENT_INTEL=0`. Lab test switch: `NEUTRON_CL_PRESENT_INTEL_TEST=1` (presents any Rusticl device as Intel UHD Graphics 617 so the path can be tested without Intel hardware).
+(Earlier `c64-cl2` and `c65-cl3` workarounds were dropped — all four underlying bugs were root-fixed upstream in Mesa 26.3.1: `iris` sub-buffer `IMAGE2D` offset, NIR top-down constant-pruning inliner, `intel/brw` sweep-line RA interference builder, and Rusticl lazy CSO + binary rebuild fix.)
