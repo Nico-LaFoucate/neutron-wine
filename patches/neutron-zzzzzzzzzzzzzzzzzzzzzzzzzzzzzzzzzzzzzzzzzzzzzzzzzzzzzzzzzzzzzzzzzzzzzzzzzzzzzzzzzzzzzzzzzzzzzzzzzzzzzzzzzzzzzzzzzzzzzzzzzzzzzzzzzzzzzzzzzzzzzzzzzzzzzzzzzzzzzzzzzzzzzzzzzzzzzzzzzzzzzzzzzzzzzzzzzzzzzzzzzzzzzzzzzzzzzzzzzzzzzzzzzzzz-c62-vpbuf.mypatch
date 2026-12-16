@@ -1,0 +1,389 @@
+Subject: [PATCH] win32u,winewayland: Prevent wp_viewport out_of_buffer on overlay and swapchain resize
+
+Fixes fatal Wayland protocol disconnects ("wp_viewport: error 2: source
+rectangle ... extends outside of the content area ...") reproducible on
+Adobe Premiere Pro 2027 when switching between Edit and Export workspaces
+or clicking Export:
+
+1. neutron_px_overlay (dlls/winewayland.drv/wayland_surface.c):
+   - Slot selection checked only `ov->buf[i]->width == width` and omitted
+     `&& ov->buf[i]->height == height`, allowing a buffer of wrong height to
+     be reused.
+   - When all 3 SHM slots were busy (`buf == NULL`, no new wl_surface_attach),
+     `fw = width; fh = height;` computed wp_viewport_set_source against the
+     unattached incoming frame size instead of the currently attached buffer.
+   - When called with `pixels == NULL` (reposition), it picked the first
+     non-NULL `ov->buf[i]` (which can be an older busy buffer from a previous
+     window size such as 2504x1341 while the attached buffer is 536x1342!).
+   - Fix: Track `ov->attached_w` / `ov->attached_h` strictly on actual
+     `wl_surface_attach` (cleared on hide/destroy with source unset), require
+     exact `width && height` match for slot reuse, clamp endpoints in
+     `wl_fixed_t`, and always unset source when no valid rect fits.
+
+2. win32u_vkQueuePresentKHR (dlls/win32u/vulkan.c):
+   - Keep setting `buffer_width`/`buffer_height` to `swapchain->extents` before
+     `vkQueuePresentKHR` (so resize-sync threads never drop waits and clipped
+     panels never lag a frame). If `vkQueuePresentKHR` fails (`swapchain_res <
+     VK_SUCCESS`), restore `old_extents[i]` and re-run `client_surface_update`
+     before `client_surface_present` commits.
+
+3. wayland_surface_reconfigure_client & early returns (wayland_surface.c):
+   - Convert and clamp endpoints (`fx, fy, fx2, fy2`) in `wl_fixed_t` before
+     passing `(fx2 - fx, fy2 - fy)` so floating-point rounding never exceeds
+     `wl_fixed_from_int(bw/bh)` by 1/256.
+   - Initialize `vp_src` to `-1`, enforce buffer-bounds invariant in
+     `neutron_client_set_source`, and clamp/unset `vp_src` on every early
+     return (`neutron_keepclient`, detach, missing win_data).
+
+Kill switch: NEUTRON_VPBUF=0 restores pre-patch behavior in both win32u and
+winewayland.drv.
+
+Signed-off-by: Randy Northrup <randy.northrup@gmail.com>
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2082,15 +2082,34 @@
+     return 1;
+ }
+ 
++static int neutron_vpbuf_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "NEUTRON_VPBUF" );
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
+ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+ {
+     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
+     struct vulkan_queue *queue = vulkan_queue_from_handle( client_queue );
+     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
++    VkExtent2D old_extents_buffer[16], *old_extents = old_extents_buffer;
+     struct vulkan_device *device = queue->device;
+     const VkSwapchainKHR *client_swapchains;
+     const uint64_t *neutron_ids, *neutron_ids2;
+     VkResult res;
+ 
+     TRACE( "queue %p, present_info %p\n", queue, present_info );
+ 
+-    if (present_info->swapchainCount > ARRAY_SIZE(swapchains_buffer) &&
+-        !(swapchains = malloc( present_info->swapchainCount * sizeof(*swapchains) )))
+-        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (present_info->swapchainCount > ARRAY_SIZE(swapchains_buffer))
++    {
++        if (!(swapchains = malloc( present_info->swapchainCount * sizeof(*swapchains) )))
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++        if (!(old_extents = malloc( present_info->swapchainCount * sizeof(*old_extents) )))
++        {
++            free( swapchains );
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++        }
++    }
+ 
+     for (uint32_t i = 0; i < present_info->waitSemaphoreCount; i++)
+     {
+@@ -2120,6 +2139,8 @@
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+         struct surface *surface = swapchain->surface;
+         /* NEUTRON: claim the surface for this present (see present_busy in gdi_driver.h); a driver holds it
+          * only for a few requests, never across a wait */
+         while (InterlockedCompareExchange( &surface->client->present_busy, 1, 0 )) NtYieldExecution();
++        old_extents[i].width = surface->client->buffer_width;
++        old_extents[i].height = surface->client->buffer_height;
+         /* NEUTRON: the size of the image this present shows, for drivers that crop it (see gdi_driver.h) */
+         surface->client->buffer_width = swapchain->extents.width;
+         surface->client->buffer_height = swapchain->extents.height;
+         client_surface_update( surface->client );
+     }
+@@ -2137,6 +2158,15 @@
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+         VkResult swapchain_res = present_info->pResults ? present_info->pResults[i] : res;
+         struct surface *surface = swapchain->surface;
+         RECT client_rect;
+ 
++        /* If vkQueuePresentKHR failed after an extent change, no new buffer was attached: restore
++         * the previous buffer extents and re-update the surface before client_surface_present commits. */
++        if (swapchain_res < VK_SUCCESS && neutron_vpbuf_enabled() &&
++            (old_extents[i].width != swapchain->extents.width ||
++             old_extents[i].height != swapchain->extents.height))
++        {
++            surface->client->buffer_width = old_extents[i].width;
++            surface->client->buffer_height = old_extents[i].height;
++            client_surface_update( surface->client );
++        }
++
+         /* NEUTRON offscreen-present-wait (see above): the wait runs outside the present_busy claim, which is taken
+          * again (with this present's image size) for the copy */
+         if (swapchain_res >= VK_SUCCESS && surface->client->offscreen && (neutron_ids || neutron_ids2) &&
+@@ -2172,6 +2202,7 @@
+     }
+ 
+     if (swapchains != swapchains_buffer) free( swapchains );
++    if (old_extents != old_extents_buffer) free( old_extents );
+ 
+     if (TRACE_ON( fps ))
+     {
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -3437,9 +3437,29 @@
+     return enabled;
+ }
+ 
++static int neutron_vpbuf_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv("NEUTRON_VPBUF");
++        enabled = !(env && env[0] == '0');
++    }
++    return enabled;
++}
++
+ static void neutron_client_set_source(struct wayland_client_surface *client, wl_fixed_t x, wl_fixed_t y,
+                                       wl_fixed_t w, wl_fixed_t h)
+ {
++    if (!client->wp_viewport) return;
++    if (neutron_vpbuf_enabled() && x != wl_fixed_from_int(-1))
++    {
++        UINT bw = client->client.buffer_width, bh = client->client.buffer_height;
++        if (!bw || !bh || x < 0 || y < 0 || w <= 0 || h <= 0 ||
++            x + w > wl_fixed_from_int(bw) || y + h > wl_fixed_from_int(bh))
++        {
++            x = y = w = h = wl_fixed_from_int(-1);
++        }
++    }
+     if (client->vp_src[0] == x && client->vp_src[1] == y && client->vp_src[2] == w && client->vp_src[3] == h) return;
+     client->vp_src[0] = x; client->vp_src[1] = y; client->vp_src[2] = w; client->vp_src[3] = h;
+     wp_viewport_set_source(client->wp_viewport, x, y, w, h);
+@@ -3460,6 +3480,20 @@
+                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+ }
+ 
++static void neutron_client_clamp_source_to_buffer(struct wayland_client_surface *client)
++{
++    UINT bw = client->client.buffer_width, bh = client->client.buffer_height;
++    if (!neutron_vpbuf_enabled() || !client->wp_viewport || client->vp_src[0] == wl_fixed_from_int(-1)) return;
++    if (!bw || !bh ||
++        client->vp_src[0] < 0 || client->vp_src[1] < 0 ||
++        client->vp_src[2] <= 0 || client->vp_src[3] <= 0 ||
++        client->vp_src[0] + client->vp_src[2] > wl_fixed_from_int(bw) ||
++        client->vp_src[1] + client->vp_src[3] > wl_fixed_from_int(bh))
++    {
++        neutron_client_unset_source(client);
++    }
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure_client
+  *
+@@ -3631,21 +3655,30 @@
+ 
+             sx = max(0.0, min(sx, (double)bw)); sx2 = max(0.0, min(sx2, (double)bw));
+             sy = max(0.0, min(sy, (double)bh)); sy2 = max(0.0, min(sy2, (double)bh));
+-            if (sx2 - sx >= 1.0 && sy2 - sy >= 1.0 && nx2 > nx && ny2 > ny)
+             {
+-                x = nx; y = ny; width = nx2 - nx; height = ny2 - ny;
+-                neutron_client_set_source(client, wl_fixed_from_double(sx), wl_fixed_from_double(sy),
+-                                          wl_fixed_from_double(sx2 - sx), wl_fixed_from_double(sy2 - sy));
+-            }
+-            else
+-            {
+-                /* a sliver thinner than one logical pixel: treat as scrolled out */
+-                client->clipped_out = TRUE;
+-                wayland_surface_coords_from_window(surface, window->client_rect.left - window->rect.left - origin_x,
+-                                                   window->client_rect.top - window->rect.top - origin_y, &x, &y);
+-                width = height = 1;
+-                neutron_client_set_source(client, wl_fixed_from_int(0), wl_fixed_from_int(0),
+-                                          wl_fixed_from_int(1), wl_fixed_from_int(1));
++                wl_fixed_t max_w = wl_fixed_from_int(bw), max_h = wl_fixed_from_int(bh);
++                wl_fixed_t fx = wl_fixed_from_double(sx), fy = wl_fixed_from_double(sy);
++                wl_fixed_t fx2 = wl_fixed_from_double(sx2), fy2 = wl_fixed_from_double(sy2);
++
++                if (fx < 0) fx = 0;
++                if (fy < 0) fy = 0;
++                if (fx2 > max_w) fx2 = max_w;
++                if (fy2 > max_h) fy2 = max_h;
++                if (fx2 - fx >= wl_fixed_from_int(1) && fy2 - fy >= wl_fixed_from_int(1) && nx2 > nx && ny2 > ny)
++                {
++                    x = nx; y = ny; width = nx2 - nx; height = ny2 - ny;
++                    neutron_client_set_source(client, fx, fy, fx2 - fx, fy2 - fy);
++                }
++                else
++                {
++                    /* a sliver thinner than one logical pixel: treat as scrolled out */
++                    client->clipped_out = TRUE;
++                    wayland_surface_coords_from_window(surface, window->client_rect.left - window->rect.left - origin_x,
++                                                       window->client_rect.top - window->rect.top - origin_y, &x, &y);
++                    width = height = 1;
++                    neutron_client_set_source(client, wl_fixed_from_int(0), wl_fixed_from_int(0),
++                                              wl_fixed_from_int(1), wl_fixed_from_int(1));
++                }
+             }
+         }
+         if (neutron_wl_surf_diag() || (client->clipped_out && neutron_trace()))
+@@ -6100,7 +6133,11 @@
+     /* NEUTRON round-34 lock-order fix: win_data_mutex is taken ONLY here, AFTER
+      * all user-lock queries above; nothing inside this region may re-enter
+      * win32u user-lock-taking calls. */
+-    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (!(data = wayland_win_data_get(hwnd)))
++    {
++        neutron_client_clamp_source_to_buffer(surface);
++        return;
++    }
+ 
+     if (toplevel && visible)
+     {
+@@ -6114,8 +6151,10 @@
+     else if (neutron_keepclient() && toplevel && parent_visible)
+     {
+         /* Transiently hidden under a VISIBLE parent: leave the subsurface mapped. Destroying it
+-         * here orphans the wl_surface permanently (see neutron_keepclient()). */
++         * here orphans the wl_surface permanently (see neutron_keepclient()). Still clamp or unset
++         * any wp_viewport source crop that would exceed the upcoming smaller Vulkan buffer. */
+         static HWND kept[64]; static int nkept; int k; BOOL seen_k = FALSE;
++        neutron_client_clamp_source_to_buffer(surface);
+         for (k = 0; k < nkept && k < 64; k++) if (kept[k] == hwnd) { seen_k = TRUE; break; }
+         if (!seen_k && nkept < 64)
+         {
+@@ -6124,7 +6163,10 @@
+         }
+     }
+     else
++    {
++        neutron_client_unset_source(surface);
+         wayland_client_surface_attach_rect(surface, NULL, NULL, NULL); /* detach: no user calls */
++    }
+ 
+     wayland_win_data_release(data);
+ }
+@@ -6195,6 +6237,7 @@
+     client->wp_viewport =
+         wp_viewporter_get_viewport(process_wayland.wp_viewporter,
+                                     client->wl_surface);
++    client->vp_src[0] = client->vp_src[1] = client->vp_src[2] = client->vp_src[3] = wl_fixed_from_int(-1);
+     /* NEUTRON: give the viewport a destination IMMEDIATELY.
+      *
+      * The destination is what maps the buffer (device pixels) down to the surface's logical size.
+@@ -6630,6 +6673,7 @@
+ 
+     if (!toplevel)
+     {
++        neutron_client_unset_source(client);
+         if (client->wl_subsurface)
+         {
+             wl_subsurface_destroy(client->wl_subsurface);
+@@ -6643,6 +6687,7 @@
+ 
+     if (!(toplevel_data = wayland_win_data_get_nolock(toplevel)) || !(surface = toplevel_data->wayland_surface))
+     {
++        neutron_client_clamp_source_to_buffer(client);
+         wayland_client_surface_attach(client, NULL);
+         return;
+     }
+@@ -6666,6 +6711,7 @@
+                                             surface->wl_surface);
+         if (!client->wl_subsurface)
+         {
++            neutron_client_clamp_source_to_buffer(client);
+             ERR("Failed to create client wl_subsurface\n");
+             return;
+         }
+@@ -6934,6 +6980,7 @@
+     struct wp_viewport *wp_viewport;
+     struct wayland_shm_buffer *buf[NEUTRON_OVL_BUFS];
+     LONG busy[NEUTRON_OVL_BUFS];     /* set at attach, cleared by wl_buffer.release */
++    int attached_w, attached_h;      /* size of the wl_buffer currently attached to wl_surface */
+     int x, y, dst_w, dst_h;          /* last position/destination sent (surface coordinates) */
+     BOOL mapped, have_frame;
+ };
+@@ -6975,6 +7022,7 @@
+     ov->wl_subsurface = NULL;
+     ov->wl_surface = NULL;
+     ov->parent = NULL;
++    ov->attached_w = ov->attached_h = 0;
+     ov->mapped = ov->have_frame = FALSE;
+ }
+ 
+@@ -6982,8 +7030,12 @@
+ static void neutron_ovl_hide(struct neutron_px_overlay *ov)
+ {
+     if (!ov || !ov->wl_surface || !ov->mapped) return;
++    if (ov->wp_viewport)
++        wp_viewport_set_source(ov->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
++                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+     wl_surface_attach(ov->wl_surface, NULL, 0, 0);
+     wl_surface_commit(ov->wl_surface);
++    ov->attached_w = ov->attached_h = 0;
+     ov->mapped = FALSE;
+     ov->have_frame = FALSE;
+     wl_display_flush(process_wayland.wl_display);
+@@ -7106,7 +7158,9 @@
+                 wayland_shm_buffer_unref(ov->buf[i]);
+                 ov->buf[i] = NULL;
+             }
+-            if (slot < 0 && !ov->busy[i] && (!ov->buf[i] || ov->buf[i]->width == width)) slot = i;
++            if (slot < 0 && !ov->busy[i] &&
++                (!ov->buf[i] || (ov->buf[i]->width == width && ov->buf[i]->height == height)))
++                slot = i;
+         }
+         if (slot >= 0 && !ov->buf[slot])
+         {
+@@ -7120,26 +7174,44 @@
+             InterlockedExchange(&ov->busy[slot], 1);
+             wl_surface_attach(ov->wl_surface, buf->wl_buffer, 0, 0);
+             wl_surface_damage_buffer(ov->wl_surface, 0, 0, width, height);
++            ov->attached_w = buf->width;
++            ov->attached_h = buf->height;
+             ov->have_frame = TRUE;
+         }
+         /* all buffers still held by the compositor: keep the frame on screen, take the next one */
+     }
+ 
+-    /* source: the part of the frame inside the visible rect (the frame spans the target's whole client rect) */
+-    if (ov->buf[0] || ov->buf[1] || ov->buf[2])
++    /* source: strictly clamped to the wl_buffer actually attached to ov->wl_surface (NEVER
++     * the requested width/height when all buffers were busy, and NEVER an older busy buf[0]). */
++    if (ov->attached_w > 0 && ov->attached_h > 0)
+     {
+-        int fw = width, fh = height;
+-        if (!pixels)
+-            for (i = 0; i < NEUTRON_OVL_BUFS; i++) if (ov->buf[i]) { fw = ov->buf[i]->width; fh = ov->buf[i]->height; break; }
++        int fw = ov->attached_w, fh = ov->attached_h;
+         sx = (double)(vis.left - rect.left) * fw / (rect.right - rect.left);
+         sy = (double)(vis.top - rect.top) * fh / (rect.bottom - rect.top);
+         sx2 = (double)(vis.right - rect.left) * fw / (rect.right - rect.left);
+         sy2 = (double)(vis.bottom - rect.top) * fh / (rect.bottom - rect.top);
+         sx = max(0.0, min(sx, (double)fw)); sx2 = max(0.0, min(sx2, (double)fw));
+         sy = max(0.0, min(sy, (double)fh)); sy2 = max(0.0, min(sy2, (double)fh));
+-        if (sx2 - sx >= 1.0 && sy2 - sy >= 1.0)
+-            wp_viewport_set_source(ov->wp_viewport, wl_fixed_from_double(sx), wl_fixed_from_double(sy),
+-                                   wl_fixed_from_double(sx2 - sx), wl_fixed_from_double(sy2 - sy));
++        {
++            wl_fixed_t max_w = wl_fixed_from_int(fw), max_h = wl_fixed_from_int(fh);
++            wl_fixed_t fx = wl_fixed_from_double(sx), fy = wl_fixed_from_double(sy);
++            wl_fixed_t fx2 = wl_fixed_from_double(sx2), fy2 = wl_fixed_from_double(sy2);
++
++            if (fx < 0) fx = 0;
++            if (fy < 0) fy = 0;
++            if (fx2 > max_w) fx2 = max_w;
++            if (fy2 > max_h) fy2 = max_h;
++            if (fx2 - fx >= wl_fixed_from_int(1) && fy2 - fy >= wl_fixed_from_int(1))
++                wp_viewport_set_source(ov->wp_viewport, fx, fy, fx2 - fx, fy2 - fy);
++            else
++                wp_viewport_set_source(ov->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
++                                       wl_fixed_from_int(-1), wl_fixed_from_int(-1));
++        }
++    }
++    else
++    {
++        wp_viewport_set_source(ov->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
++                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+     }
+     wp_viewport_set_destination(ov->wp_viewport, x2 - x, y2 - y);
+     wl_surface_commit(ov->wl_surface);

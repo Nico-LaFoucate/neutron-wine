@@ -2838,3 +2838,10 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### patch c62 — `…z×228-c62-vpbuf` (wp_viewport error 2 `out_of_buffer` on overlay & Vulkan swapchain resize)
+Fixes three independent causes of fatal Wayland `wp_viewport: error 2 (out_of_buffer)` enforced by strict Wayland compositors (Smithay / `neodesk-comp`) at `scale = 2` during Adobe Premiere Pro 2027 Export workspace switches and floating/fullscreen transitions:
+1. `neutron_px_overlay` (`dlls/winewayland.drv/wayland_surface.c`): tracks `ov->attached_w` / `ov->attached_h` strictly on actual `wl_surface_attach` (cleared on hide/destroy with `wp_viewport_set_source(-1,-1,-1,-1)`), avoids overwriting viewport dimensions when all 3 SHM slots are busy, and avoids falling back to stale busy `ov->buf[0]` dimensions on `pixels == NULL` reposition.
+2. `win32u_vkQueuePresentKHR` (`dlls/win32u/vulkan.c`): saves previous `buffer_width`/`buffer_height` before setting the new extents prior to `vkQueuePresentKHR` (keeping resize-sync and clipped-panel crop on the same commit), and on failed present restores the old extents and reruns `client_surface_update` before committing.
+3. `wayland_surface_reconfigure_client` (`dlls/winewayland.drv/wayland_surface.c`): clamps crop endpoints `(fx, fy, fx2, fy2)` in `wl_fixed_t` before computing width/height, initializes `vp_src` fields to `-1`, enforces bounds in `neutron_client_set_source`, and unsets `vp_src` before detach.
+Kill switch: `NEUTRON_VPBUF=0`.
