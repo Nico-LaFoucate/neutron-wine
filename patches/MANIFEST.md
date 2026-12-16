@@ -2838,3 +2838,10 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### clean-room `mspatcha` PA19 PE32 + >32 MiB delta engine + `NormalizeFileForPatchSignature`
+Replaces `mspatcha-pa19-lindobe-0097.mypatch` with an independent, clean-room LGPL-2.1-or-later / MIT implementation of Windows `mspatcha.dll` PA19 PE32 delta support authored from stock Wine `dlls/mspatcha`, public Microsoft PatchAPI/PE-COFF documentation, MIT-licensed `jlevere/msdelta` (`src/pe/lock_prefixes.rs`, Copyright (c) 2025 Jackson Leverett), and black-box verification against Adobe's genuine MSP:
+- PE32 normalization (`PeUnbinder` + `.idata` RW, `LoadConfig32` LOCK-prefix `0xF0` restoration with `available >= 64` and section eligibility check, base relocations, COFF & resource directory timestamps, PE checksum) and `NormalizeFileForPatchSignature()` (`0`/`1`/`2` return semantics + ignore/retain range zeroing).
+- PA19 header decoding (`options_2` + custom window byte `0x00010000`, raw UINT32 vs SVLI-delta COFF timestamp, resource timestamp when `PATCH_OPTION_NO_RESTIMEFIX` is clear, cumulative `(old_rva, new_rva)` rift tables), PE32 rift preprocessing, and >max_window LZXD input handling.
+- Kill switch: `NEUTRON_MSPATCHA_PA19=0`.
+- Tested: Wine `dlls/mspatcha/tests/apply_patch` 2,161/2,161 pass (`NEUTRON_MSPATCHA_PA19=0`: 2,145/2,145 pass, 1 skipped); real `AcrobatDCx64Upd2600322210.msp` (Acrobat DC 26.003.22210): 3,967/3,967 size-matching deltas (including 1,617/1,617 PE32 deltas) pass exact target CRC-32 verification.

@@ -1,0 +1,1913 @@
+From: Randy Northrup <randy.northrup@gmail.com>
+Subject: [PATCH] mspatcha: clean-room PE32 PA19 normalization, rifts, and NormalizeFileForPatchSignature
+
+What we saw (Acrobat DC 26.003.22210 MSP installer `AcrobatDCx64Upd2600322210.msp`):
+Stock Wine `mspatcha.dll` fails every 32-bit PE delta in the MSP with
+ERROR_PATCH_PACKAGE_UNSUPPORTED (0x665) because `pa19.c` skips PE32 header
+normalization, rejects non-zero rift tables (`unknown_count`), rejects inputs
+larger than the LZXD max window, and stubs `NormalizeFileForPatchSignature`.
+
+Mechanism:
+PA19 deltas for 32-bit x86 PE images normalize the source image before matching
+its CRC-32 (unbind imports + mark `.idata` RW, restore x86 LOCK `0xF0` prefix
+bytes listed in `LoadConfig32.LockPrefixTable`, rebase to target `ImageBase`,
+set COFF and resource timestamps, recompute PE checksum), then preprocess the
+source through the header's cumulative `(old_rva, new_rva)` rift table so LZXD
+copy matches align across shifted sections (.reloc rebuild/remapping or inferred
+32-bit pointers, .rsrc tree/leaf RVAs, export/import tables, x86 near JMP/Jcc
+0xE9/0x0F 8x and CALL 0xE8 displacements). Inputs exceeding the LZXD max window
+still compute CRC-32 and PE32 preprocessing over the full source image while
+seeding LZXD history with the leading window slice.
+
+Fix:
+- `dlls/mspatcha/pa19.c`, `dlls/mspatcha/pa19.h`:
+  - Parse `options_2` (`PATCH_OPTION_EXTRA_FLAGS`) including the 1-byte custom
+    LZX window field (`options_2 & 0x00010000`), PE32 `new_image_base` + COFF
+    timestamp (SVLI delta from `timestamp` when `PATCH_OPTION_NO_TIMESTAMP` is
+    set, raw UINT32 when clear), resource timestamp when
+    `PATCH_OPTION_NO_RESTIMEFIX` is clear, and cumulative `(old_rva, new_rva)`
+    rift tables.
+  - Implement clean-room `pa19_normalize_pe32()` (PeUnbinder + `.idata` RW,
+    LoadConfig32 LOCK-prefix restoration to `0xF0` with `available >= 64` and
+    native section eligibility check, base relocations, COFF/resource timestamps,
+    PE checksum) and `pe32_apply_rifts()`.
+  - Handle already-exact target files per PatchAPI semantics
+    (`APPLY_OPTION_FAIL_IF_EXACT` -> `ERROR_PATCH_NOT_NECESSARY`, otherwise pass
+    through) and inputs larger than `max_window`.
+- `dlls/mspatcha/mspatcha_main.c`:
+  - Implement `NormalizeFileForPatchSignature()` calling `pa19_normalize_pe32()`
+    and zeroing ignore/retain ranges, returning `2` when modified, `1` when
+    unchanged, and `0` + `SetLastError()` on invalid parameters.
+- `dlls/mspatcha/tests/apply_patch.c`:
+  - Add unit tests covering `NormalizeFileForPatchSignature()` parameter checks,
+    ignore-range zeroing, PE32 LOCK-prefix `0x90 -> 0xF0` restoration, short
+    LoadConfig (<64 bytes), `PATCH_OPTION_NO_LOCKFIX`, rebase/timestamp, and
+    idempotent return value `1` vs `2`.
+
+Kill switch:
+`NEUTRON_MSPATCHA_PA19=0` disables PE32 normalization, rift preprocessing,
+`>max_window` handling, and `NormalizeFileForPatchSignature()`, restoring stock
+Wine behavior (`ERROR_PATCH_PACKAGE_UNSUPPORTED` / `ERROR_CALL_NOT_IMPLEMENTED`).
+
+Clean-room provenance & attribution:
+Written from scratch using public sources only:
+1. Stock Wine `dlls/mspatcha/{pa19.c,pa19.h,mspatcha_main.c,lzxd_dec.c}` (LGPL-2.1).
+2. Public Microsoft PatchAPI (`patchapi.h`, MSDN docs) and PE/COFF specification.
+3. Public MIT-licensed `jlevere/msdelta` (`src/pe/lock_prefixes.rs`,
+   `Copyright (c) 2025 Jackson Leverett`, MIT License) — `pe32_map_source_rva()`
+   and `LoadConfig32` LOCK-prefix `0xF0` restoration logic ported with MIT
+   copyright notice preserved in `pa19.c`.
+4. Black-box testing against Adobe's genuine `AcrobatDCx64Upd2600322210.msp`.
+Neutron's existing `0097` patch was never inspected.
+
+Test evidence:
+- Wine `dlls/mspatcha/tests/apply_patch`:
+  - Default: 2,161 executed, 0 failures, 0 skipped.
+  - `NEUTRON_MSPATCHA_PA19=0`: 2,145 executed, 0 failures, 1 skipped (matches stock).
+- Real `AcrobatDCx64Upd2600322210.msp` (Acrobat DC 26.003.22210, `PCW_CAB_ACR`
+  against base CABs `Core`/`Intermediate`/`Optional`/`Extras`/`Languages`/`AlfSdPack`):
+  - 3,967 / 3,967 size-matching PA19 deltas passed (including 1,617 / 1,617 PE32
+    deltas) with exact target CRC-32 match (the remaining 10 VC14 CRT merge-module
+    keys target an alternate 83,224-byte base CRT).
+  - With `NEUTRON_MSPATCHA_PA19=0`, sample PE32 deltas (`ace.dll`, `agm.dll`,
+    `AcroPDF.dll`, `bib.dll`, `cooltype.dll`) fail 0/5 with `0x665` as in stock Wine.
+
+Not covered:
+- None of the 3,977 PA19 files in `AcrobatDCx64Upd2600322210.msp` set
+  `options_2 & 0x00010000` or clear `PATCH_OPTION_NO_RESTIMEFIX` or clear
+  `PATCH_OPTION_NO_TIMESTAMP` on a PE32 delta; those header paths were verified
+  against synthetic/spec checks rather than a native MSP capture.
+- `PATCH_OPTION_INTERLEAVE_FILES` and `GetFilePatchSignature*` remain unimplemented.
+
+Signed-off-by: Randy Northrup <randy.northrup@gmail.com>
+---
+--- a/dlls/mspatcha/pa19.h
++++ b/dlls/mspatcha/pa19.h
+@@ -35,3 +35,8 @@
+     const ULONG apply_option_flags,
+     PATCH_PROGRESS_CALLBACK *progress_fn, void *progress_ctx,
+     const BOOL test_header_only);
++
++BOOL pa19_pe32_enabled(void);
++
++BOOL pa19_normalize_pe32(BYTE *buf, size_t size, DWORD flags,
++    UINT32 new_image_base, UINT32 new_pe_timestamp, UINT32 new_rsrc_timestamp);
+--- a/dlls/mspatcha/pa19.c
++++ b/dlls/mspatcha/pa19.c
+@@ -17,25 +17,45 @@
+  * License along with this library; if not, write to the Free Software
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  *
+- * TODO
+- * - Normalization of 32-bit PE executable files and reversal of special
+- *   processing of these executables is not implemented.
+- *   Without normalization, old files cannot be validated for patching. The
+- *   function NormalizeFileForPatchSignature() in Windows could be used to work
+- *   out exactly how normalization works.
+- *   Most/all of the special processing seems to be relocation of targets for
+- *   some jump/call instructions to match more of the old file and improve
+- *   compression. Patching of 64-bit exes works because mspatchc.dll does not
+- *   implement special processing of them. In 32-bit patches, the variable
+- *   named here 'unknown_count' seems to indicate presence of data related to
+- *   reversing the processing. The changes that must be reversed occur at some,
+- *   but not all, of the positions listed in the PE .reloc table.
++ * Clean-room PE32 PA19 support:
++ * - PE32 normalization (PeUnbinder / .idata RW, LoadConfig LOCK prefix
++ *   restoration, base relocation rebasing, PE header timestamp & checksum,
++ *   optional resource directory timestamp normalization).
++ * - PE32 rift preprocessing (non-executable & data directory ownership markers,
++ *   .reloc remapping & block table rebuild, inferred 32-bit pointer relocation
++ *   when no .reloc directory exists, .rsrc tree/leaf remapping, export & import
++ *   RVA remapping, x86 near JMP/Jcc 0xE9/0x0F 8x & CALL 0xE8 remapping).
++ * - Full >32 MiB input handling (LZXD predef capped to max_window while
++ *   retaining the full normalized/rifted old buffer for CRC32 & retain ranges).
++ *
++ * PE32 LOCK-prefix restoration (pe32_map_source_rva and LoadConfig32
++ * LockPrefixTable handling) is ported from jlevere/msdelta
++ * (src/pe/lock_prefixes.rs), Copyright (c) 2025 Jackson Leverett, MIT License:
++ *
++ *   Permission is hereby granted, free of charge, to any person obtaining a copy
++ *   of this software and associated documentation files (the "Software"), to deal
++ *   in the Software without restriction, including without limitation the rights
++ *   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ *   copies of the Software, and to permit persons to whom the Software is
++ *   furnished to do so, subject to the following conditions:
++ *
++ *   The above copyright notice and this permission notice shall be included in
++ *   all copies or substantial portions of the Software.
++ *
++ *   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ *   THE SOFTWARE.
+  */
+ 
+ #include <stdarg.h>
+ #include <stdlib.h>
+ 
+ #include "windef.h"
++#include "winbase.h"
+ #include "winternl.h"
+ #include "wine/debug.h"
+ 
+@@ -49,6 +69,21 @@
+ #define PA19_FILE_MAGIC 0x39314150
+ #define PATCH_OPTION_EXTRA_FLAGS 0x80000000
+ 
++BOOL pa19_pe32_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        WCHAR buf[16];
++        DWORD len = GetEnvironmentVariableW(L"NEUTRON_MSPATCHA_PA19", buf, ARRAY_SIZE(buf));
++        enabled = !(len == 1 && buf[0] == '0');
++        if (!enabled)
++            WARN("NEUTRON_MSPATCHA_PA19=0: PE32 PA19 support disabled\n");
++    }
++    return enabled != 0;
++}
++
+ static UINT32 compute_zero_crc32(UINT32 crc, INT_PTR len)
+ {
+     static const BYTE zero_buffer[1024];
+@@ -85,8 +120,10 @@
+  *          SVLI (OffsetInOldFile - (prevOffsetInOldFile + prevLengthInBytes));
+  *          SVLI (OffsetInNewFile - OffsetInOldFile);
+  *          UVLI LengthInBytes;
+- *      UVLI unknown_count; (a count of pairs of values related to the reversal of special
+- *                           processing done to improve compression of 32-bit executables)
++ *      UVLI rift_count; (cumulative (old_rva, new_rva) pairs for 32-bit PE preprocessing)
++ *      For each rift:
++ *          UVLI delta_old_rva;
++ *          SVLI delta_new_rva;
+  *      UVLI interleave_count; (present only if PATCH_OPTION_INTERLEAVE_FILES is set in options)
+  *          UVLI interleave_values[interleave_count * 3 - 1];
+  *      UVLI lzxd_input_size;
+@@ -99,6 +136,14 @@
+ 
+ 
+ #define MAX_RANGES 255
++#define PATCH_EXTRA_NO_E8_REWRITE    0x00000010
++#define PATCH_EXTRA_NO_RSRC_REWRITE  0x00000020
++#define PATCH_EXTRA_CUSTOM_WINDOW    0x00010000
++
++struct rift_entry {
++    UINT32 old_rva;
++    UINT32 new_rva;
++};
+ 
+ struct input_file_info {
+     size_t input_size;
+@@ -107,7 +152,8 @@
+     BYTE retain_range_count;
+     PATCH_IGNORE_RANGE ignore_table[MAX_RANGES];
+     PATCH_RETAIN_RANGE retain_table[MAX_RANGES];
+-    size_t unknown_count;
++    size_t rift_count;
++    struct rift_entry *rifts;
+     size_t stream_size;
+     const BYTE *stream_start;
+     int next_i;
+@@ -116,7 +162,12 @@
+ 
+ struct patch_file_header {
+     DWORD flags;
++    DWORD extra_flags;
++    BYTE max_window_code;
+     DWORD timestamp;
++    UINT32 new_image_base;
++    UINT32 new_pe_timestamp;
++    UINT32 new_rsrc_timestamp;
+     size_t patched_size;
+     DWORD patched_crc32;
+     unsigned input_file_count;
+@@ -144,6 +195,21 @@
+     | PATCH_OPTION_EXTRA_FLAGS)
+ 
+ 
++/* read a byte-aligned little-endian UINT16 from input and set error if eof
++ */
++static inline UINT16 read_raw_uint16(struct patch_file_header *ph)
++{
++    const BYTE *src = ph->src;
++
++    ph->src += 2;
++    if (ph->src > ph->end)
++    {
++        ph->err = ERROR_PATCH_CORRUPT;
++        return 0;
++    }
++    return src[0] | (src[1] << 8);
++}
++
+ /* read a byte-aligned little-endian UINT32 from input and set error if eof
+  */
+ static inline UINT32 read_raw_uint32(struct patch_file_header *ph)
+@@ -257,6 +323,1093 @@
+     return 0;
+ }
+ 
++static void free_patch_header_data(struct patch_file_header *ph)
++{
++    unsigned i;
++
++    if (!ph->file_table)
++        return;
++
++    for (i = 0; i < ph->input_file_count; ++i)
++        free(ph->file_table[i].rifts);
++
++    free(ph->file_table);
++    ph->file_table = NULL;
++}
++
++static inline UINT16 pe_rd16(const BYTE *p)
++{
++    return (UINT16)p[0] | ((UINT16)p[1] << 8);
++}
++
++static inline UINT32 pe_rd32(const BYTE *p)
++{
++    return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
++}
++
++static inline void pe_wr16(BYTE *p, UINT16 v)
++{
++    p[0] = (BYTE)(v & 0xFF);
++    p[1] = (BYTE)((v >> 8) & 0xFF);
++}
++
++static inline void pe_wr32(BYTE *p, UINT32 v)
++{
++    p[0] = (BYTE)(v & 0xFF);
++    p[1] = (BYTE)((v >> 8) & 0xFF);
++    p[2] = (BYTE)((v >> 16) & 0xFF);
++    p[3] = (BYTE)((v >> 24) & 0xFF);
++}
++
++static inline void pe_wr16_track(BYTE *p, UINT16 v, BOOL *modified)
++{
++    if (pe_rd16(p) != v)
++    {
++        pe_wr16(p, v);
++        *modified = TRUE;
++    }
++}
++
++static inline void pe_wr32_track(BYTE *p, UINT32 v, BOOL *modified)
++{
++    if (pe_rd32(p) != v)
++    {
++        pe_wr32(p, v);
++        *modified = TRUE;
++    }
++}
++
++struct pe32_section {
++    UINT32 vrva;
++    UINT32 vsz;
++    UINT32 rptr;
++    UINT32 rsz;
++    UINT32 chars;
++};
++
++struct pe32_info {
++    size_t nt_off;
++    size_t opt_off;
++    size_t sec_off;
++    UINT16 machine;
++    UINT16 nsec;
++    UINT32 image_base;
++    UINT32 size_of_image;
++    UINT32 size_of_headers;
++    UINT32 ndirs;
++    IMAGE_DATA_DIRECTORY dirs[IMAGE_NUMBEROF_DIRECTORY_ENTRIES];
++};
++
++static BOOL parse_pe32(const BYTE *buf, size_t size, struct pe32_info *pe)
++{
++    UINT32 lfanew;
++    UINT16 opt_sz;
++    UINT32 i;
++
++    memset(pe, 0, sizeof(*pe));
++    if (size < sizeof(IMAGE_DOS_HEADER) || pe_rd16(buf) != IMAGE_DOS_SIGNATURE)
++        return FALSE;
++
++    lfanew = pe_rd32(buf + 0x3C);
++    if ((size_t)lfanew > size || size - lfanew < 24 + 96)
++        return FALSE;
++    if (pe_rd32(buf + lfanew) != IMAGE_NT_SIGNATURE)
++        return FALSE;
++
++    pe->nt_off = lfanew;
++    pe->machine = pe_rd16(buf + lfanew + 4);
++    pe->nsec = pe_rd16(buf + lfanew + 6);
++    opt_sz = pe_rd16(buf + lfanew + 20);
++    pe->opt_off = lfanew + 24;
++    if (opt_sz < 96 || (size_t)opt_sz > size - pe->opt_off)
++        return FALSE;
++    if (pe_rd16(buf + pe->opt_off) != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
++        return FALSE;
++
++    pe->sec_off = pe->opt_off + opt_sz;
++    if ((size_t)pe->nsec * 40 > size - pe->sec_off)
++        return FALSE;
++
++    pe->image_base = pe_rd32(buf + pe->opt_off + 28);
++    pe->size_of_image = pe_rd32(buf + pe->opt_off + 56);
++    pe->size_of_headers = pe_rd32(buf + pe->opt_off + 60);
++    pe->ndirs = pe_rd32(buf + pe->opt_off + 92);
++    if (pe->ndirs > IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
++        pe->ndirs = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
++    if (96 + (size_t)pe->ndirs * 8 > opt_sz)
++        pe->ndirs = (opt_sz - 96) / 8;
++
++    for (i = 0; i < pe->ndirs; ++i)
++    {
++        pe->dirs[i].VirtualAddress = pe_rd32(buf + pe->opt_off + 96 + i * 8);
++        pe->dirs[i].Size = pe_rd32(buf + pe->opt_off + 96 + i * 8 + 4);
++    }
++    return TRUE;
++}
++
++static inline void pe32_get_section(const BYTE *buf, const struct pe32_info *pe, UINT16 idx, struct pe32_section *sec)
++{
++    const BYTE *p = buf + pe->sec_off + (size_t)idx * 40;
++    sec->vsz = pe_rd32(p + 8);
++    sec->vrva = pe_rd32(p + 12);
++    sec->rsz = pe_rd32(p + 16);
++    sec->rptr = pe_rd32(p + 20);
++    sec->chars = pe_rd32(p + 36);
++}
++
++static BOOL pe32_rva_to_off(const BYTE *buf, size_t size, const struct pe32_info *pe, UINT32 rva, size_t *out_off)
++{
++    UINT16 i;
++
++    for (i = 0; i < pe->nsec; ++i)
++    {
++        struct pe32_section sec;
++        UINT32 span;
++
++        pe32_get_section(buf, pe, i, &sec);
++        span = max(sec.vsz, sec.rsz);
++        if (rva >= sec.vrva && rva - sec.vrva < span)
++        {
++            UINT32 rel = rva - sec.vrva;
++            if (rel < sec.rsz && (size_t)sec.rptr < size && rel < size - sec.rptr)
++            {
++                *out_off = (size_t)sec.rptr + rel;
++                return TRUE;
++            }
++            return FALSE;
++        }
++    }
++    return FALSE;
++}
++
++static UINT32 pe32_checksum(const BYTE *buf, size_t size, size_t csum_off)
++{
++    UINT32 sum = 0;
++    size_t i, limit = size & ~(size_t)1;
++
++    for (i = 0; i < limit; i += 2)
++    {
++        if (i == csum_off || i == csum_off + 2)
++            continue;
++        sum += pe_rd16(buf + i);
++        sum = (sum & 0xFFFF) + (sum >> 16);
++    }
++    if (size & 1)
++    {
++        sum += buf[size - 1];
++        sum = (sum & 0xFFFF) + (sum >> 16);
++    }
++    sum = (sum & 0xFFFF) + (sum >> 16);
++    return sum + (UINT32)size;
++}
++
++/* Ported from jlevere/msdelta (src/pe/lock_prefixes.rs), Copyright (c) 2025 Jackson Leverett (MIT). */
++static BOOL pe32_map_source_rva(const BYTE *buf, size_t size, const struct pe32_info *pe,
++    UINT32 rva, size_t *out_off, size_t *out_avail)
++{
++    size_t offset = 0, avail = 0;
++
++    if (rva < pe->size_of_headers)
++    {
++        offset = rva;
++        avail = pe->size_of_headers - rva;
++    }
++    else
++    {
++        UINT16 i;
++        BOOL found = FALSE;
++
++        for (i = 0; i < pe->nsec; ++i)
++        {
++            struct pe32_section sec;
++            UINT64 end;
++
++            pe32_get_section(buf, pe, i, &sec);
++            end = (UINT64)sec.vrva + sec.rsz;
++            if (end > 0xFFFFFFFFull)
++                continue;
++            if (rva >= sec.vrva && rva < (UINT32)end)
++            {
++                UINT32 disp = rva - sec.vrva;
++                if ((UINT64)sec.rptr + disp > 0xFFFFFFFFull)
++                    return FALSE;
++                offset = (size_t)sec.rptr + disp;
++                avail = sec.rsz - disp;
++                found = TRUE;
++                break;
++            }
++        }
++        if (!found)
++            return FALSE;
++    }
++
++    if (offset == 0 || offset >= size)
++        return FALSE;
++    if (avail > size - offset)
++        avail = size - offset;
++    *out_off = offset;
++    *out_avail = avail;
++    return TRUE;
++}
++
++static void pe32_normalize_rsrc_timestamps(BYTE *buf, size_t size, size_t rsrc_off, size_t rsrc_limit,
++    size_t rel_off, UINT32 new_ts, BYTE *visited, int depth, BOOL *modified)
++{
++    size_t o;
++    UINT16 n_named, n_id;
++    UINT32 k;
++
++    if (depth > 16 || rel_off >= rsrc_limit || rsrc_limit - rel_off < 16)
++        return;
++    if (visited[rel_off >> 3] & (1u << (rel_off & 7)))
++        return;
++    visited[rel_off >> 3] |= (BYTE)(1u << (rel_off & 7));
++
++    o = rsrc_off + rel_off;
++    if (o > size || size - o < 16)
++        return;
++
++    pe_wr32_track(buf + o + 4, new_ts, modified);
++    n_named = pe_rd16(buf + o + 12);
++    n_id = pe_rd16(buf + o + 14);
++    for (k = 0; k < (UINT32)n_named + n_id; ++k)
++    {
++        size_t eo = o + 16 + (size_t)k * 8;
++        UINT32 dv;
++
++        if (eo > size || size - eo < 8)
++            break;
++        dv = pe_rd32(buf + eo + 4);
++        if (dv & 0x80000000u)
++            pe32_normalize_rsrc_timestamps(buf, size, rsrc_off, rsrc_limit,
++                dv & 0x7FFFFFFFu, new_ts, visited, depth + 1, modified);
++    }
++}
++
++BOOL pa19_normalize_pe32(BYTE *buf, size_t size, DWORD flags,
++    UINT32 new_image_base, UINT32 new_pe_timestamp, UINT32 new_rsrc_timestamp)
++{
++    struct pe32_info pe;
++    UINT16 sec_i;
++    BOOL modified = FALSE;
++
++    if (!parse_pe32(buf, size, &pe))
++        return FALSE;
++
++    /* Unbind imports and mark .idata readable + writable unless PATCH_OPTION_NO_BINDFIX is set */
++    if (!(flags & PATCH_OPTION_NO_BINDFIX))
++    {
++        size_t imp_off;
++        if (pe.ndirs > IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT
++            && pe.dirs[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].VirtualAddress)
++        {
++            pe_wr32_track(buf + pe.opt_off + 96 + IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT * 8, 0, &modified);
++            pe_wr32_track(buf + pe.opt_off + 96 + IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT * 8 + 4, 0, &modified);
++        }
++
++        if (pe.ndirs > IMAGE_DIRECTORY_ENTRY_IMPORT && pe.dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress
++            && pe32_rva_to_off(buf, size, &pe, pe.dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress, &imp_off))
++        {
++            while (imp_off <= size && size - imp_off >= 20)
++            {
++                UINT32 oft = pe_rd32(buf + imp_off);
++                UINT32 tds = pe_rd32(buf + imp_off + 4);
++                UINT32 fc = pe_rd32(buf + imp_off + 8);
++                UINT32 name = pe_rd32(buf + imp_off + 12);
++                UINT32 ft = pe_rd32(buf + imp_off + 16);
++
++                if (!oft && !tds && !fc && !name && !ft)
++                    break;
++                if (tds)
++                {
++                    pe_wr32_track(buf + imp_off + 4, 0, &modified);
++                    pe_wr32_track(buf + imp_off + 8, 0, &modified);
++                    if (oft && ft)
++                    {
++                        size_t oo, fo;
++                        if (pe32_rva_to_off(buf, size, &pe, oft, &oo)
++                            && pe32_rva_to_off(buf, size, &pe, ft, &fo))
++                        {
++                            while (oo <= size - 4 && fo <= size - 4)
++                            {
++                                UINT32 thunk = pe_rd32(buf + oo);
++                                pe_wr32_track(buf + fo, thunk, &modified);
++                                if (!thunk)
++                                    break;
++                                oo += 4;
++                                fo += 4;
++                            }
++                        }
++                    }
++                }
++                imp_off += 20;
++            }
++        }
++        /* Mark .idata section readable + writable (PeUnbinder behavior) */
++        for (sec_i = 0; sec_i < pe.nsec; ++sec_i)
++        {
++            size_t so = pe.sec_off + (size_t)sec_i * 40;
++            if (memcmp(buf + so, ".idata\0\0", 8) == 0)
++                pe_wr32_track(buf + so + 36, pe_rd32(buf + so + 36) | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, &modified);
++        }
++    }
++
++    /* Restore x86 LOCK prefixes (0xF0) at sites listed in LoadConfig32.LockPrefixTable
++     * unless PATCH_OPTION_NO_LOCKFIX is set.
++     * Ported from jlevere/msdelta (src/pe/lock_prefixes.rs), Copyright (c) 2025 Jackson Leverett (MIT). */
++    if (!(flags & PATCH_OPTION_NO_LOCKFIX) && pe.machine == IMAGE_FILE_MACHINE_I386
++        && pe.ndirs > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress)
++    {
++        UINT32 lc_rva = pe.dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
++        UINT32 lc_sz = pe.dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
++        size_t lco, lc_ext_avail, avail;
++
++        if (!pe32_map_source_rva(buf, size, &pe, lc_rva, &lco, &lc_ext_avail))
++            lco = lc_rva;
++        avail = (lco < size) ? min(size - lco, (size_t)lc_sz) : 0;
++        if (avail >= 64)
++        {
++            UINT32 table_va = pe_rd32(buf + lco + 32);
++            size_t table_off, table_avail;
++
++            if (table_va && pe32_map_source_rva(buf, size, &pe, table_va - pe.image_base, &table_off, &table_avail))
++            {
++                size_t idx, count = table_avail / 4;
++                for (idx = 0; idx < count; ++idx)
++                {
++                    UINT32 site_va = pe_rd32(buf + table_off + idx * 4);
++                    size_t site_off, site_avail;
++                    BOOL eligible = FALSE;
++
++                    if (!site_va)
++                        break;
++                    if (!pe32_map_source_rva(buf, size, &pe, site_va - pe.image_base, &site_off, &site_avail))
++                        continue;
++                    for (sec_i = 0; sec_i < pe.nsec; ++sec_i)
++                    {
++                        struct pe32_section sec;
++                        pe32_get_section(buf, &pe, sec_i, &sec);
++                        if ((size_t)sec.rptr <= site_off
++                            && site_off < (size_t)(UINT32)(sec.vrva + sec.vsz))
++                        {
++                            eligible = TRUE;
++                            break;
++                        }
++                    }
++                    if (eligible && buf[site_off] != 0xF0)
++                    {
++                        buf[site_off] = 0xF0;
++                        modified = TRUE;
++                    }
++                }
++            }
++        }
++    }
++
++    /* Rebase image and normalize PE header timestamp unless PATCH_OPTION_NO_REBASE is set */
++    if (!(flags & PATCH_OPTION_NO_REBASE))
++    {
++        UINT32 delta = new_image_base - pe.image_base;
++        if (delta && pe.ndirs > IMAGE_DIRECTORY_ENTRY_BASERELOC
++            && pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress
++            && pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size)
++        {
++            size_t ro;
++            if (pe32_rva_to_off(buf, size, &pe, pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress, &ro))
++            {
++                size_t p = ro;
++                size_t end = ro + min((size_t)pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size, size - ro);
++                while (p + 8 <= end)
++                {
++                    UINT32 page = pe_rd32(buf + p);
++                    UINT32 bsz = pe_rd32(buf + p + 4);
++                    size_t q;
++
++                    if (bsz < 8 || bsz > end - p)
++                        break;
++                    for (q = p + 8; q + 2 <= p + bsz; q += 2)
++                    {
++                        UINT16 ent = pe_rd16(buf + q);
++                        UINT16 type = ent >> 12;
++                        UINT16 off = ent & 0x0FFF;
++                        size_t fo;
++
++                        if (type == IMAGE_REL_BASED_HIGHLOW)
++                        {
++                            if (pe32_rva_to_off(buf, size, &pe, page + off, &fo) && fo <= size - 4)
++                                pe_wr32_track(buf + fo, pe_rd32(buf + fo) + delta, &modified);
++                        }
++                        else if (type == IMAGE_REL_BASED_HIGH)
++                        {
++                            if (pe32_rva_to_off(buf, size, &pe, page + off, &fo) && fo <= size - 2)
++                                pe_wr16_track(buf + fo, (UINT16)(pe_rd16(buf + fo) + (delta >> 16)), &modified);
++                        }
++                        else if (type == IMAGE_REL_BASED_LOW)
++                        {
++                            if (pe32_rva_to_off(buf, size, &pe, page + off, &fo) && fo <= size - 2)
++                                pe_wr16_track(buf + fo, (UINT16)(pe_rd16(buf + fo) + (delta & 0xFFFF)), &modified);
++                        }
++                        else if (type == IMAGE_REL_BASED_HIGHADJ)
++                        {
++                            if (q + 4 <= p + bsz && pe32_rva_to_off(buf, size, &pe, page + off, &fo) && fo <= size - 2)
++                            {
++                                INT32 adj = ((INT32)pe_rd16(buf + fo) << 16) + (INT16)pe_rd16(buf + q + 2) + (INT32)delta;
++                                pe_wr16_track(buf + fo, (UINT16)((adj + 0x8000) >> 16), &modified);
++                            }
++                            q += 2;
++                        }
++                    }
++                    p += bsz;
++                }
++            }
++        }
++        pe_wr32_track(buf + pe.opt_off + 28, new_image_base, &modified);
++        pe_wr32_track(buf + pe.nt_off + 8, new_pe_timestamp, &modified);
++    }
++
++    /* Normalize resource directory timestamps unless PATCH_OPTION_NO_RESTIMEFIX is set */
++    if (!(flags & PATCH_OPTION_NO_RESTIMEFIX) && pe.ndirs > IMAGE_DIRECTORY_ENTRY_RESOURCE
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size)
++    {
++        size_t rsrc_off;
++        if (pe32_rva_to_off(buf, size, &pe, pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress, &rsrc_off))
++        {
++            size_t rsrc_limit = min((size_t)pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size, size - rsrc_off);
++            BYTE *visited = calloc((rsrc_limit + 7) / 8 + 1, 1);
++            if (visited)
++            {
++                pe32_normalize_rsrc_timestamps(buf, size, rsrc_off, rsrc_limit, 0,
++                    new_rsrc_timestamp, visited, 0, &modified);
++                free(visited);
++            }
++        }
++    }
++
++    /* Recompute PE checksum unless PATCH_OPTION_NO_CHECKSUM is set */
++    if (!(flags & PATCH_OPTION_NO_CHECKSUM))
++        pe_wr32_track(buf + pe.opt_off + 64, pe32_checksum(buf, size, pe.opt_off + 64), &modified);
++
++    return modified;
++}
++
++static UINT32 rift_map_rva(const struct rift_entry *rifts, size_t count, UINT32 rva)
++{
++    size_t lo = 0, hi = count;
++
++    while (lo < hi)
++    {
++        size_t mid = lo + (hi - lo) / 2;
++        if (rifts[mid].old_rva <= rva)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    if (lo == 0)
++        return rva;
++    return rva + (rifts[lo - 1].new_rva - rifts[lo - 1].old_rva);
++}
++
++struct mapped_reloc {
++    UINT32 new_rva;
++    UINT16 type;
++};
++
++static int __cdecl compare_mapped_reloc(const void *a, const void *b)
++{
++    const struct mapped_reloc *ra = a;
++    const struct mapped_reloc *rb = b;
++    if (ra->new_rva < rb->new_rva)
++        return -1;
++    if (ra->new_rva > rb->new_rva)
++        return 1;
++    if (ra->type < rb->type)
++        return -1;
++    if (ra->type > rb->type)
++        return 1;
++    return 0;
++}
++
++static void pe32_rift_walk_rsrc(BYTE *buf, size_t size, size_t rsrc_off, size_t rsrc_limit,
++    UINT32 rsrc_rva, UINT32 new_rsrc_rva, size_t rel_off,
++    const struct rift_entry *rifts, size_t rift_count, BOOL rewrite_offsets, BYTE *visited, int depth)
++{
++    size_t o;
++    UINT16 n_named, n_id;
++    UINT32 k;
++
++    if (depth > 16 || rel_off >= rsrc_limit || rsrc_limit - rel_off < 16)
++        return;
++    if (visited[rel_off >> 3] & (1u << (rel_off & 7)))
++        return;
++    visited[rel_off >> 3] |= (BYTE)(1u << (rel_off & 7));
++
++    o = rsrc_off + rel_off;
++    if (o > size || size - o < 16)
++        return;
++
++    n_named = pe_rd16(buf + o + 12);
++    n_id = pe_rd16(buf + o + 14);
++    for (k = 0; k < (UINT32)n_named + n_id; ++k)
++    {
++        size_t eo = o + 16 + (size_t)k * 8;
++        UINT32 nv, dv, doff;
++
++        if (eo > size || size - eo < 8)
++            break;
++        nv = pe_rd32(buf + eo);
++        dv = pe_rd32(buf + eo + 4);
++
++        if ((nv & 0x80000000u) && rewrite_offsets)
++        {
++            UINT32 noff = nv & 0x7FFFFFFFu;
++            UINT32 nnoff = (rift_map_rva(rifts, rift_count, rsrc_rva + noff) - new_rsrc_rva) & 0x7FFFFFFFu;
++            pe_wr32(buf + eo, 0x80000000u | nnoff);
++        }
++
++        doff = dv & 0x7FFFFFFFu;
++        if (dv & 0x80000000u)
++        {
++            if (rewrite_offsets)
++            {
++                UINT32 ndoff = (rift_map_rva(rifts, rift_count, rsrc_rva + doff) - new_rsrc_rva) & 0x7FFFFFFFu;
++                pe_wr32(buf + eo + 4, 0x80000000u | ndoff);
++            }
++            pe32_rift_walk_rsrc(buf, size, rsrc_off, rsrc_limit, rsrc_rva, new_rsrc_rva,
++                doff, rifts, rift_count, rewrite_offsets, visited, depth + 1);
++        }
++        else
++        {
++            if (rewrite_offsets)
++            {
++                UINT32 ndoff = (rift_map_rva(rifts, rift_count, rsrc_rva + doff) - new_rsrc_rva) & 0x7FFFFFFFu;
++                pe_wr32(buf + eo + 4, ndoff);
++            }
++            if (doff < rsrc_limit && rsrc_limit - doff >= 16
++                && !(visited[doff >> 3] & (1u << (doff & 7))))
++            {
++                size_t deo = rsrc_off + doff;
++                visited[doff >> 3] |= (BYTE)(1u << (doff & 7));
++                if (deo <= size && size - deo >= 16)
++                    pe_wr32(buf + deo, rift_map_rva(rifts, rift_count, pe_rd32(buf + deo)));
++            }
++        }
++    }
++}
++
++static void pe32_apply_rifts(BYTE *buf, size_t size, const struct patch_file_header *ph, const struct input_file_info *fi)
++{
++    struct pe32_info pe;
++    BYTE *marker = NULL;
++    UINT16 sec_i;
++    UINT32 d_i;
++
++    if (!fi->rift_count || !fi->rifts || !parse_pe32(buf, size, &pe))
++        return;
++
++    marker = calloc(size, 1);
++    if (!marker)
++        return;
++
++    /* 0. Mark non-executable sections, PE headers, and all PE data directories.
++     * Note: PA19 does not fall back to a raw file offset when a directory RVA
++     * (such as IMAGE_DIRECTORY_ENTRY_SECURITY) does not map into any section;
++     * RvaToFileOffset yields 0, marking marker[0..dir.Size]. */
++    for (sec_i = 0; sec_i < pe.nsec; ++sec_i)
++    {
++        struct pe32_section sec;
++        pe32_get_section(buf, &pe, sec_i, &sec);
++        if (!(sec.chars & IMAGE_SCN_MEM_EXECUTE) && sec.rptr < size)
++        {
++            size_t len = min((size_t)sec.rsz, size - sec.rptr);
++            memset(marker + sec.rptr, 1, len);
++        }
++    }
++    if (pe.size_of_headers)
++        memset(marker, 3, min((size_t)pe.size_of_headers, size));
++    for (d_i = 0; d_i < pe.ndirs; ++d_i)
++    {
++        if (pe.dirs[d_i].VirtualAddress && pe.dirs[d_i].Size)
++        {
++            size_t fo = 0;
++            pe32_rva_to_off(buf, size, &pe, pe.dirs[d_i].VirtualAddress, &fo);
++            if (fo < size)
++                memset(marker + fo, 3, min((size_t)pe.dirs[d_i].Size, size - fo));
++        }
++    }
++
++    /* 1. Rewrite .reloc HIGHLOW targets and rebuild the .reloc block table,
++     * or run inferred 32-bit pointer relocation when no .reloc directory exists. */
++    if (pe.ndirs > IMAGE_DIRECTORY_ENTRY_BASERELOC
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size)
++    {
++        size_t ro;
++        if (pe32_rva_to_off(buf, size, &pe, pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress, &ro))
++        {
++            size_t rsz = min((size_t)pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size, size - ro);
++            size_t end = ro + rsz;
++            size_t p = ro;
++            size_t max_entries = rsz / 2;
++            struct mapped_reloc *entries = max_entries ? calloc(max_entries, sizeof(*entries)) : NULL;
++            size_t count = 0;
++
++            if (entries)
++            {
++                while (p + 8 <= end)
++                {
++                    UINT32 page = pe_rd32(buf + p);
++                    UINT32 bsz = pe_rd32(buf + p + 4);
++                    size_t q;
++
++                    if (bsz < 8 || bsz > end - p)
++                        break;
++                    for (q = p + 8; q + 2 <= p + bsz; q += 2)
++                    {
++                        UINT16 ent = pe_rd16(buf + q);
++                        UINT16 type = ent >> 12;
++                        UINT16 off = ent & 0x0FFF;
++                        UINT32 rva;
++
++                        if (type == IMAGE_REL_BASED_ABSOLUTE)
++                            continue;
++                        rva = page + off;
++                        if (count < max_entries)
++                        {
++                            entries[count].new_rva = rift_map_rva(fi->rifts, fi->rift_count, rva);
++                            entries[count].type = type;
++                            ++count;
++                        }
++                        if (type == IMAGE_REL_BASED_HIGHLOW)
++                        {
++                            size_t fo;
++                            if (pe32_rva_to_off(buf, size, &pe, rva, &fo) && fo <= size - 4)
++                            {
++                                UINT32 v;
++                                size_t k;
++                                for (k = 0; k < 4; ++k)
++                                    marker[fo + k] |= 1;
++                                v = pe_rd32(buf + fo);
++                                if (v >= pe.image_base && v - pe.image_base < pe.size_of_image)
++                                    pe_wr32(buf + fo, pe.image_base + rift_map_rva(fi->rifts, fi->rift_count, v - pe.image_base));
++                            }
++                        }
++                        else if (type == IMAGE_REL_BASED_HIGH || type == IMAGE_REL_BASED_LOW)
++                        {
++                            size_t fo;
++                            if (pe32_rva_to_off(buf, size, &pe, rva, &fo) && fo <= size - 2)
++                            {
++                                marker[fo] |= 1;
++                                marker[fo + 1] |= 1;
++                            }
++                        }
++                        else if (type == IMAGE_REL_BASED_HIGHADJ)
++                        {
++                            size_t fo;
++                            if (pe32_rva_to_off(buf, size, &pe, rva, &fo) && fo <= size - 2)
++                            {
++                                marker[fo] |= 1;
++                                marker[fo + 1] |= 1;
++                            }
++                            q += 2;
++                        }
++                    }
++                    p += bsz;
++                }
++
++                if (count > 0)
++                {
++                    size_t sec_avail = rsz;
++                    size_t out_len = 0;
++                    size_t i;
++
++                    for (sec_i = 0; sec_i < pe.nsec; ++sec_i)
++                    {
++                        struct pe32_section sec;
++                        pe32_get_section(buf, &pe, sec_i, &sec);
++                        if (pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress >= sec.vrva
++                            && pe.dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress - sec.vrva < max(sec.vsz, sec.rsz))
++                        {
++                            if (ro >= sec.rptr && sec.rsz > ro - sec.rptr)
++                                sec_avail = min((size_t)(sec.rsz - (ro - sec.rptr)), size - ro);
++                            break;
++                        }
++                    }
++
++                    qsort(entries, count, sizeof(*entries), compare_mapped_reloc);
++
++                    /* Compute required output size first */
++                    for (i = 0; i < count; )
++                    {
++                        UINT32 pg = entries[i].new_rva & ~0xFFFu;
++                        size_t nblk = 0;
++                        while (i < count && (entries[i].new_rva & ~0xFFFu) == pg)
++                        {
++                            ++nblk;
++                            ++i;
++                        }
++                        if (nblk & 1)
++                            ++nblk;
++                        out_len += 8 + nblk * 2;
++                    }
++
++                    /* Write rebuilt blocks in-place, truncating at sec_avail without zeroing tail */
++                    if (out_len > 0 && sec_avail > 0)
++                    {
++                        BYTE *tmp_rel = malloc(out_len);
++                        if (tmp_rel)
++                        {
++                            size_t wp = 0;
++                            for (i = 0; i < count; )
++                            {
++                                UINT32 pg = entries[i].new_rva & ~0xFFFu;
++                                size_t start_i = i;
++                                size_t nblk, j;
++
++                                while (i < count && (entries[i].new_rva & ~0xFFFu) == pg)
++                                    ++i;
++                                nblk = i - start_i;
++                                pe_wr32(tmp_rel + wp, pg);
++                                pe_wr32(tmp_rel + wp + 4, (UINT32)(8 + (nblk + (nblk & 1)) * 2));
++                                wp += 8;
++                                for (j = start_i; j < i; ++j)
++                                {
++                                    pe_wr16(tmp_rel + wp, (UINT16)((entries[j].type << 12) | (entries[j].new_rva & 0x0FFFu)));
++                                    wp += 2;
++                                }
++                                if (nblk & 1)
++                                {
++                                    pe_wr16(tmp_rel + wp, 0);
++                                    wp += 2;
++                                }
++                            }
++                            memcpy(buf + ro, tmp_rel, min(out_len, sec_avail));
++                            free(tmp_rel);
++                        }
++                    }
++                }
++                free(entries);
++            }
++        }
++    }
++    else if (!(ph->extra_flags & PATCH_EXTRA_NO_RSRC_REWRITE) && pe.size_of_image && pe.size_of_headers < size)
++    {
++        UINT32 first_sec_rva = 0x1000;
++        UINT32 img_start, img_end;
++        size_t pos = pe.size_of_headers;
++
++        if (pe.nsec)
++        {
++            struct pe32_section sec0;
++            pe32_get_section(buf, &pe, 0, &sec0);
++            if (sec0.vrva)
++                first_sec_rva = sec0.vrva;
++        }
++        img_start = pe.image_base + first_sec_rva;
++        img_end = pe.image_base + pe.size_of_image;
++
++        if (img_start > pe.image_base && img_end > img_start)
++        {
++            while (pos + 4 < size)
++            {
++                UINT32 v = pe_rd32(buf + pos);
++                if (v >= img_start && v < img_end)
++                {
++                    UINT32 nr = rift_map_rva(fi->rifts, fi->rift_count, v - pe.image_base);
++                    pe_wr32(buf + pos, pe.image_base + nr);
++                    marker[pos] |= 1;
++                    marker[pos + 1] |= 1;
++                    marker[pos + 2] |= 1;
++                    marker[pos + 3] |= 1;
++                    pos += 4;
++                }
++                else
++                {
++                    ++pos;
++                }
++            }
++        }
++    }
++
++    /* 2. Rewrite .rsrc tree offsets and leaf data RVAs unless PATCH_EXTRA_NO_RSRC_REWRITE is set */
++    if (!(ph->extra_flags & PATCH_EXTRA_NO_RSRC_REWRITE)
++        && pe.ndirs > IMAGE_DIRECTORY_ENTRY_RESOURCE
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size)
++    {
++        UINT32 rsrc_rva = pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
++        size_t rsrc_off;
++
++        if (pe32_rva_to_off(buf, size, &pe, rsrc_rva, &rsrc_off))
++        {
++            size_t rsrc_limit = min((size_t)pe.dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size, size - rsrc_off);
++            BYTE *visited = calloc((rsrc_limit + 7) / 8 + 1, 1);
++            if (visited)
++            {
++                UINT32 new_rsrc_rva = rift_map_rva(fi->rifts, fi->rift_count, rsrc_rva);
++                pe32_rift_walk_rsrc(buf, size, rsrc_off, rsrc_limit, rsrc_rva, new_rsrc_rva,
++                    0, fi->rifts, fi->rift_count, TRUE, visited, 0);
++                free(visited);
++            }
++        }
++    }
++
++    /* 3. Rewrite Export directory RVAs and claim owned bytes in marker */
++    if (pe.ndirs > IMAGE_DIRECTORY_ENTRY_EXPORT
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].Size)
++    {
++        size_t eo;
++        if (pe32_rva_to_off(buf, size, &pe, pe.dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress, &eo)
++            && eo <= size && size - eo >= 40)
++        {
++            UINT32 name = pe_rd32(buf + eo + 12);
++            UINT32 nfunc = pe_rd32(buf + eo + 20);
++            UINT32 nname = pe_rd32(buf + eo + 24);
++            UINT32 aof = pe_rd32(buf + eo + 28);
++            UINT32 aon = pe_rd32(buf + eo + 32);
++            UINT32 aono = pe_rd32(buf + eo + 36);
++            size_t fo;
++            UINT32 k;
++
++            if (name)
++                pe_wr32(buf + eo + 12, rift_map_rva(fi->rifts, fi->rift_count, name));
++            if (aof)
++            {
++                if (pe32_rva_to_off(buf, size, &pe, aof, &fo))
++                {
++                    for (k = 0; k < nfunc && fo + (size_t)k * 4 <= size - 4; ++k)
++                    {
++                        UINT32 v = pe_rd32(buf + fo + (size_t)k * 4);
++                        if (v)
++                            pe_wr32(buf + fo + (size_t)k * 4, rift_map_rva(fi->rifts, fi->rift_count, v));
++                        memset(marker + fo + (size_t)k * 4, 1, 4);
++                    }
++                }
++                pe_wr32(buf + eo + 28, rift_map_rva(fi->rifts, fi->rift_count, aof));
++            }
++            if (aon)
++            {
++                if (pe32_rva_to_off(buf, size, &pe, aon, &fo))
++                {
++                    for (k = 0; k < nname && fo + (size_t)k * 4 <= size - 4; ++k)
++                    {
++                        UINT32 v = pe_rd32(buf + fo + (size_t)k * 4);
++                        if (v)
++                            pe_wr32(buf + fo + (size_t)k * 4, rift_map_rva(fi->rifts, fi->rift_count, v));
++                        memset(marker + fo + (size_t)k * 4, 1, 4);
++                    }
++                }
++                pe_wr32(buf + eo + 32, rift_map_rva(fi->rifts, fi->rift_count, aon));
++            }
++            if (aono)
++                pe_wr32(buf + eo + 36, rift_map_rva(fi->rifts, fi->rift_count, aono));
++        }
++    }
++
++    /* 4. Rewrite Import directory descriptors and thunk RVAs and claim owned bytes in marker */
++    if (pe.ndirs > IMAGE_DIRECTORY_ENTRY_IMPORT
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress
++        && pe.dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].Size)
++    {
++        size_t io;
++        if (pe32_rva_to_off(buf, size, &pe, pe.dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress, &io))
++        {
++            while (io <= size && size - io >= 20)
++            {
++                UINT32 oft = pe_rd32(buf + io);
++                UINT32 tds = pe_rd32(buf + io + 4);
++                UINT32 fc = pe_rd32(buf + io + 8);
++                UINT32 name = pe_rd32(buf + io + 12);
++                UINT32 ft = pe_rd32(buf + io + 16);
++                UINT32 thunks[2] = { oft, (ft && ft != oft) ? ft : 0 };
++                int t;
++
++                if (!oft && !tds && !fc && !name && !ft)
++                    break;
++                for (t = 0; t < 2; ++t)
++                {
++                    size_t to;
++                    if (!thunks[t] || !pe32_rva_to_off(buf, size, &pe, thunks[t], &to))
++                        continue;
++                    while (to <= size - 4)
++                    {
++                        UINT32 v = pe_rd32(buf + to);
++                        if (!v)
++                            break;
++                        if (!(v & 0x80000000u))
++                            pe_wr32(buf + to, rift_map_rva(fi->rifts, fi->rift_count, v));
++                        memset(marker + to, 3, 4);
++                        to += 4;
++                    }
++                }
++                if (oft)
++                    pe_wr32(buf + io, rift_map_rva(fi->rifts, fi->rift_count, oft));
++                if (name)
++                    pe_wr32(buf + io + 12, rift_map_rva(fi->rifts, fi->rift_count, name));
++                if (ft)
++                    pe_wr32(buf + io + 16, rift_map_rva(fi->rifts, fi->rift_count, ft));
++                io += 20;
++            }
++        }
++    }
++
++    /* 5. Rewrite near JMP (0xE9) and near Jcc (0x0F 8x) displacements in executable sections */
++    for (sec_i = 0; sec_i < pe.nsec; ++sec_i)
++    {
++        struct pe32_section sec;
++        size_t i, slen, limit;
++
++        pe32_get_section(buf, &pe, sec_i, &sec);
++        if (!(sec.chars & IMAGE_SCN_MEM_EXECUTE) || sec.rptr >= size)
++            continue;
++        slen = min((size_t)sec.vsz, (size_t)sec.rsz);
++        limit = min((size_t)sec.rptr + slen, size);
++        i = sec.rptr;
++        while (i + 6 <= limit)
++        {
++            size_t d;
++            BOOL can_short;
++            BOOL overlap = FALSE;
++            size_t k, tfo;
++            INT32 orig, nrel;
++            UINT32 site_end, target;
++
++            if (buf[i] == 0xE9)
++            {
++                d = i;
++                can_short = TRUE;
++            }
++            else if (buf[i] == 0x0F && (buf[i + 1] & 0xF0) == 0x80)
++            {
++                d = i + 1;
++                can_short = !(marker[i] & 1);
++            }
++            else
++            {
++                ++i;
++                continue;
++            }
++
++            if (d + 5 > size)
++            {
++                ++i;
++                continue;
++            }
++            for (k = 0; k < 5; ++k)
++            {
++                if (marker[d + k] & 1)
++                {
++                    overlap = TRUE;
++                    break;
++                }
++            }
++            if (overlap)
++            {
++                ++i;
++                continue;
++            }
++
++            orig = (INT32)pe_rd32(buf + d + 1);
++            if (orig >= -128 && orig <= 127)
++            {
++                ++i;
++                continue;
++            }
++
++            site_end = sec.vrva + (UINT32)(d - sec.rptr) + 5;
++            target = site_end + (UINT32)orig;
++            if (!target || target >= pe.size_of_image
++                || !pe32_rva_to_off(buf, size, &pe, target, &tfo) || !tfo || (marker[tfo] & 1))
++            {
++                ++i;
++                continue;
++            }
++
++            nrel = (INT32)(rift_map_rva(fi->rifts, fi->rift_count, target)
++                - rift_map_rva(fi->rifts, fi->rift_count, site_end));
++            if (can_short && nrel >= -128 && nrel <= 127)
++            {
++                if (buf[d] == 0xE9)
++                {
++                    buf[d] = 0xEB;
++                    buf[d + 1] = (BYTE)nrel;
++                }
++                else
++                {
++                    buf[d - 1] = (BYTE)((buf[d] & 0x0F) | 0x70);
++                    buf[d] = (BYTE)nrel;
++                }
++            }
++            else if (nrel != orig)
++            {
++                pe_wr32(buf + d + 1, (UINT32)nrel);
++            }
++            i = d + 5;
++        }
++    }
++
++    /* 6. Rewrite relative CALL (0xE8) displacements unless PATCH_EXTRA_NO_E8_REWRITE is set */
++    if (!(ph->extra_flags & PATCH_EXTRA_NO_E8_REWRITE))
++    {
++        for (sec_i = 0; sec_i < pe.nsec; ++sec_i)
++        {
++            struct pe32_section sec;
++            size_t i, slen, limit;
++
++            pe32_get_section(buf, &pe, sec_i, &sec);
++            if (!(sec.chars & IMAGE_SCN_MEM_EXECUTE) || sec.rptr >= size)
++                continue;
++            slen = min((size_t)sec.vsz, (size_t)sec.rsz);
++            limit = min((size_t)sec.rptr + slen, size);
++            i = sec.rptr;
++            while (i + 5 <= limit)
++            {
++                BOOL overlap = FALSE;
++                size_t k, tfo;
++                INT32 orig, nrel;
++                UINT32 site_end, target;
++
++                if (buf[i] != 0xE8)
++                {
++                    ++i;
++                    continue;
++                }
++                for (k = 0; k < 5; ++k)
++                {
++                    if (marker[i + k] & 1)
++                    {
++                        overlap = TRUE;
++                        break;
++                    }
++                }
++                if (overlap)
++                {
++                    ++i;
++                    continue;
++                }
++                orig = (INT32)pe_rd32(buf + i + 1);
++                site_end = sec.vrva + (UINT32)(i - sec.rptr) + 5;
++                target = site_end + (UINT32)orig;
++                if (!target || target >= pe.size_of_image
++                    || !pe32_rva_to_off(buf, size, &pe, target, &tfo) || !tfo || (marker[tfo] & 1))
++                {
++                    ++i;
++                    continue;
++                }
++                nrel = (INT32)(rift_map_rva(fi->rifts, fi->rift_count, target)
++                    - rift_map_rva(fi->rifts, fi->rift_count, site_end));
++                if (nrel != orig)
++                    pe_wr32(buf + i + 1, (UINT32)nrel);
++                i += 5;
++            }
++        }
++    }
++
++    free(marker);
++}
++
+ static int read_header(struct patch_file_header *ph, const BYTE *buf, size_t size)
+ {
+     unsigned fileno;
+@@ -265,6 +1418,12 @@
+     ph->end = buf + size;
+ 
+     ph->file_table = NULL;
++    ph->extra_flags = 0;
++    ph->max_window_code = 0;
++    ph->timestamp = 0;
++    ph->new_image_base = 0;
++    ph->new_pe_timestamp = 0;
++    ph->new_rsrc_timestamp = 0;
+     ph->err = ERROR_SUCCESS;
+ 
+     if (read_raw_uint32(ph) != PA19_FILE_MAGIC)
+@@ -285,20 +1444,53 @@
+     /* additional 32-bit flag field */
+     if (ph->flags & PATCH_OPTION_EXTRA_FLAGS)
+     {
+-        TRACE("skipping extra flag field\n");
+-        (void)read_raw_uint32(ph);
++        ph->extra_flags = read_raw_uint32(ph);
++        TRACE("extra flags: 0x%08lx\n", ph->extra_flags);
++        if (pa19_pe32_enabled() && (ph->extra_flags & PATCH_EXTRA_CUSTOM_WINDOW))
++        {
++            if (ph->src >= ph->end)
++            {
++                ph->err = ERROR_PATCH_CORRUPT;
++                return -1;
++            }
++            ph->max_window_code = *ph->src++;
++            TRACE("custom max window code: %u\n", ph->max_window_code);
++        }
+     }
+ 
+     /* the meaning of PATCH_OPTION_NO_TIMESTAMP is inverted for decoding */
+-    if(ph->flags & PATCH_OPTION_NO_TIMESTAMP)
++    if (ph->flags & PATCH_OPTION_NO_TIMESTAMP)
+         ph->timestamp = read_raw_uint32(ph);
+ 
+-    /* not sure what this value is for, but its absence seems to mean only that timestamps
+-     * in the decompressed 32-bit exe are not modified */
++    /* 32-bit PE normalization metadata: new ImageBase high 16 bits + COFF timestamp */
+     if (!(ph->flags & PATCH_OPTION_NO_REBASE))
+     {
+-        TRACE("skipping rebase field\n");
+-        (void)read_uvli(ph);
++        if (pa19_pe32_enabled())
++        {
++            UINT16 ib_hi = read_raw_uint16(ph);
++            ph->new_image_base = (UINT32)ib_hi << 16;
++            if (ph->flags & PATCH_OPTION_NO_TIMESTAMP)
++                ph->new_pe_timestamp = ph->timestamp - (UINT32)read_svli(ph);
++            else
++                ph->new_pe_timestamp = read_raw_uint32(ph);
++            TRACE("pe32 new_image_base=0x%08x new_pe_timestamp=0x%08x\n",
++                ph->new_image_base, ph->new_pe_timestamp);
++        }
++        else
++        {
++            TRACE("skipping rebase field\n");
++            (void)read_uvli(ph);
++        }
++    }
++
++    /* resource directory timestamp when PATCH_OPTION_NO_RESTIMEFIX is clear */
++    if (pa19_pe32_enabled() && !(ph->flags & PATCH_OPTION_NO_RESTIMEFIX))
++    {
++        if (ph->flags & PATCH_OPTION_NO_TIMESTAMP)
++            ph->new_rsrc_timestamp = ph->timestamp - (UINT32)read_svli(ph);
++        else
++            ph->new_rsrc_timestamp = read_raw_uint32(ph);
++        TRACE("pe32 new_rsrc_timestamp=0x%08x\n", ph->new_rsrc_timestamp);
+     }
+ 
+     ph->patched_size = (size_t)read_uvli(ph);
+@@ -397,12 +1589,40 @@
+             }
+         }
+ 
+-        fi->unknown_count = (size_t)read_uvli(ph);
+-        if (fi->unknown_count)
+-        {
+-            FIXME("special processing of 32-bit executables not implemented.\n");
+-            ph->err = ERROR_PATCH_PACKAGE_UNSUPPORTED;
++        fi->rift_count = (size_t)read_uvli(ph);
++        if (ph->err != ERROR_SUCCESS)
+             return -1;
++        if (fi->rift_count)
++        {
++            UINT32 cur_old = 0, cur_new = 0;
++            size_t r;
++
++            if (!pa19_pe32_enabled())
++            {
++                FIXME("special processing of 32-bit executables disabled by NEUTRON_MSPATCHA_PA19=0.\n");
++                ph->err = ERROR_PATCH_PACKAGE_UNSUPPORTED;
++                return -1;
++            }
++            if (fi->rift_count > (size_t)(ph->end - ph->src) / 2)
++            {
++                ph->err = ERROR_PATCH_CORRUPT;
++                return -1;
++            }
++            fi->rifts = calloc(fi->rift_count, sizeof(*fi->rifts));
++            if (!fi->rifts)
++            {
++                ph->err = ERROR_OUTOFMEMORY;
++                return -1;
++            }
++            for (r = 0; r < fi->rift_count; ++r)
++            {
++                cur_old += (UINT32)read_uvli(ph);
++                cur_new += (UINT32)read_svli(ph);
++                fi->rifts[r].old_rva = cur_old;
++                fi->rifts[r].new_rva = cur_new;
++                if (ph->err != ERROR_SUCCESS)
++                    return -1;
++            }
+         }
+         fi->stream_size = (size_t)read_uvli(ph);
+     }
+@@ -626,9 +1846,13 @@
+     DWORD err = ERROR_SUCCESS;
+     struct input_file_info *file_info;
+     struct patch_file_header ph;
+-    size_t buf_size;
++    struct pe32_info pe_probe;
++    size_t buf_size, predef_size, max_window;
+     BYTE *new_file_buf = NULL;
+     BYTE *decode_buf = NULL;
++    BYTE *norm_old_buf = NULL;
++    BYTE *rift_old_buf = NULL;
++    const BYTE *match_view = old_file_view;
+ 
+     if (pnew_file_buf == NULL)
+     {
+@@ -658,9 +1882,64 @@
+         goto free_patch_header;
+     }
+ 
+-    file_info = find_matching_old_file(&ph, old_file_view, old_file_size);
++    match_view = old_file_view;
++    file_info = NULL;
++    if (pa19_pe32_enabled() && old_file_view != NULL && old_file_size > 0
++        && (!(ph.flags & PATCH_OPTION_NO_REBASE) || !(ph.flags & PATCH_OPTION_NO_RESTIMEFIX))
++        && parse_pe32(old_file_view, old_file_size, &pe_probe))
++    {
++        norm_old_buf = VirtualAlloc(NULL, old_file_size, MEM_COMMIT, PAGE_READWRITE);
++        if (norm_old_buf == NULL)
++        {
++            err = GetLastError();
++            goto free_patch_header;
++        }
++        memcpy(norm_old_buf, old_file_view, old_file_size);
++        pa19_normalize_pe32(norm_old_buf, old_file_size, ph.flags,
++            ph.new_image_base, ph.new_pe_timestamp, ph.new_rsrc_timestamp);
++        file_info = find_matching_old_file(&ph, norm_old_buf, old_file_size);
++        if (file_info != NULL)
++            match_view = norm_old_buf;
++    }
++    if (file_info == NULL)
++        file_info = find_matching_old_file(&ph, old_file_view, old_file_size);
+     if (file_info == NULL)
+     {
++        /* Per Microsoft PatchAPI semantics, if the old file already matches the target
++         * patched file (identical size and CRC-32), patching is already complete: fail with
++         * ERROR_PATCH_NOT_NECESSARY when APPLY_OPTION_FAIL_IF_EXACT is set, otherwise pass
++         * the already-current file through and succeed. */
++        if (pa19_pe32_enabled() && old_file_view != NULL && old_file_size == ph.patched_size
++            && RtlComputeCrc32(0, old_file_view, (INT)old_file_size) == ph.patched_crc32)
++        {
++            if (apply_option_flags & APPLY_OPTION_FAIL_IF_EXACT)
++            {
++                err = ERROR_PATCH_NOT_NECESSARY;
++                goto free_patch_header;
++            }
++            if (!test_header_only && !(apply_option_flags & APPLY_OPTION_TEST_ONLY))
++            {
++                if (new_file_buf == NULL)
++                {
++                    new_file_buf = VirtualAlloc(NULL, ph.patched_size, MEM_COMMIT, PAGE_READWRITE);
++                    if (new_file_buf == NULL)
++                    {
++                        err = GetLastError();
++                        goto free_patch_header;
++                    }
++                    *pnew_file_buf = new_file_buf;
++                }
++                memcpy(new_file_buf, old_file_view, ph.patched_size);
++            }
++            if (new_file_time != NULL)
++            {
++                new_file_time->dwLowDateTime = 0;
++                new_file_time->dwHighDateTime = 0;
++                if (ph.flags & PATCH_OPTION_NO_TIMESTAMP)
++                    posix_time_to_file_time(ph.timestamp, new_file_time);
++            }
++            goto free_patch_header;
++        }
+         err = ERROR_PATCH_WRONG_FILE;
+         goto free_patch_header;
+     }
+@@ -674,10 +1953,14 @@
+         err = ERROR_PATCH_NOT_NECESSARY;
+         goto free_patch_header;
+     }
+-    if (file_info->stream_size != 0
+-        && file_info->input_size > ((ph.flags & PATCH_OPTION_USE_LZX_LARGE) ? MAX_LARGE_WINDOW : MAX_NORMAL_WINDOW))
++    max_window = (ph.flags & PATCH_OPTION_USE_LZX_LARGE) ? MAX_LARGE_WINDOW : MAX_NORMAL_WINDOW;
++    if (pa19_pe32_enabled() && (ph.extra_flags & PATCH_EXTRA_CUSTOM_WINDOW)
++        && ph.max_window_code >= 17 && ph.max_window_code <= 25)
++    {
++        max_window = (size_t)1 << ph.max_window_code;
++    }
++    if (!pa19_pe32_enabled() && file_info->stream_size != 0 && file_info->input_size > max_window)
+     {
+-        /* interleaved by default but not the same as PATCH_OPTION_INTERLEAVE_FILES */
+         FIXME("interleaved LZXD decompression is not supported.\n");
+         err = ERROR_PATCH_PACKAGE_UNSUPPORTED;
+         goto free_patch_header;
+@@ -693,11 +1976,16 @@
+         goto free_patch_header;
+     }
+ 
+-    buf_size = old_file_size + ph.patched_size;
++    if (file_info->stream_size != 0)
++        predef_size = min(file_info->input_size, max_window);
++    else
++        predef_size = file_info->input_size;
++
++    buf_size = predef_size + ph.patched_size;
+     decode_buf = new_file_buf;
+     if (new_file_buf == NULL || new_file_buf_size < buf_size)
+     {
+-        /* decode_buf must have room for both files, so allocate a new buffer if
++        /* decode_buf must have room for predefined history + output, so allocate a new buffer if
+          * necessary. This will be returned to the caller if new_file_buf == NULL */
+         decode_buf = VirtualAlloc(NULL, buf_size, MEM_COMMIT, PAGE_READWRITE);
+         if (decode_buf == NULL)
+@@ -707,23 +1995,49 @@
+         }
+     }
+ 
+-    if (old_file_view != NULL)
+-        memcpy(decode_buf, old_file_view, file_info->input_size);
++    if (file_info->stream_size != 0 && file_info->input_size > predef_size)
++    {
++        /* Input exceeds LZXD max window: perform ignore/retain zeroing and PE32 rift
++         * preprocessing on the full input image, then seed LZXD with its leading window slice. */
++        rift_old_buf = VirtualAlloc(NULL, file_info->input_size, MEM_COMMIT, PAGE_READWRITE);
++        if (rift_old_buf == NULL)
++        {
++            err = GetLastError();
++            goto free_decode_buf;
++        }
++        if (match_view != NULL)
++            memcpy(rift_old_buf, match_view, file_info->input_size);
++        zero_fill_ignored_ranges(rift_old_buf, file_info);
++        zero_fill_retained_ranges(rift_old_buf, decode_buf + predef_size, file_info);
++        if (!(ph.flags & PATCH_OPTION_NO_REBASE) && file_info->rift_count)
++            pe32_apply_rifts(rift_old_buf, file_info->input_size, &ph, file_info);
++        memcpy(decode_buf, rift_old_buf, predef_size);
++        VirtualFree(rift_old_buf, 0, MEM_RELEASE);
++        rift_old_buf = NULL;
++    }
++    else
++    {
++        if (match_view != NULL)
++            memcpy(decode_buf, match_view, file_info->input_size);
+ 
+-    zero_fill_ignored_ranges(decode_buf, file_info);
+-    zero_fill_retained_ranges(decode_buf, decode_buf + file_info->input_size, file_info);
++        zero_fill_ignored_ranges(decode_buf, file_info);
++        zero_fill_retained_ranges(decode_buf, decode_buf + predef_size, file_info);
++
++        if (file_info->stream_size != 0 && !(ph.flags & PATCH_OPTION_NO_REBASE) && file_info->rift_count)
++            pe32_apply_rifts(decode_buf, file_info->input_size, &ph, file_info);
++    }
+ 
+     if (file_info->stream_size != 0)
+     {
+         err = decode_lzxd_stream(file_info->stream_start, file_info->stream_size,
+-            decode_buf, ph.patched_size, file_info->input_size,
++            decode_buf, ph.patched_size, predef_size,
+             ph.flags & PATCH_OPTION_USE_LZX_LARGE,
+             progress_fn, progress_ctx);
+     }
+     else if (file_info->input_size == ph.patched_size)
+     {
+         /* files are identical so copy old to new. copying is avoidable but rare */
+-        memcpy(decode_buf + file_info->input_size, decode_buf, ph.patched_size);
++        memcpy(decode_buf + predef_size, decode_buf, ph.patched_size);
+     }
+     else
+     {
+@@ -738,9 +2052,9 @@
+         goto free_decode_buf;
+     }
+ 
+-    apply_retained_ranges(old_file_view, decode_buf + file_info->input_size, file_info);
++    apply_retained_ranges(old_file_view, decode_buf + predef_size, file_info);
+ 
+-    if (ph.patched_crc32 != compute_target_crc32(file_info, decode_buf + file_info->input_size, ph.patched_size))
++    if (ph.patched_crc32 != compute_target_crc32(file_info, decode_buf + predef_size, ph.patched_size))
+     {
+         err = ERROR_PATCH_CORRUPT;
+         goto free_decode_buf;
+@@ -749,7 +2063,8 @@
+     /* retained ranges must be ignored for this test */
+     if ((apply_option_flags & APPLY_OPTION_FAIL_IF_EXACT)
+         && file_info->input_size == ph.patched_size
+-        && memcmp(decode_buf, decode_buf + file_info->input_size, ph.patched_size) == 0)
++        && match_view != NULL
++        && memcmp(match_view, decode_buf + predef_size, ph.patched_size) == 0)
+     {
+         err = ERROR_PATCH_NOT_NECESSARY;
+         goto free_decode_buf;
+@@ -763,7 +2078,7 @@
+             new_file_buf = decode_buf;
+             *pnew_file_buf = new_file_buf;
+         }
+-        memmove(new_file_buf, decode_buf + old_file_size, ph.patched_size);
++        memmove(new_file_buf, decode_buf + predef_size, ph.patched_size);
+     }
+ 
+     if (new_file_time != NULL)
+@@ -781,7 +2096,9 @@
+         VirtualFree(decode_buf, 0, MEM_RELEASE);
+ 
+ free_patch_header:
+-    free(ph.file_table);
++    if (norm_old_buf != NULL)
++        VirtualFree(norm_old_buf, 0, MEM_RELEASE);
++    free_patch_header_data(&ph);
+ 
+     return err;
+ }
+--- a/dlls/mspatcha/mspatcha_main.c
++++ b/dlls/mspatcha/mspatcha_main.c
+@@ -265,8 +265,82 @@
+     ULONG new_coff_base, ULONG new_coff_time, ULONG ignore_range_count, PPATCH_IGNORE_RANGE ignore_range,
+     ULONG retain_range_count, PPATCH_RETAIN_RANGE retain_range)
+ {
+-    FIXME("stub - %p, %lu, %lx, %p, %lu, %lu, %lu, %p, %lu, %p\n", file_buffer, file_size, flags, options, new_coff_base,
+-        new_coff_time, ignore_range_count, ignore_range, retain_range_count, retain_range);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return 0;
++    BYTE *buf = file_buffer;
++    BOOL modified = FALSE;
++    ULONG i, j;
++
++    TRACE("(%p, %lu, %#lx, %p, %#lx, %#lx, %lu, %p, %lu, %p)\n", file_buffer, file_size, flags, options,
++        new_coff_base, new_coff_time, ignore_range_count, ignore_range, retain_range_count, retain_range);
++
++    if (!pa19_pe32_enabled())
++    {
++        FIXME("disabled by NEUTRON_MSPATCHA_PA19=0 - %p, %lu, %lx, %p, %lu, %lu, %lu, %p, %lu, %p\n",
++            file_buffer, file_size, flags, options, new_coff_base, new_coff_time,
++            ignore_range_count, ignore_range, retain_range_count, retain_range);
++        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++        return 0;
++    }
++
++    if (!buf || !file_size)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return 0;
++    }
++    if ((ignore_range_count && !ignore_range) || (retain_range_count && !retain_range))
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return 0;
++    }
++
++    for (i = 0; i < ignore_range_count; ++i)
++    {
++        if (ignore_range[i].OffsetInOldFile > file_size
++            || ignore_range[i].LengthInBytes > file_size - ignore_range[i].OffsetInOldFile)
++        {
++            SetLastError(ERROR_INVALID_PARAMETER);
++            return 0;
++        }
++    }
++    for (i = 0; i < retain_range_count; ++i)
++    {
++        if (retain_range[i].OffsetInOldFile > file_size
++            || retain_range[i].LengthInBytes > file_size - retain_range[i].OffsetInOldFile)
++        {
++            SetLastError(ERROR_INVALID_PARAMETER);
++            return 0;
++        }
++    }
++
++    if (pa19_normalize_pe32(buf, file_size, flags, new_coff_base, new_coff_time, new_coff_time))
++        modified = TRUE;
++
++    for (i = 0; i < ignore_range_count; ++i)
++    {
++        ULONG off = ignore_range[i].OffsetInOldFile;
++        ULONG len = ignore_range[i].LengthInBytes;
++        for (j = 0; j < len; ++j)
++        {
++            if (buf[off + j] != 0)
++            {
++                buf[off + j] = 0;
++                modified = TRUE;
++            }
++        }
++    }
++    for (i = 0; i < retain_range_count; ++i)
++    {
++        ULONG off = retain_range[i].OffsetInOldFile;
++        ULONG len = retain_range[i].LengthInBytes;
++        for (j = 0; j < len; ++j)
++        {
++            if (buf[off + j] != 0)
++            {
++                buf[off + j] = 0;
++                modified = TRUE;
++            }
++        }
++    }
++
++    SetLastError(ERROR_SUCCESS);
++    return modified ? 2 : 1;
+ }
+--- a/dlls/mspatcha/tests/apply_patch.c
++++ b/dlls/mspatcha/tests/apply_patch.c
+@@ -37,6 +37,7 @@
+ static BOOL (WINAPI *pTestApplyPatchToFileA)(LPCSTR, LPCSTR, ULONG);
+ static BOOL (WINAPI *pTestApplyPatchToFileByHandles)(HANDLE, HANDLE, ULONG);
+ static BOOL (WINAPI *pTestApplyPatchToFileByBuffers)(PBYTE, ULONG, PBYTE, ULONG, ULONG*, ULONG);
++static INT (WINAPI *pNormalizeFileForPatchSignature)(PVOID, ULONG, ULONG, PATCH_OPTION_DATA*, ULONG, ULONG, ULONG, PPATCH_IGNORE_RANGE, ULONG, PPATCH_RETAIN_RANGE);
+ 
+ static DWORD (WINAPI *pGetVersion)(void) = NULL;
+ static DWORD win_version = 0x601;
+@@ -58,6 +59,7 @@
+     pTestApplyPatchToFileA = (void *)GetProcAddress(mspatcha, "TestApplyPatchToFileA");
+     pTestApplyPatchToFileByHandles = (void *)GetProcAddress(mspatcha, "TestApplyPatchToFileByHandles");
+     pTestApplyPatchToFileByBuffers = (void *)GetProcAddress(mspatcha, "TestApplyPatchToFileByBuffers");
++    pNormalizeFileForPatchSignature = (void *)GetProcAddress(mspatcha, "NormalizeFileForPatchSignature");
+ 
+     kernel32 = GetModuleHandleA("kernel32.dll");
+     if (kernel32)
+@@ -797,6 +799,117 @@
+     ok(err == ERROR_PATCH_WRONG_FILE, "Expected ERROR_PATCH_WRONG_FILE, got 0x%lX\n", err);
+ }
+ 
++static void build_test_pe32(BYTE *buf, size_t size, UINT32 load_cfg_size, BYTE lock_byte)
++{
++    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)buf;
++    IMAGE_NT_HEADERS32 *nt;
++    IMAGE_SECTION_HEADER *sec;
++
++    memset(buf, 0, size);
++    dos->e_magic = IMAGE_DOS_SIGNATURE;
++    dos->e_lfanew = 0x80;
++
++    nt = (IMAGE_NT_HEADERS32 *)(buf + 0x80);
++    nt->Signature = IMAGE_NT_SIGNATURE;
++    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
++    nt->FileHeader.NumberOfSections = 1;
++    nt->FileHeader.TimeDateStamp = 0x55555555;
++    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER32);
++    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_32BIT_MACHINE;
++
++    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
++    nt->OptionalHeader.ImageBase = 0x10000000;
++    nt->OptionalHeader.SectionAlignment = 0x1000;
++    nt->OptionalHeader.FileAlignment = 0x200;
++    nt->OptionalHeader.SizeOfImage = 0x2000;
++    nt->OptionalHeader.SizeOfHeaders = 0x200;
++    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
++    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress = 0x1080;
++    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size = load_cfg_size;
++
++    sec = IMAGE_FIRST_SECTION(nt);
++    memcpy(sec->Name, ".text\0\0", 8);
++    sec->Misc.VirtualSize = 0x400;
++    sec->VirtualAddress = 0x1000;
++    sec->SizeOfRawData = 0x400;
++    sec->PointerToRawData = 0x200;
++    sec->Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
++
++    /* Put lock target byte at RVA 0x1010 (file offset 0x210) */
++    buf[0x210] = lock_byte;
++    /* LockPrefixTable at RVA 0x1100 (file offset 0x300): single VA + NULL terminator */
++    *(UINT32 *)(buf + 0x300) = 0x10001010;
++    *(UINT32 *)(buf + 0x304) = 0;
++    /* LoadConfig32 at RVA 0x1080 (file offset 0x280): Size + LockPrefixTable at +0x20 */
++    *(UINT32 *)(buf + 0x280) = load_cfg_size;
++    *(UINT32 *)(buf + 0x280 + 0x20) = 0x10001100;
++}
++
++static void test_NormalizeFileForPatchSignature(void)
++{
++    BYTE raw[32], pe[0x600];
++    PATCH_IGNORE_RANGE ir = { 4, 8 };
++    PATCH_IGNORE_RANGE bad_ir = { 28, 8 };
++    INT ret;
++    DWORD err;
++
++    if (!pNormalizeFileForPatchSignature)
++        return;
++
++    /* invalid parameters */
++    SetLastError(0xdeadbeef);
++    ret = pNormalizeFileForPatchSignature(NULL, 32, 0, NULL, 0, 0, 0, NULL, 0, NULL);
++    err = GetLastError();
++    if (ret == 0 && err == ERROR_CALL_NOT_IMPLEMENTED)
++    {
++        skip("NormalizeFileForPatchSignature not implemented / disabled\n");
++        return;
++    }
++    ok(ret == 0, "expected 0 for NULL buffer, got %d\n", ret);
++    ok(err == ERROR_INVALID_PARAMETER, "expected ERROR_INVALID_PARAMETER, got %lu\n", err);
++
++    memset(raw, 0xAA, sizeof(raw));
++    ret = pNormalizeFileForPatchSignature(raw, sizeof(raw), 0, NULL, 0, 0, 1, &bad_ir, 0, NULL);
++    ok(ret == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "expected ERROR_INVALID_PARAMETER for OOB ignore range\n");
++
++    /* non-PE file with no ranges -> unchanged (1) */
++    ret = pNormalizeFileForPatchSignature(raw, sizeof(raw), 0, NULL, 0, 0, 0, NULL, 0, NULL);
++    ok(ret == 1, "expected 1 for unchanged non-PE, got %d\n", ret);
++
++    /* non-PE file with ignore range -> modified (2), then unchanged (1) */
++    ret = pNormalizeFileForPatchSignature(raw, sizeof(raw), 0, NULL, 0, 0, 1, &ir, 0, NULL);
++    ok(ret == 2, "expected 2 for zeroed ignore range, got %d\n", ret);
++    ok(raw[3] == 0xAA && raw[4] == 0 && raw[11] == 0 && raw[12] == 0xAA, "ignore range zeroing mismatch\n");
++    ret = pNormalizeFileForPatchSignature(raw, sizeof(raw), 0, NULL, 0, 0, 1, &ir, 0, NULL);
++    ok(ret == 1, "expected 1 on already-zeroed ignore range, got %d\n", ret);
++
++    /* PE32 LOCK-prefix restoration: 0x90 -> 0xF0, timestamp & base normalized */
++    build_test_pe32(pe, sizeof(pe), 0x40, 0x90);
++    ret = pNormalizeFileForPatchSignature(pe, sizeof(pe), 0, NULL, 0x20000000, 0x60000000, 0, NULL, 0, NULL);
++    ok(ret == 2, "expected 2 for modified PE32, got %d\n", ret);
++    ok(pe[0x210] == 0xF0, "expected LOCK prefix restored to 0xF0, got 0x%02x\n", pe[0x210]);
++    ok(*(UINT32 *)(pe + 0x80 + 8) == 0x60000000, "expected COFF timestamp normalized\n");
++    ok(*(UINT32 *)(pe + 0x80 + 24 + 28) == 0x20000000, "expected ImageBase normalized\n");
++    ret = pNormalizeFileForPatchSignature(pe, sizeof(pe), 0, NULL, 0x20000000, 0x60000000, 0, NULL, 0, NULL);
++    ok(ret == 1, "expected 1 on already-normalized PE32, got %d\n", ret);
++
++    /* PATCH_OPTION_NO_LOCKFIX skips LOCK restoration */
++    build_test_pe32(pe, sizeof(pe), 0x40, 0x90);
++    ret = pNormalizeFileForPatchSignature(pe, sizeof(pe),
++        PATCH_OPTION_NO_LOCKFIX | PATCH_OPTION_NO_REBASE | PATCH_OPTION_NO_CHECKSUM,
++        NULL, 0, 0, 0, NULL, 0, NULL);
++    ok(ret == 1, "expected 1 when NO_LOCKFIX set, got %d\n", ret);
++    ok(pe[0x210] == 0x90, "expected 0x90 untouched with NO_LOCKFIX, got 0x%02x\n", pe[0x210]);
++
++    /* Short LoadConfig (< 64 bytes) skips LOCK restoration */
++    build_test_pe32(pe, sizeof(pe), 0x38, 0x90);
++    ret = pNormalizeFileForPatchSignature(pe, sizeof(pe),
++        PATCH_OPTION_NO_REBASE | PATCH_OPTION_NO_CHECKSUM,
++        NULL, 0, 0, 0, NULL, 0, NULL);
++    ok(ret == 1, "expected 1 for short LoadConfig (<64 bytes), got %d\n", ret);
++    ok(pe[0x210] == 0x90, "expected 0x90 untouched for short LoadConfig, got 0x%02x\n", pe[0x210]);
++}
++
+ START_TEST(apply_patch)
+ {
+     if (!init_function_pointers())
+@@ -809,6 +922,7 @@
+     test_ApplyPatchToFileByBuffers();
+     test_ApplyPatchToFileByHandles();
+     test_TestApplyPatchToFile();
++    test_NormalizeFileForPatchSignature();
+ 
+     delete_test_files();
+ }
