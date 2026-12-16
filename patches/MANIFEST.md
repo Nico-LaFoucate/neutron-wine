@@ -679,7 +679,9 @@ ending at 1843; patched, primary (0,0), Premiere maximized at exactly the monito
 Premiere's Audio Hardware list (MME only; Premiere has no WASAPI choice) showed every device cut to 31 characters and both
 Scarlett Solo inputs as "Microphone (Scarlett Solo (3rd " (operator, while testing Neutron#17). MME's szPname is
 MAXPNAMELEN WCHARs and winmm fills it with the endpoint's friendly name cut to fit — Windows cuts too, but its friendly
-name is "<endpoint> (<adapter>)", so what tells a card's endpoints apart comes first; mmdevapi named every endpoint
+name is "<endpoint> (i77-258 note: 258 = 257 (v11.10-257, 625a24b) + c66 xproc-dpi-awareness (server + win32u, lab i77). GitHub Neutron#77 (Photoshop 2027 CEP panel, clicks land up-left of the arrow at 105% with Neutron at 100%). LOCAL test build, unpublished.)
+
+> (<adapter>)", so what tells a card's endpoints apart comes first; mmdevapi named every endpoint
 "Microphone (<PulseAudio description>)" / "Speakers (…)", and that description is "<card> <endpoint>". winepulse now splits
 the description into card (PipeWire `device.description`, or for PulseAudio the part before `device.profile.description`)
 and endpoint and returns them for DEVPKEY_Device_DeviceDesc / DEVPKEY_DeviceInterface_FriendlyName (monitors keep
@@ -1711,6 +1713,9 @@ Kill switch: NEUTRON_UAH_MENU=0. Lab: smoke183 2/2, 185rc 2/2. Lab candidate 11.
 > (release-248 note: 248 = 247 (v11.10-247, 175bcc2) + c42 + c43 + c44. LOCAL test build, unpublished; rebuilt 12-11 with c43, again with c44 after Windows round 93 (the owner had not installed any 248).)
 
 > (release-247 note: 247 = 246 (release-246, 417e311) + c39 + c40 + c41. LOCAL test build, unpublished; rebuilt 12-10 after Windows round 89, again after round 90 (c39 only), and again with c41 (wheel clicks in whole notches; the owner had installed the round-90 build).)
+
+### patch 228c66 — `…z×228-c66-xdpiaw.mypatch` — server, win32u: GetProcessDpiAwareness answers for another process — GitHub #77 Coolorus CEP panel in Photoshop 2027, lab i77 (12-16) — IN 11.10-258 (i77-258, LOCAL test build, unpublished)
+server/protocol.def + process.[ch] (set_process_dpi_context / get_process_dpi_context; the build's make_requests regenerates the protocol headers), dlls/win32u/sysparams.c. Reporter: "[Adobe Photoshop] Extensions (legacy) works but cursor point incorrecly". Mechanism (SOLID): CEPHtmlEngine goes per-monitor aware only when GetProcessDpiAwarenessInternal(host process) says per-monitor; Wine answered unaware for any other process, so CEF ran system aware inside Photoshop 2027's per-monitor panel and its windows came out 1.05x the panel wherever monitor dpi != system dpi. Windows: the awareness of the process the handle names. Kill switch NEUTRON_XPROC_DPI_AWARE=0. Lab: team/i77 NOTES.md.
 
 ### patch 228c62 — `…z×228-c62-x11dc.mypatch` — winex11: no window-manager title bar over a maximized window that draws its own caption — Construct 2 on Cinnamon/X11, lab cinn (12-15) — IN 11.10-257 (c2tip-257, LOCAL test build, unpublished)
 dlls/winex11.drv/window.c only. X11 driver only (Wayland processes do not load winex11.so). Kill switch NEUTRON_X11_DECOR_CLIENT=0. Details and A/B: the patch message and team/cinn NOTES.md.

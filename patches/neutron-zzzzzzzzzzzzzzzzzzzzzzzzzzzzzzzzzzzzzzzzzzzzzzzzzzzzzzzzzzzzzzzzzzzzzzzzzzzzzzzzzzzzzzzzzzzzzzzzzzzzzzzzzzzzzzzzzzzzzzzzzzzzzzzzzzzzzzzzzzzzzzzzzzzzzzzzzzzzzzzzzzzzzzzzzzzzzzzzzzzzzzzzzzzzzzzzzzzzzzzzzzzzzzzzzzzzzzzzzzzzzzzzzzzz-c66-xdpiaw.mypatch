@@ -1,0 +1,181 @@
+# ORDERING: z x 228 -- applies after c65-lvgnew; independent of it; touches server/protocol.def, server/process.[ch] (the build's tools/make_requests regenerates server_protocol.h, request_handlers.h, request_trace.h and bumps SERVER_PROTOCOL_VERSION) and dlls/win32u/sysparams.c
+From: Neutron <neutron@localhost>
+Subject: [PATCH] server, win32u: GetProcessDpiAwareness answers for another process (xproc-dpi-awareness NEUTRON_XPROC_DPI_AWARE)
+
+WHAT WAS SEEN: GitHub Neutron#77, "[Adobe Photoshop] Extensions (legacy) works but cursor point incorrecly" -- "I think the
+video and title is self explanatory my system is arch on kde plasma". Reporter: KDE Plasma 6.8.4 Wayland, ONE output
+1920x1080 at 105%, Neutron launched at 100% (LogPixels 96), Photoshop 2027, the Coolorus 2.5 CEP panel. In the video every
+click lands up-left of the arrow, by ~5% of the distance from the panel's top-left corner (frame-accurate: picker ring vs
+arrow tip -7 px at 172 px from the left edge, -12 px at 253 px; clicks on the B slider row move the R slider).
+
+MECHANISM (SOLID, lab team/i77 NOTES.md): CEP's CEPHtmlEngine opens the host process (OpenProcess(PROCESS_QUERY_INFORMATION))
+and asks GetProcessDpiAwarenessInternal for its awareness; only when the host is per-monitor aware does it call
+SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2), otherwise SetProcessDpiAwarenessInternal(SYSTEM). win32u answered
+"not supported on other process" -> DPI unaware for every other process, so each CEF process went system aware (96 dpi) while
+Photoshop 2027 is per-monitor v2 (101 dpi on the 105% output). CEF's windows are children of Photoshop's panel and take its
+per-monitor awareness; the sizes Photoshop hands the panel in its per-monitor pixels (484x453) were applied from a 96-dpi
+thread: CefBrowserWindow came out 509x477 physical (and the GPU process's Intermediate D3D Window 536x502), CEF rendered a
+509x477 page (devicePixelRatio 1, screen 1825x1027) and the frame was squeezed into the 484x453 panel. The pointer reached
+CEF 1:1 in physical pixels, so it hit the page 1/1.052 closer to the panel origin than the arrow showed.
+Only visible where a monitor's dpi differs from the system dpi: Neutron at 100% on a 105% output, or a second screen at
+another scale.
+
+WINDOWS: GetProcessDpiAwareness(hprocess) returns the awareness of the process the handle names (kept per process by the
+kernel); a process that never set one is DPI unaware.
+
+FIX: wineserver keeps each process's DPI awareness context (set_process_dpi_context, sent by
+NtUserSetProcessDpiAwarenessContext when it succeeds); NtUserGetProcessDpiAwarenessContext of another process asks the
+server (get_process_dpi_context, PROCESS_QUERY_LIMITED_INFORMATION as get_process_info) and returns 0 -> unaware as before
+when the process never set one or the handle is refused. Kill switch: NEUTRON_XPROC_DPI_AWARE=0 (the old "unaware" answer,
+read in the asking process).
+
+NOT COVERED: the dcomp/winewayland CEF frame transport still stretches a frame whose size differs from its host
+(neutron_consumer_present); with this fix the sizes match. Processes that never call SetProcessDpiAwareness* but are made
+aware by a manifest path that bypasses NtUserSetProcessDpiAwarenessContext: none found (user32's manifest and AppCompat
+paths all go through it). The two requests are appended at the END of protocol.def, so every existing request keeps its
+number: a client of this build talking to an older wineserver gets STATUS_NOT_IMPLEMENTED and answers "unaware" as
+before, an older client never sends them (make_requests leaves SERVER_PROTOCOL_VERSION at 951 in this series).
+
+LAB (team/i77 NOTES.md): 105% desk (one 1920x1080 output, Neutron 96 dpi), Photoshop 2027 lab copy + an unsigned probe CEP panel
+logging what CEF receives. 256, n=2: CEF dpr 1, window 509x477 in a 484x453 panel, CEF client = 1.050 per logical px, drawn
+crosshair (-17,-18) px from the pointer at (362,340) px into the panel. A/B on this build: NOTES.md.
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4348,3 +4348,18 @@
+     int            clear;         /* no shape any more: hit-test the whole window */
+     VARARG(region,rectangles);    /* the pixels that take input (relative to the visible rect, window dpi) */
+ @END
++
++
++/* NEUTRON xproc-dpi-awareness (appended LAST so every existing request keeps its number: an older wineserver
++ * answers these with STATUS_NOT_IMPLEMENTED instead of running another request): record the calling process's DPI awareness context (NtUserSetProcessDpiAwarenessContext) */
++@REQ(set_process_dpi_context)
++    unsigned int dpi_context;      /* process DPI awareness context */
++@END
++
++
++/* NEUTRON xproc-dpi-awareness: DPI awareness context of a process, 0 if it never set one */
++@REQ(get_process_dpi_context)
++    obj_handle_t handle;           /* process handle */
++@REPLY
++    unsigned int dpi_context;      /* process DPI awareness context */
++@END
+--- a/server/process.h
++++ b/server/process.h
+@@ -61,6 +61,7 @@
+     int                  priority;        /* priority class */
+     int                  base_priority;   /* base priority to calculate thread priority */
+     int                  disable_boost;   /* disable priority boost */
++    unsigned int         dpi_context;     /* NEUTRON xproc-dpi-awareness: DPI awareness context, 0 = never set */
+     int                  suspend;         /* global process suspend count */
+     unsigned int         is_system:1;     /* is it a system process? */
+     unsigned int         debug_children:1;/* also debug all child processes */
+--- a/server/process.c
++++ b/server/process.c
+@@ -681,6 +681,7 @@
+     process->priority        = PROCESS_PRIOCLASS_NORMAL;
+     process->base_priority   = 8;
+     process->disable_boost   = 0;
++    process->dpi_context     = 0;
+     process->suspend         = 0;
+     process->is_system       = 0;
+     process->debug_children  = 1;
+@@ -1562,6 +1563,23 @@
+     }
+ }
+ 
++/* NEUTRON xproc-dpi-awareness: the calling process's DPI awareness context, as Windows keeps it per process
++ * in the kernel, so that another process can read it with GetProcessDpiAwareness(handle) */
++DECL_HANDLER(set_process_dpi_context)
++{
++    current->process->dpi_context = req->dpi_context;
++}
++
++/* NEUTRON xproc-dpi-awareness: DPI awareness context of the process behind a handle */
++DECL_HANDLER(get_process_dpi_context)
++{
++    struct process *process;
++
++    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
++    reply->dpi_context = process->dpi_context;
++    release_object( process );
++}
++
+ /* retrieve debug information about a process */
+ DECL_HANDLER(get_process_debug_info)
+ {
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -8238,20 +8238,70 @@
+     }
+ 
+     TRACE( "set to %#x\n", context );
++    /* NEUTRON xproc-dpi-awareness: Windows keeps the awareness per process where another process can read it */
++    SERVER_START_REQ( set_process_dpi_context )
++    {
++        req->dpi_context = context;
++        wine_server_call( req );
++    }
++    SERVER_END_REQ;
+     return TRUE;
+ }
+ 
+ /***********************************************************************
+  *	     NtUserGetProcessDpiAwarenessContext    (win32u.@)
+  */
++/* NEUTRON xproc-dpi-awareness (GitHub #77, "[Adobe Photoshop] Extensions (legacy) works but cursor point incorrecly"):
++ * GetProcessDpiAwareness(handle) of ANOTHER process returned "unaware" here. CEP's CEPHtmlEngine asks it for the host
++ * application's awareness and makes itself per-monitor aware (SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)) only
++ * when the host is per-monitor aware; otherwise it goes system aware. Photoshop 2027 is per-monitor v2, so under Wine
++ * the panel's CEF process ran at the system dpi while its windows, children of Photoshop's panel, take Photoshop's
++ * per-monitor awareness. Wherever the monitor's dpi differs from the system dpi (Neutron at 100% on a 105% screen, or
++ * a second screen at another scale) the sizes Photoshop hands the panel in its per-monitor pixels were applied as
++ * system-dpi units: CEF's window came out 1.05x the panel, its frame was squeezed back into the panel, and every click
++ * landed 5% closer to the panel's top-left corner than the arrow.
++ * Windows keeps the awareness per process in the kernel and answers for any process the handle may query
++ * (PROCESS_QUERY_LIMITED_INFORMATION); wineserver now keeps it too. A process that never set one is DPI unaware, as on
++ * Windows. Kill switch NEUTRON_XPROC_DPI_AWARE=0 (the old "unaware" answer for every other process). */
++static BOOL neutron_xproc_dpi_aware(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_XPROC_DPI_AWARE" );
++        on = !(e && e[0] == '0');
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_XPROC_DPI_AWARE = 0 (environment)\n" );
++    }
++    return on;
++}
++
+ ULONG WINAPI NtUserGetProcessDpiAwarenessContext( HANDLE process )
+ {
+     ULONG context;
+ 
+     if (process && process != GetCurrentProcess() && NtCompareObjects( GetCurrentProcess(), process ))
+     {
+-        WARN( "not supported on other process %p\n", process );
+-        return NTUSER_DPI_UNAWARE;
++        NTSTATUS status;
++
++        if (!neutron_xproc_dpi_aware())
++        {
++            WARN( "not supported on other process %p\n", process );
++            return NTUSER_DPI_UNAWARE;
++        }
++        SERVER_START_REQ( get_process_dpi_context )
++        {
++            req->handle = wine_server_obj_handle( process );
++            status = wine_server_call( req );
++            context = reply->dpi_context;
++        }
++        SERVER_END_REQ;
++        if (status)
++        {
++            WARN( "process %p: status %#x\n", process, (int)status );
++            return NTUSER_DPI_UNAWARE;
++        }
++        TRACE( "process %p: %#x\n", process, (int)context );
++        return context ? context : NTUSER_DPI_UNAWARE;
+     }
+ 
+     context = ReadNoFence( &dpi_context );
