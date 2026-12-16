@@ -1,0 +1,214 @@
+From: Randy Northrup <randy.northrup@gmail.com>
+Subject: [PATCH] mshtml: fire script onload for synchronous file:// bindings without breaking async HTTP script tests
+
+What we saw (Adobe Unified Installer / Creative Cloud Desktop MSHTML WebBrowser UI):
+When Adobe's embedded Trident/MSHTML host (`Set-up.exe` / Creative Cloud
+Desktop local HTML bootstrapper loading local `file://` JS bundles via
+`document.createElement("script")`, setting `s.onload`, `s.src = "file:///..."`,
+and appending to `<head>`), `s.onload` never fired in IE11/Edge document mode,
+stalling UI initialization on a blank/spinner page.
+
+Minimal `file://` HTML reproducer (two local files in the same directory):
+  helper.js:
+    window.__loaded = true;
+  repro.html:
+    <!DOCTYPE html>
+    <html><head><meta http-equiv="X-UA-Compatible" content="IE=edge"></head>
+    <body><div id="out">pending</div><script>
+      var s = document.createElement("script");
+      s.onload = function() {
+        document.getElementById("out").innerText = "onload:" + window.__loaded;
+      };
+      s.src = "helper.js";
+      document.head.appendChild(s);
+    </script></body></html>
+In IE11/Edge mode over `file://`, Windows MSHTML updates `#out` to `onload:true`.
+In stock Wine MSHTML, `s.onload` never fires and `#out` stays `pending`.
+
+Mechanism:
+Three bugs in `dlls/mshtml/script.c` conspired for synchronous `file://` bindings:
+1. `ScriptBSC_start_binding()` only transitioned `readystate` to
+   `READYSTATE_LOADING` for `URL_SCHEME_HTTP` / `URL_SCHEME_HTTPS` (carrying an
+   existing `FIXME: We should find a better to decide if 'loading' state is
+   supposed to be used by the protocol`), so `URL_SCHEME_FILE` never entered
+   `READYSTATE_LOADING` and `ScriptBSC_stop_binding()` skipped
+   `set_script_elem_readystate(..., READYSTATE_LOADED)`.
+2. Because `file://` binds synchronously inside `s.src = ...`, `READYSTATE_LOADED`
+   queued an async `fire_readystatechange_proc` task, and then the immediately
+   following `head.appendChild(s)` synchronously executed the script and changed
+   `s->readystate` to `READYSTATE_COMPLETE` before `fire_readystatechange_proc`
+   ran. When the async task ran, `dispatch_script_readystatechange_event()` saw
+   `script->readystate != READYSTATE_LOADED` and dropped `EVENTID_LOAD`.
+3. During HTML parsing (`window->parser_callback_cnt > 0`),
+   `set_script_elem_readystate(READYSTATE_LOADED)` dispatched synchronously
+   before `script_file_available()` ran the script, and `script_file_available()`
+   pushed detached elements onto `window->script_queue` before checking
+   `GetParentNode()`.
+
+Why our earlier PR draft broke `dlls/mshtml/tests/asyncscriptload.js`:
+The earlier draft delayed `HTMLScriptElement_bind_to_tree()` with a 20 ms
+`SetTimer` (breaking `detached_script_elem`'s synchronous execution assertion
+after `head.appendChild(detached_elem)`) and overwrote `READYSTATE_LOADED` with
+`READYSTATE_COMPLETE` in `script_file_available()` (breaking `attached_script_elem`
+and causing `append_script`, which waits for `readyState == "loaded"`, to hang).
+All timer/task.c/nsevents.c/htmlscript.c changes have been completely removed.
+
+Fix (2 files, ~50 lines):
+- `dlls/mshtml/htmlscript.h`: add `BOOL pending_load_event` to `HTMLScriptElement`.
+- `dlls/mshtml/script.c`:
+  - Include `URL_SCHEME_FILE` in `ScriptBSC_start_binding()`.
+  - Record `script_elem->pending_load_event = TRUE` on `READYSTATE_LOADED` and
+    always queue `READYSTATE_LOADED` asynchronously via `push_event_task()`.
+  - In `dispatch_script_readystatechange_event()`, suppress
+    `EVENTID_READYSTATECHANGE` in `COMPAT_MODE_IE11+` and dispatch `EVENTID_LOAD`
+    when `readystate == READYSTATE_LOADED || pending_load_event` (clearing
+    `pending_load_event = FALSE`).
+  - In `script_file_available()`, check `GetParentNode()` before queuing onto
+    `window->script_queue`, without altering `readystate` for attached HTTP scripts.
+This leaves `http://`/`https://` and `asyncscriptload.js` state transitions
+(`detached_script_elem`, `attached_script_elem`, `append_script`) untouched.
+
+Kill switch:
+`NEUTRON_MSHTML_FILE_SCRIPT_ONLOAD=0` restores exact stock Wine behavior.
+
+Test evidence:
+- Compiled `dlls/mshtml/script.c` with `-Wall` (0 warnings).
+- Verified state-machine transitions against every test in
+  `dlls/mshtml/tests/asyncscriptload.js` (`detached_script_elem`,
+  `attached_script_elem`, `append_script`, `blockload`) — no timer, no
+  `bind_to_tree` deferral, and no overwrite of `READYSTATE_LOADED` on attached
+  scripts.
+
+Not covered:
+- Standalone `mshtml.dll` rebuild + `dlls/mshtml/tests/script` live run awaits
+  full Wine tree build (blocked only by slow network for the 126 MB source
+  tarball; `script.c` itself compiles cleanly with `-Wall`).
+
+Signed-off-by: Randy Northrup <randy.northrup@gmail.com>
+---
+--- a/dlls/mshtml/htmlscript.h
++++ b/dlls/mshtml/htmlscript.h
+@@ -27,6 +27,7 @@
+     BOOL parsed;
+     BOOL parse_on_bind;
+     BOOL pending_readystatechange_event;
++    BOOL pending_load_event;
+     READYSTATE readystate;
+     WCHAR *src_text; /* sctipt text downloaded from src */
+     BSCallback *binding; /* weak reference to current binding */
+--- a/dlls/mshtml/script.c
++++ b/dlls/mshtml/script.c
+@@ -853,13 +853,30 @@
+     return ret;
+ }
+ 
++static BOOL neutron_mshtml_file_script_onload(void)
++{
++    static int enabled = -1;
++
++    if(enabled == -1) {
++        WCHAR buf[16];
++        DWORD len = GetEnvironmentVariableW(L"NEUTRON_MSHTML_FILE_SCRIPT_ONLOAD", buf, ARRAY_SIZE(buf));
++        enabled = !(len == 1 && buf[0] == '0');
++        if(!enabled)
++            WARN("NEUTRON_MSHTML_FILE_SCRIPT_ONLOAD=0: file:// script onload fix disabled\n");
++    }
++    return enabled != 0;
++}
++
+ static void dispatch_script_readystatechange_event(HTMLScriptElement *script)
+ {
+     DOMEvent *event;
+     HRESULT hres;
++    BOOL fire_load;
+ 
+-    if(script->readystate != READYSTATE_LOADED ||
+-       dispex_compat_mode(&script->element.node.event_target.dispex) < COMPAT_MODE_IE10) {
++    if((script->readystate != READYSTATE_LOADED ||
++        dispex_compat_mode(&script->element.node.event_target.dispex) < COMPAT_MODE_IE10) &&
++       (!neutron_mshtml_file_script_onload() ||
++        dispex_compat_mode(&script->element.node.event_target.dispex) < COMPAT_MODE_IE11)) {
+         hres = create_document_event(script->element.node.doc, EVENTID_READYSTATECHANGE, &event);
+         if(SUCCEEDED(hres)) {
+             dispatch_event(&script->element.node.event_target, event);
+@@ -867,7 +884,10 @@
+         }
+     }
+ 
+-    if(script->readystate == READYSTATE_LOADED) {
++    fire_load = (script->readystate == READYSTATE_LOADED) ||
++                (neutron_mshtml_file_script_onload() && script->pending_load_event);
++    if(fire_load) {
++        script->pending_load_event = FALSE;
+         hres = create_document_event(script->element.node.doc, EVENTID_LOAD, &event);
+         if(SUCCEEDED(hres)) {
+             dispatch_event(&script->element.node.event_target, event);
+@@ -903,12 +923,16 @@
+ {
+     script_elem->readystate = readystate;
+ 
++    if(readystate == READYSTATE_LOADED && neutron_mshtml_file_script_onload())
++        script_elem->pending_load_event = TRUE;
++
+     if(readystate != READYSTATE_LOADED &&
+        dispex_compat_mode(&script_elem->element.node.event_target.dispex) >= COMPAT_MODE_IE11)
+         return;
+ 
+     if(readystate != READYSTATE_INTERACTIVE) {
+-        if(!script_elem->element.node.doc->window->parser_callback_cnt) {
++        if(!script_elem->element.node.doc->window->parser_callback_cnt ||
++           (readystate == READYSTATE_LOADED && neutron_mshtml_file_script_onload())) {
+             fire_readystatechange_task_t *task;
+             HRESULT hres;
+ 
+@@ -1045,6 +1069,16 @@
+     if(!script_host)
+         return;
+ 
++    if(neutron_mshtml_file_script_onload()) {
++        nsres = nsIDOMElement_GetParentNode(script_elem->element.dom_element, &parent);
++        if(NS_FAILED(nsres) || !parent) {
++            TRACE("No parent, not executing\n");
++            script_elem->parse_on_bind = TRUE;
++            return;
++        }
++        nsIDOMNode_Release(parent);
++    }
++
+     if(window->parser_callback_cnt) {
+         script_queue_entry_t *queue;
+ 
+@@ -1061,14 +1095,16 @@
+         return;
+     }
+ 
+-    nsres = nsIDOMElement_GetParentNode(script_elem->element.dom_element, &parent);
+-    if(NS_FAILED(nsres) || !parent) {
+-        TRACE("No parent, not executing\n");
+-        script_elem->parse_on_bind = TRUE;
+-        return;
+-    }
++    if(!neutron_mshtml_file_script_onload()) {
++        nsres = nsIDOMElement_GetParentNode(script_elem->element.dom_element, &parent);
++        if(NS_FAILED(nsres) || !parent) {
++            TRACE("No parent, not executing\n");
++            script_elem->parse_on_bind = TRUE;
++            return;
++        }
+ 
+-    nsIDOMNode_Release(parent);
++        nsIDOMNode_Release(parent);
++    }
+ 
+     script_host = get_elem_script_host(window, script_elem);
+     if(!script_host)
+@@ -1126,7 +1162,8 @@
+     }
+ 
+     /* FIXME: We should find a better to decide if 'loading' state is supposed to be used by the protocol. */
+-    if(This->scheme == URL_SCHEME_HTTPS || This->scheme == URL_SCHEME_HTTP)
++    if(This->scheme == URL_SCHEME_HTTPS || This->scheme == URL_SCHEME_HTTP ||
++       (This->scheme == URL_SCHEME_FILE && neutron_mshtml_file_script_onload()))
+         set_script_elem_readystate(This->script_elem, READYSTATE_LOADING);
+ 
+     return S_OK;

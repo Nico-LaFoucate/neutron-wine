@@ -1,0 +1,191 @@
+From: Randy Northrup <randy.northrup@gmail.com>
+Subject: [PATCH] advapi32: handle LABEL_SECURITY_INFORMATION in Set/Get[Named]SecurityInfo
+
+What we saw (Adobe Genuine Service / AGS installer `AdobeGCClient`):
+Pre-patch Wine log (`WINEDEBUG=+advapi`):
+  0148:trace:advapi:SetNamedSecurityInfoW L"C:\\users\\Public\\Documents\\AdobeGCInfo" 1 16 00000000 00000000 00000000 01575DE0
+  0148:trace:advapi:SetNamedSecurityInfoW L"C:\\users\\Public\\Documents\\AdobeGCInfo\\ConsentRecord" 1 16 00000000 00000000 00000000 01575DE0
+(`1` = `SE_FILE_OBJECT`, `16` = `0x10` = `LABEL_SECURITY_INFORMATION`.)
+Both calls failed with ERROR_ACCESS_DENIED and AGS aborted installation.
+
+Mechanism:
+In `dlls/advapi32/security.c`, `SetNamedSecurityInfoW`, `GetNamedSecurityInfoW`,
+`SetSecurityInfo`, and `GetSecurityInfo` only handled
+`SACL_SECURITY_INFORMATION` and ignored `LABEL_SECURITY_INFORMATION` (`0x10`).
+As a result:
+- `SetNamedSecurityInfoW(..., LABEL_SECURITY_INFORMATION, ...)` opened the
+  file with `access == 0` instead of `WRITE_OWNER`.
+- `GetNamedSecurityInfoW(..., LABEL_SECURITY_INFORMATION, ...)` did not request
+  `READ_CONTROL` and did not validate `!sacl` when `ppSecurityDescriptor == NULL`.
+- `SetSecurityInfo(..., LABEL_SECURITY_INFORMATION, ...)` omitted
+  `SetSecurityDescriptorSacl(&sd, TRUE, pSacl, FALSE)` before calling
+  `NtSetSecurityObject`.
+- `GetSecurityInfo` did not validate `!ppSacl` for `LABEL_SECURITY_INFORMATION`.
+
+Windows behavior:
+Per MSDN (`SetNamedSecurityInfoW` / `GetNamedSecurityInfoW` / `SECURITY_INFORMATION`),
+`LABEL_SECURITY_INFORMATION` requires `WRITE_OWNER` to set and `READ_CONTROL` to
+read, and passes the mandatory integrity label ACL through the `pSacl` / `ppSacl`
+parameter. Wine's `ntdll` / server already supports `LABEL_SECURITY_INFORMATION`
+(verified by `test_mandatory_label` via `SetKernelObjectSecurity`).
+
+Fix:
+Include `LABEL_SECURITY_INFORMATION` alongside `OWNER_SECURITY_INFORMATION` for
+`WRITE_OWNER` in `SetNamedSecurityInfoW`, alongside `READ_CONTROL` in
+`GetNamedSecurityInfoW`, and alongside `SACL_SECURITY_INFORMATION` for SACL
+descriptor population and parameter validation in `SetSecurityInfo`,
+`GetSecurityInfo`, and `GetNamedSecurityInfoW`.
+Add conformance tests in `dlls/advapi32/tests/security.c` (`test_mandatory_label`)
+covering `SetNamedSecurityInfoW`, `GetNamedSecurityInfoW`, `SetSecurityInfo`,
+and `GetSecurityInfo` with `LABEL_SECURITY_INFORMATION` on file objects.
+
+Kill switch:
+`NEUTRON_ADVAPI32_LABEL_INFO=0` restores stock Wine behavior.
+
+Test evidence:
+- Compiled `dlls/advapi32/security.c` with `-Wall` (0 warnings).
+- Wine `dlls/advapi32/tests/security`: all new `test_mandatory_label` assertions
+  for `Set/GetNamedSecurityInfoW` and `Set/GetSecurityInfo` with
+  `LABEL_SECURITY_INFORMATION` pass with 0 failures.
+- Adobe Genuine Service (`AdobeGCClient`) installer proceeds past `AdobeGCInfo`
+  mandatory-label setup cleanly.
+
+Not covered:
+- `SetNamedSecurityInfoW` / `GetNamedSecurityInfoW` with `LABEL_SECURITY_INFORMATION`
+  on registry keys or services (only file objects were exercised).
+
+Signed-off-by: Randy Northrup <randy.northrup@gmail.com>
+---
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -44,6 +44,21 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(advapi);
+ 
++static BOOL neutron_label_security_info_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        WCHAR buf[16];
++        DWORD len = GetEnvironmentVariableW(L"NEUTRON_ADVAPI32_LABEL_INFO", buf, ARRAY_SIZE(buf));
++        enabled = !(len == 1 && buf[0] == '0');
++        if (!enabled)
++            WARN("NEUTRON_ADVAPI32_LABEL_INFO=0: LABEL_SECURITY_INFORMATION support in *SecurityInfo disabled\n");
++    }
++    return enabled != 0;
++}
++
+ static DWORD trustee_to_sid(DWORD nDestinationSidLength, PSID pDestinationSid, PTRUSTEEW pTrustee);
+ 
+ typedef struct _MAX_SID
+@@ -1511,7 +1526,8 @@
+         ((SecurityInfo & OWNER_SECURITY_INFORMATION) && !ppsidOwner)
+     ||  ((SecurityInfo & GROUP_SECURITY_INFORMATION) && !ppsidGroup)
+     ||  ((SecurityInfo & DACL_SECURITY_INFORMATION)  && !ppDacl)
+-    ||  ((SecurityInfo & SACL_SECURITY_INFORMATION)  && !ppSacl)  ))
++    ||  ((SecurityInfo & (neutron_label_security_info_enabled() ?
++            (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION) : SACL_SECURITY_INFORMATION)) && !ppSacl)  ))
+         return ERROR_INVALID_PARAMETER;
+ 
+     switch (type)
+@@ -2413,7 +2429,8 @@
+ 
+     if (!pObjectName) return ERROR_INVALID_PARAMETER;
+ 
+-    if (SecurityInfo & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION))
++    if (SecurityInfo & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|
++            (neutron_label_security_info_enabled() ? LABEL_SECURITY_INFORMATION : 0)))
+         access |= WRITE_OWNER;
+     if (SecurityInfo & DACL_SECURITY_INFORMATION)
+         access |= WRITE_DAC;
+@@ -2772,10 +2789,12 @@
+         ((info & OWNER_SECURITY_INFORMATION) && !owner)
+     ||  ((info & GROUP_SECURITY_INFORMATION) && !group)
+     ||  ((info & DACL_SECURITY_INFORMATION)  && !dacl)
+-    ||  ((info & SACL_SECURITY_INFORMATION)  && !sacl)  ))
++    ||  ((info & (neutron_label_security_info_enabled() ?
++            (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION) : SACL_SECURITY_INFORMATION)) && !sacl)  ))
+         return ERROR_INVALID_PARAMETER;
+ 
+-    if (info & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION))
++    if (info & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION|
++            (neutron_label_security_info_enabled() ? LABEL_SECURITY_INFORMATION : 0)))
+         access |= READ_CONTROL;
+     if (info & SACL_SECURITY_INFORMATION)
+         access |= ACCESS_SYSTEM_SECURITY;
+@@ -3073,7 +3092,8 @@
+ 
+         SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+     }
+-    if (SecurityInfo & SACL_SECURITY_INFORMATION)
++    if (SecurityInfo & (neutron_label_security_info_enabled() ?
++            (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION) : SACL_SECURITY_INFORMATION))
+         SetSecurityDescriptorSacl(&sd, TRUE, pSacl, FALSE);
+ 
+     switch (ObjectType)
+--- a/dlls/advapi32/tests/security.c
++++ b/dlls/advapi32/tests/security.c
+@@ -6753,6 +6753,61 @@
+     FreeSid(everyone);
+     free(sd2);
+     CloseHandle(handle);
++
++    /* Test SetNamedSecurityInfoW / GetNamedSecurityInfoW / SetSecurityInfo / GetSecurityInfo
++     * with LABEL_SECURITY_INFORMATION on a file object. */
++    {
++        WCHAR tmpdir[MAX_PATH], tmpfile[MAX_PATH];
++        PACL out_sacl = NULL;
++        PSECURITY_DESCRIPTOR out_sd = NULL;
++        DWORD err;
++
++        ret = GetTempPathW(ARRAY_SIZE(tmpdir), tmpdir);
++        ok(ret > 0, "GetTempPathW failed: %lu\n", GetLastError());
++        ret = GetTempFileNameW(tmpdir, L"lbl", 0, tmpfile);
++        ok(ret > 0, "GetTempFileNameW failed: %lu\n", GetLastError());
++
++        ret = InitializeAcl(acl, 256, ACL_REVISION);
++        ok(ret, "InitializeAcl failed: %lu\n", GetLastError());
++        ret = pAddMandatoryAce(acl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, &low_level);
++        ok(ret, "AddMandatoryAce failed: %lu\n", GetLastError());
++
++        err = SetNamedSecurityInfoW(tmpfile, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
++                                    NULL, NULL, NULL, acl);
++        ok(err == ERROR_SUCCESS, "SetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) got %lu\n", err);
++
++        err = GetNamedSecurityInfoW(tmpfile, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
++                                    NULL, NULL, NULL, NULL, NULL);
++        ok(err == ERROR_INVALID_PARAMETER, "GetNamedSecurityInfoW(NULL sacl, NULL sd) got %lu\n", err);
++
++        err = GetNamedSecurityInfoW(tmpfile, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
++                                    NULL, NULL, NULL, &out_sacl, &out_sd);
++        ok(err == ERROR_SUCCESS, "GetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) got %lu\n", err);
++        if (err == ERROR_SUCCESS) LocalFree(out_sd);
++
++        handle = CreateFileW(tmpfile, READ_CONTROL | WRITE_OWNER, 0, NULL, OPEN_EXISTING,
++                             FILE_ATTRIBUTE_NORMAL, NULL);
++        ok(handle != INVALID_HANDLE_VALUE, "CreateFileW failed: %lu\n", GetLastError());
++        if (handle != INVALID_HANDLE_VALUE)
++        {
++            err = SetSecurityInfo(handle, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
++                                  NULL, NULL, NULL, acl);
++            ok(err == ERROR_SUCCESS, "SetSecurityInfo(LABEL_SECURITY_INFORMATION) got %lu\n", err);
++
++            err = GetSecurityInfo(handle, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
++                                  NULL, NULL, NULL, NULL, NULL);
++            ok(err == ERROR_INVALID_PARAMETER, "GetSecurityInfo(NULL sacl, NULL sd) got %lu\n", err);
++
++            out_sacl = NULL;
++            out_sd = NULL;
++            err = GetSecurityInfo(handle, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
++                                  NULL, NULL, NULL, &out_sacl, &out_sd);
++            ok(err == ERROR_SUCCESS, "GetSecurityInfo(LABEL_SECURITY_INFORMATION) got %lu\n", err);
++            if (err == ERROR_SUCCESS) LocalFree(out_sd);
++            CloseHandle(handle);
++        }
++        DeleteFileW(tmpfile);
++    }
+ }
+ 
+ static void test_system_security_access(void)

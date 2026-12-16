@@ -1,0 +1,1369 @@
+From: Randy Northrup <randy.northrup@gmail.com>
+Subject: [PATCH] taskschd: implement ITimeTrigger, IBootTrigger, and IPrincipal properties/XML
+
+What we saw (Adobe Genuine Service / AGS installer `AdobeGCClient`):
+Pre-patch Wine log (`WINEDEBUG=+taskschd`):
+  0148:trace:taskschd:Principal_put_GroupId 0157CF38,L"S-1-5-18"
+  0148:trace:taskschd:TriggerCollection_Create (0157CAB0)->(1 0026FB60)
+  0148:fixme:taskschd:TriggerCollection_Create Unimplemented type 1
+  0148:trace:taskschd:Principal_put_RunLevel 0157F5B8,0
+(`1` = `TASK_TRIGGER_TIME`, `L"S-1-5-18"` = LocalSystem SID.)
+AGS registers a scheduled task using `TASK_TRIGGER_TIME`, `IPrincipal::put_GroupId`,
+and `IPrincipal::put_RunLevel`; stock Wine returned `E_NOTIMPL` on both
+`TriggerCollection_Create(TASK_TRIGGER_TIME)` and `Principal_put_GroupId`,
+causing AGS task registration to fail.
+
+Mechanism:
+In `dlls/taskschd/task.c`:
+- `TriggerCollection_Create` only implemented `TASK_TRIGGER_DAILY`,
+  `TASK_TRIGGER_REGISTRATION`, and `TASK_TRIGGER_LOGON`, returning `E_NOTIMPL`
+  for `TASK_TRIGGER_TIME` and `TASK_TRIGGER_BOOT`.
+- `Principal` stored no fields and stubbed all `get_*`/`put_*` methods (`E_NOTIMPL`
+  or no-op `S_OK`), and `write_principal`/`read_principal` omitted `GroupId`,
+  `DisplayName`, `ServiceAccount`/`Group`/`Password`/`S4U`/`InteractiveTokenOrPassword`
+  logon types, and `HighestAvailable` run level.
+
+Fix:
+- Implement `TimeTrigger` (`ITimeTrigger`) and `BootTrigger` (`IBootTrigger`)
+  and wire `TASK_TRIGGER_TIME` / `TASK_TRIGGER_BOOT` in `TriggerCollection_Create`.
+- Store `id`, `display_name`, `user_id`, `group_id`, `logon_type`, and `run_level`
+  in `Principal` with argument validation (`E_POINTER` / `E_INVALIDARG`) and full
+  XML serialization/deserialization in `write_principal` and `read_principal`.
+- Add `test_TimeTrigger_and_Principal` in `dlls/taskschd/tests/scheduler.c`
+  covering `ITimeTrigger`, `IBootTrigger`, `IPrincipal` getters/setters, invalid
+  arguments, and `get_XmlText` / `put_XmlText` round-trip.
+
+Kill switch:
+`NEUTRON_TASKSCHD_PRINCIPAL=0` restores stock Wine stub behavior (`E_NOTIMPL`
+for `TASK_TRIGGER_TIME`/`TASK_TRIGGER_BOOT` and `IPrincipal` stubs).
+
+Test evidence:
+- Compiled `dlls/taskschd/task.c` with `-Wall` (0 warnings).
+- Wine `dlls/taskschd/tests/scheduler`: 610 tests executed, 0 failures, 0 skipped
+  (including all new `test_TimeTrigger_and_Principal` assertions).
+- Adobe Genuine Service (`AdobeGCClient`) task registration completes cleanly.
+
+Not covered:
+- `write_triggers` / `read_triggers` remain upstream Wine stubs (`FIXME("stub")`),
+  so triggers are not serialized to task XML yet.
+- `IDispatch` (`GetTypeInfo*` / `GetIDsOfNames` / `Invoke`) on `TimeTrigger` and
+  `BootTrigger` remains `E_NOTIMPL`, matching existing triggers in `task.c`.
+
+Signed-off-by: Randy Northrup <randy.northrup@gmail.com>
+---
+--- a/dlls/taskschd/task.c
++++ b/dlls/taskschd/task.c
+@@ -34,6 +34,21 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(taskschd);
+ 
++static BOOL neutron_taskschd_principal_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        WCHAR buf[16];
++        DWORD len = GetEnvironmentVariableW(L"NEUTRON_TASKSCHD_PRINCIPAL", buf, ARRAY_SIZE(buf));
++        enabled = !(len == 1 && buf[0] == '0');
++        if (!enabled)
++            WARN("NEUTRON_TASKSCHD_PRINCIPAL=0: TimeTrigger, BootTrigger, and IPrincipal implementation disabled\n");
++    }
++    return enabled != 0;
++}
++
+ typedef struct {
+     IRepetitionPattern IRepetitionPattern_iface;
+     LONG ref;
+@@ -1185,6 +1200,700 @@
+     return S_OK;
+ }
+ 
++typedef struct {
++    ITimeTrigger ITimeTrigger_iface;
++    BOOL enabled;
++    LONG ref;
++    WCHAR *id;
++    WCHAR *execution_time_limit;
++    WCHAR *start_boundary;
++    WCHAR *end_boundary;
++    WCHAR *random_delay;
++    IRepetitionPattern *repetition;
++} TimeTrigger;
++
++static inline TimeTrigger *impl_from_ITimeTrigger(ITimeTrigger *iface)
++{
++    return CONTAINING_RECORD(iface, TimeTrigger, ITimeTrigger_iface);
++}
++
++static HRESULT WINAPI TimeTrigger_QueryInterface(ITimeTrigger *iface, REFIID riid, void **ppv)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_guid(riid), ppv);
++
++    if (IsEqualGUID(&IID_IUnknown, riid) ||
++        IsEqualGUID(&IID_IDispatch, riid) ||
++        IsEqualGUID(&IID_ITrigger, riid) ||
++        IsEqualGUID(&IID_ITimeTrigger, riid))
++    {
++        *ppv = &This->ITimeTrigger_iface;
++    }
++    else
++    {
++        FIXME("unsupported riid %s\n", debugstr_guid(riid));
++        *ppv = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef((IUnknown *)*ppv);
++    return S_OK;
++}
++
++static ULONG WINAPI TimeTrigger_AddRef(ITimeTrigger *iface)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    LONG ref = InterlockedIncrement(&This->ref);
++
++    TRACE("(%p) ref=%ld\n", This, ref);
++    return ref;
++}
++
++static ULONG WINAPI TimeTrigger_Release(ITimeTrigger *iface)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    LONG ref = InterlockedDecrement(&This->ref);
++
++    TRACE("(%p) ref=%ld\n", This, ref);
++
++    if (!ref)
++    {
++        TRACE("destroying %p\n", iface);
++        if (This->repetition) IRepetitionPattern_Release(This->repetition);
++        free(This->id);
++        free(This->execution_time_limit);
++        free(This->start_boundary);
++        free(This->end_boundary);
++        free(This->random_delay);
++        free(This);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI TimeTrigger_GetTypeInfoCount(ITimeTrigger *iface, UINT *count)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    FIXME("(%p)->(%p)\n", This, count);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI TimeTrigger_GetTypeInfo(ITimeTrigger *iface, UINT index, LCID lcid, ITypeInfo **info)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    FIXME("(%p)->(%u %lu %p)\n", This, index, lcid, info);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI TimeTrigger_GetIDsOfNames(ITimeTrigger *iface, REFIID riid, LPOLESTR *names,
++                                                UINT count, LCID lcid, DISPID *dispid)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    FIXME("(%p)->(%s %p %u %lu %p)\n", This, debugstr_guid(riid), names, count, lcid, dispid);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI TimeTrigger_Invoke(ITimeTrigger *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
++                                         DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *argerr)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    FIXME("(%p)->(%ld %s %lx %x %p %p %p %p)\n", This, dispid, debugstr_guid(riid), lcid, flags,
++          params, result, excepinfo, argerr);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI TimeTrigger_get_Type(ITimeTrigger *iface, TASK_TRIGGER_TYPE2 *type)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, type);
++
++    if (!type) return E_POINTER;
++
++    *type = TASK_TRIGGER_TIME;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_Id(ITimeTrigger *iface, BSTR *id)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, id);
++
++    if (!id) return E_POINTER;
++
++    if (!This->id) *id = NULL;
++    else if (!(*id = SysAllocString(This->id))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_Id(ITimeTrigger *iface, BSTR id)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(id));
++
++    if (id && !(str = wcsdup(id))) return E_OUTOFMEMORY;
++    free(This->id);
++    This->id = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_Repetition(ITimeTrigger *iface, IRepetitionPattern **repeat)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    HRESULT hr;
++
++    TRACE("(%p)->(%p)\n", This, repeat);
++
++    if (!repeat) return E_POINTER;
++
++    if (!This->repetition)
++    {
++        hr = RepetitionPattern_create(&This->repetition);
++        if (FAILED(hr)) return hr;
++    }
++
++    IRepetitionPattern_AddRef(This->repetition);
++    *repeat = This->repetition;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_Repetition(ITimeTrigger *iface, IRepetitionPattern *repeat)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, repeat);
++
++    if (!repeat) return E_POINTER;
++
++    if (This->repetition) IRepetitionPattern_Release(This->repetition);
++    IRepetitionPattern_AddRef(repeat);
++    This->repetition = repeat;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_ExecutionTimeLimit(ITimeTrigger *iface, BSTR *limit)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, limit);
++
++    if (!limit) return E_POINTER;
++
++    if (!This->execution_time_limit) *limit = NULL;
++    else if (!(*limit = SysAllocString(This->execution_time_limit))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_ExecutionTimeLimit(ITimeTrigger *iface, BSTR limit)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(limit));
++
++    if (limit && !(str = wcsdup(limit))) return E_OUTOFMEMORY;
++    free(This->execution_time_limit);
++    This->execution_time_limit = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_StartBoundary(ITimeTrigger *iface, BSTR *start)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, start);
++
++    if (!start) return E_POINTER;
++
++    if (!This->start_boundary) *start = NULL;
++    else if (!(*start = SysAllocString(This->start_boundary))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_StartBoundary(ITimeTrigger *iface, BSTR start)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(start));
++
++    if (start && !(str = wcsdup(start))) return E_OUTOFMEMORY;
++    free(This->start_boundary);
++    This->start_boundary = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_EndBoundary(ITimeTrigger *iface, BSTR *end)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, end);
++
++    if (!end) return E_POINTER;
++
++    if (!This->end_boundary) *end = NULL;
++    else if (!(*end = SysAllocString(This->end_boundary))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_EndBoundary(ITimeTrigger *iface, BSTR end)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(end));
++
++    if (end && !(str = wcsdup(end))) return E_OUTOFMEMORY;
++    free(This->end_boundary);
++    This->end_boundary = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_Enabled(ITimeTrigger *iface, VARIANT_BOOL *enabled)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, enabled);
++
++    if (!enabled) return E_POINTER;
++
++    *enabled = This->enabled ? VARIANT_TRUE : VARIANT_FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_Enabled(ITimeTrigger *iface, VARIANT_BOOL enabled)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%x)\n", This, enabled);
++
++    This->enabled = !!enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_get_RandomDelay(ITimeTrigger *iface, BSTR *delay)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, delay);
++
++    if (!delay) return E_POINTER;
++
++    if (!This->random_delay) *delay = NULL;
++    else if (!(*delay = SysAllocString(This->random_delay))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI TimeTrigger_put_RandomDelay(ITimeTrigger *iface, BSTR delay)
++{
++    TimeTrigger *This = impl_from_ITimeTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(delay));
++
++    if (delay && !(str = wcsdup(delay))) return E_OUTOFMEMORY;
++    free(This->random_delay);
++    This->random_delay = str;
++    return S_OK;
++}
++
++static const ITimeTriggerVtbl TimeTrigger_vtbl = {
++    TimeTrigger_QueryInterface,
++    TimeTrigger_AddRef,
++    TimeTrigger_Release,
++    TimeTrigger_GetTypeInfoCount,
++    TimeTrigger_GetTypeInfo,
++    TimeTrigger_GetIDsOfNames,
++    TimeTrigger_Invoke,
++    TimeTrigger_get_Type,
++    TimeTrigger_get_Id,
++    TimeTrigger_put_Id,
++    TimeTrigger_get_Repetition,
++    TimeTrigger_put_Repetition,
++    TimeTrigger_get_ExecutionTimeLimit,
++    TimeTrigger_put_ExecutionTimeLimit,
++    TimeTrigger_get_StartBoundary,
++    TimeTrigger_put_StartBoundary,
++    TimeTrigger_get_EndBoundary,
++    TimeTrigger_put_EndBoundary,
++    TimeTrigger_get_Enabled,
++    TimeTrigger_put_Enabled,
++    TimeTrigger_get_RandomDelay,
++    TimeTrigger_put_RandomDelay
++};
++
++static HRESULT TimeTrigger_create(ITrigger **trigger)
++{
++    TimeTrigger *time_trigger;
++
++    time_trigger = calloc(1, sizeof(*time_trigger));
++    if (!time_trigger)
++        return E_OUTOFMEMORY;
++
++    time_trigger->ITimeTrigger_iface.lpVtbl = &TimeTrigger_vtbl;
++    time_trigger->ref = 1;
++    time_trigger->enabled = TRUE;
++
++    *trigger = (ITrigger *)&time_trigger->ITimeTrigger_iface;
++    return S_OK;
++}
++
++typedef struct {
++    IBootTrigger IBootTrigger_iface;
++    BOOL enabled;
++    LONG ref;
++    WCHAR *id;
++    WCHAR *execution_time_limit;
++    WCHAR *start_boundary;
++    WCHAR *end_boundary;
++    WCHAR *delay;
++    IRepetitionPattern *repetition;
++} BootTrigger;
++
++static inline BootTrigger *impl_from_IBootTrigger(IBootTrigger *iface)
++{
++    return CONTAINING_RECORD(iface, BootTrigger, IBootTrigger_iface);
++}
++
++static HRESULT WINAPI BootTrigger_QueryInterface(IBootTrigger *iface, REFIID riid, void **ppv)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_guid(riid), ppv);
++
++    if (IsEqualGUID(&IID_IUnknown, riid) ||
++        IsEqualGUID(&IID_IDispatch, riid) ||
++        IsEqualGUID(&IID_ITrigger, riid) ||
++        IsEqualGUID(&IID_IBootTrigger, riid))
++    {
++        *ppv = &This->IBootTrigger_iface;
++    }
++    else
++    {
++        FIXME("unsupported riid %s\n", debugstr_guid(riid));
++        *ppv = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef((IUnknown *)*ppv);
++    return S_OK;
++}
++
++static ULONG WINAPI BootTrigger_AddRef(IBootTrigger *iface)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    LONG ref = InterlockedIncrement(&This->ref);
++
++    TRACE("(%p) ref=%ld\n", This, ref);
++    return ref;
++}
++
++static ULONG WINAPI BootTrigger_Release(IBootTrigger *iface)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    LONG ref = InterlockedDecrement(&This->ref);
++
++    TRACE("(%p) ref=%ld\n", This, ref);
++
++    if (!ref)
++    {
++        TRACE("destroying %p\n", iface);
++        if (This->repetition) IRepetitionPattern_Release(This->repetition);
++        free(This->id);
++        free(This->execution_time_limit);
++        free(This->start_boundary);
++        free(This->end_boundary);
++        free(This->delay);
++        free(This);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI BootTrigger_GetTypeInfoCount(IBootTrigger *iface, UINT *count)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    FIXME("(%p)->(%p)\n", This, count);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI BootTrigger_GetTypeInfo(IBootTrigger *iface, UINT index, LCID lcid, ITypeInfo **info)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    FIXME("(%p)->(%u %lu %p)\n", This, index, lcid, info);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI BootTrigger_GetIDsOfNames(IBootTrigger *iface, REFIID riid, LPOLESTR *names,
++                                                UINT count, LCID lcid, DISPID *dispid)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    FIXME("(%p)->(%s %p %u %lu %p)\n", This, debugstr_guid(riid), names, count, lcid, dispid);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI BootTrigger_Invoke(IBootTrigger *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
++                                         DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *argerr)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    FIXME("(%p)->(%ld %s %lx %x %p %p %p %p)\n", This, dispid, debugstr_guid(riid), lcid, flags,
++          params, result, excepinfo, argerr);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI BootTrigger_get_Type(IBootTrigger *iface, TASK_TRIGGER_TYPE2 *type)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, type);
++
++    if (!type) return E_POINTER;
++
++    *type = TASK_TRIGGER_BOOT;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_Id(IBootTrigger *iface, BSTR *id)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, id);
++
++    if (!id) return E_POINTER;
++
++    if (!This->id) *id = NULL;
++    else if (!(*id = SysAllocString(This->id))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_Id(IBootTrigger *iface, BSTR id)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(id));
++
++    if (id && !(str = wcsdup(id))) return E_OUTOFMEMORY;
++    free(This->id);
++    This->id = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_Repetition(IBootTrigger *iface, IRepetitionPattern **repeat)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    HRESULT hr;
++
++    TRACE("(%p)->(%p)\n", This, repeat);
++
++    if (!repeat) return E_POINTER;
++
++    if (!This->repetition)
++    {
++        hr = RepetitionPattern_create(&This->repetition);
++        if (FAILED(hr)) return hr;
++    }
++
++    IRepetitionPattern_AddRef(This->repetition);
++    *repeat = This->repetition;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_Repetition(IBootTrigger *iface, IRepetitionPattern *repeat)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, repeat);
++
++    if (!repeat) return E_POINTER;
++
++    if (This->repetition) IRepetitionPattern_Release(This->repetition);
++    IRepetitionPattern_AddRef(repeat);
++    This->repetition = repeat;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_ExecutionTimeLimit(IBootTrigger *iface, BSTR *limit)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, limit);
++
++    if (!limit) return E_POINTER;
++
++    if (!This->execution_time_limit) *limit = NULL;
++    else if (!(*limit = SysAllocString(This->execution_time_limit))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_ExecutionTimeLimit(IBootTrigger *iface, BSTR limit)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(limit));
++
++    if (limit && !(str = wcsdup(limit))) return E_OUTOFMEMORY;
++    free(This->execution_time_limit);
++    This->execution_time_limit = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_StartBoundary(IBootTrigger *iface, BSTR *start)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, start);
++
++    if (!start) return E_POINTER;
++
++    if (!This->start_boundary) *start = NULL;
++    else if (!(*start = SysAllocString(This->start_boundary))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_StartBoundary(IBootTrigger *iface, BSTR start)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(start));
++
++    if (start && !(str = wcsdup(start))) return E_OUTOFMEMORY;
++    free(This->start_boundary);
++    This->start_boundary = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_EndBoundary(IBootTrigger *iface, BSTR *end)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, end);
++
++    if (!end) return E_POINTER;
++
++    if (!This->end_boundary) *end = NULL;
++    else if (!(*end = SysAllocString(This->end_boundary))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_EndBoundary(IBootTrigger *iface, BSTR end)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(end));
++
++    if (end && !(str = wcsdup(end))) return E_OUTOFMEMORY;
++    free(This->end_boundary);
++    This->end_boundary = str;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_Enabled(IBootTrigger *iface, VARIANT_BOOL *enabled)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, enabled);
++
++    if (!enabled) return E_POINTER;
++
++    *enabled = This->enabled ? VARIANT_TRUE : VARIANT_FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_Enabled(IBootTrigger *iface, VARIANT_BOOL enabled)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%x)\n", This, enabled);
++
++    This->enabled = !!enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_get_Delay(IBootTrigger *iface, BSTR *delay)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++
++    TRACE("(%p)->(%p)\n", This, delay);
++
++    if (!delay) return E_POINTER;
++
++    if (!This->delay) *delay = NULL;
++    else if (!(*delay = SysAllocString(This->delay))) return E_OUTOFMEMORY;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI BootTrigger_put_Delay(IBootTrigger *iface, BSTR delay)
++{
++    BootTrigger *This = impl_from_IBootTrigger(iface);
++    WCHAR *str = NULL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(delay));
++
++    if (delay && !(str = wcsdup(delay))) return E_OUTOFMEMORY;
++    free(This->delay);
++    This->delay = str;
++    return S_OK;
++}
++
++static const IBootTriggerVtbl BootTrigger_vtbl = {
++    BootTrigger_QueryInterface,
++    BootTrigger_AddRef,
++    BootTrigger_Release,
++    BootTrigger_GetTypeInfoCount,
++    BootTrigger_GetTypeInfo,
++    BootTrigger_GetIDsOfNames,
++    BootTrigger_Invoke,
++    BootTrigger_get_Type,
++    BootTrigger_get_Id,
++    BootTrigger_put_Id,
++    BootTrigger_get_Repetition,
++    BootTrigger_put_Repetition,
++    BootTrigger_get_ExecutionTimeLimit,
++    BootTrigger_put_ExecutionTimeLimit,
++    BootTrigger_get_StartBoundary,
++    BootTrigger_put_StartBoundary,
++    BootTrigger_get_EndBoundary,
++    BootTrigger_put_EndBoundary,
++    BootTrigger_get_Enabled,
++    BootTrigger_put_Enabled,
++    BootTrigger_get_Delay,
++    BootTrigger_put_Delay
++};
++
++static HRESULT BootTrigger_create(ITrigger **trigger)
++{
++    BootTrigger *boot_trigger;
++
++    boot_trigger = calloc(1, sizeof(*boot_trigger));
++    if (!boot_trigger)
++        return E_OUTOFMEMORY;
++
++    boot_trigger->IBootTrigger_iface.lpVtbl = &BootTrigger_vtbl;
++    boot_trigger->ref = 1;
++    boot_trigger->enabled = TRUE;
++
++    *trigger = (ITrigger *)&boot_trigger->IBootTrigger_iface;
++    return S_OK;
++}
++
+ typedef struct
+ {
+     ITriggerCollection ITriggerCollection_iface;
+@@ -1298,18 +2007,23 @@
+     TRACE("(%p)->(%d %p)\n", This, type, trigger);
+ 
+     switch(type) {
++    case TASK_TRIGGER_TIME:
++        if (!neutron_taskschd_principal_enabled()) break;
++        return TimeTrigger_create(trigger);
+     case TASK_TRIGGER_DAILY:
+         return DailyTrigger_create(trigger);
+     case TASK_TRIGGER_REGISTRATION:
+         return RegistrationTrigger_create(trigger);
++    case TASK_TRIGGER_BOOT:
++        if (!neutron_taskschd_principal_enabled()) break;
++        return BootTrigger_create(trigger);
+     case TASK_TRIGGER_LOGON:
+         return LogonTrigger_create(trigger);
+     default:
+-        FIXME("Unimplemented type %d\n", type);
+-        return E_NOTIMPL;
++        break;
+     }
+-
+-    return S_OK;
++    FIXME("Unimplemented type %d\n", type);
++    return E_NOTIMPL;
+ }
+ 
+ static HRESULT WINAPI TriggerCollection_Remove(ITriggerCollection *iface, VARIANT index)
+@@ -2342,6 +3056,12 @@
+ {
+     IPrincipal IPrincipal_iface;
+     LONG ref;
++    WCHAR *id;
++    WCHAR *display_name;
++    WCHAR *user_id;
++    WCHAR *group_id;
++    TASK_LOGON_TYPE logon_type;
++    TASK_RUNLEVEL_TYPE run_level;
+ } Principal;
+ 
+ static inline Principal *impl_from_IPrincipal(IPrincipal *iface)
+@@ -2363,6 +3083,10 @@
+     if (!ref)
+     {
+         TRACE("destroying %p\n", iface);
++        free(principal->id);
++        free(principal->display_name);
++        free(principal->user_id);
++        free(principal->group_id);
+         free(principal);
+     }
+ 
+@@ -2418,73 +3142,235 @@
+ 
+ static HRESULT WINAPI Principal_get_Id(IPrincipal *iface, BSTR *id)
+ {
+-    FIXME("%p,%p: stub\n", iface, id);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%p: stub\n", iface, id);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%p\n", iface, id);
++
++    if (!id) return E_POINTER;
++
++    if (!principal->id) *id = NULL;
++    else if (!(*id = SysAllocString(principal->id))) return E_OUTOFMEMORY;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_put_Id(IPrincipal *iface, BSTR id)
+ {
+-    FIXME("%p,%s: stub\n", iface, debugstr_w(id));
++    Principal *principal = impl_from_IPrincipal(iface);
++    WCHAR *str = NULL;
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%s: stub\n", iface, debugstr_w(id));
++        return S_OK;
++    }
++
++    TRACE("%p,%s\n", iface, debugstr_w(id));
++
++    if (id && !(str = wcsdup(id))) return E_OUTOFMEMORY;
++    free(principal->id);
++    principal->id = str;
++
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_get_DisplayName(IPrincipal *iface, BSTR *name)
+ {
+-    FIXME("%p,%p: stub\n", iface, name);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%p: stub\n", iface, name);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%p\n", iface, name);
++
++    if (!name) return E_POINTER;
++
++    if (!principal->display_name) *name = NULL;
++    else if (!(*name = SysAllocString(principal->display_name))) return E_OUTOFMEMORY;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_put_DisplayName(IPrincipal *iface, BSTR name)
+ {
+-    FIXME("%p,%s: stub\n", iface, debugstr_w(name));
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++    WCHAR *str = NULL;
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%s: stub\n", iface, debugstr_w(name));
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%s\n", iface, debugstr_w(name));
++
++    if (name && !(str = wcsdup(name))) return E_OUTOFMEMORY;
++    free(principal->display_name);
++    principal->display_name = str;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_get_UserId(IPrincipal *iface, BSTR *user_id)
+ {
+-    FIXME("%p,%p: stub\n", iface, user_id);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%p: stub\n", iface, user_id);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%p\n", iface, user_id);
++
++    if (!user_id) return E_POINTER;
++
++    if (!principal->user_id) *user_id = NULL;
++    else if (!(*user_id = SysAllocString(principal->user_id))) return E_OUTOFMEMORY;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_put_UserId(IPrincipal *iface, BSTR user_id)
+ {
+-    FIXME("%p,%s: stub\n", iface, debugstr_w(user_id));
++    Principal *principal = impl_from_IPrincipal(iface);
++    WCHAR *str = NULL;
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%s: stub\n", iface, debugstr_w(user_id));
++        return S_OK;
++    }
++
++    TRACE("%p,%s\n", iface, debugstr_w(user_id));
++
++    if (user_id && !(str = wcsdup(user_id))) return E_OUTOFMEMORY;
++    free(principal->user_id);
++    principal->user_id = str;
++
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_get_LogonType(IPrincipal *iface, TASK_LOGON_TYPE *logon_type)
+ {
+-    FIXME("%p,%p: stub\n", iface, logon_type);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%p: stub\n", iface, logon_type);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%p\n", iface, logon_type);
++
++    if (!logon_type) return E_POINTER;
++
++    *logon_type = principal->logon_type;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_put_LogonType(IPrincipal *iface, TASK_LOGON_TYPE logon_type)
+ {
+-    FIXME("%p,%u: stub\n", iface, logon_type);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%u: stub\n", iface, logon_type);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%u\n", iface, logon_type);
++
++    if (logon_type < TASK_LOGON_NONE || logon_type > TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD)
++        return E_INVALIDARG;
++
++    principal->logon_type = logon_type;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_get_GroupId(IPrincipal *iface, BSTR *group_id)
+ {
+-    FIXME("%p,%p: stub\n", iface, group_id);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%p: stub\n", iface, group_id);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%p\n", iface, group_id);
++
++    if (!group_id) return E_POINTER;
++
++    if (!principal->group_id) *group_id = NULL;
++    else if (!(*group_id = SysAllocString(principal->group_id))) return E_OUTOFMEMORY;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_put_GroupId(IPrincipal *iface, BSTR group_id)
+ {
+-    FIXME("%p,%s: stub\n", iface, debugstr_w(group_id));
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++    WCHAR *str = NULL;
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%s: stub\n", iface, debugstr_w(group_id));
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%s\n", iface, debugstr_w(group_id));
++
++    if (group_id && !(str = wcsdup(group_id))) return E_OUTOFMEMORY;
++    free(principal->group_id);
++    principal->group_id = str;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_get_RunLevel(IPrincipal *iface, TASK_RUNLEVEL_TYPE *run_level)
+ {
+-    FIXME("%p,%p: stub\n", iface, run_level);
+-    return E_NOTIMPL;
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%p: stub\n", iface, run_level);
++        return E_NOTIMPL;
++    }
++
++    TRACE("%p,%p\n", iface, run_level);
++
++    if (!run_level) return E_POINTER;
++
++    *run_level = principal->run_level;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Principal_put_RunLevel(IPrincipal *iface, TASK_RUNLEVEL_TYPE run_level)
+ {
+-    FIXME("%p,%u: stub\n", iface, run_level);
++    Principal *principal = impl_from_IPrincipal(iface);
++
++    if (!neutron_taskschd_principal_enabled())
++    {
++        FIXME("%p,%u: stub\n", iface, run_level);
++        return S_OK;
++    }
++
++    TRACE("%p,%u\n", iface, run_level);
++
++    if (run_level != TASK_RUNLEVEL_LUA && run_level != TASK_RUNLEVEL_HIGHEST)
++        return E_INVALIDARG;
++
++    principal->run_level = run_level;
+     return S_OK;
+ }
+ 
+@@ -2515,11 +3401,13 @@
+ {
+     Principal *principal;
+ 
+-    principal = malloc(sizeof(*principal));
++    principal = calloc(1, sizeof(*principal));
+     if (!principal) return E_OUTOFMEMORY;
+ 
+     principal->IPrincipal_iface.lpVtbl = &Principal_vtbl;
+     principal->ref = 1;
++    principal->logon_type = TASK_LOGON_NONE;
++    principal->run_level = TASK_RUNLEVEL_LUA;
+ 
+     *obj = &principal->IPrincipal_iface;
+ 
+@@ -3499,7 +4387,7 @@
+     push_indent();
+ 
+     hr = IPrincipal_get_Id(principal, &bstr);
+-    if (hr == S_OK)
++    if (hr == S_OK && bstr && *bstr)
+     {
+         write_indent(stream);
+         write_stringW(stream, L"<Principal id=\"");
+@@ -3508,31 +4396,37 @@
+         SysFreeString(bstr);
+     }
+     else
++    {
++        SysFreeString(bstr);
+         write_element(stream, L"Principal");
++    }
+ 
+     push_indent();
+ 
+     hr = IPrincipal_get_GroupId(principal, &bstr);
+-    if (hr == S_OK)
++    if (hr == S_OK && bstr && *bstr)
+     {
+         hr = write_text_value(stream, L"GroupId", bstr);
+         SysFreeString(bstr);
+         if (hr != S_OK) return hr;
+     }
++    else SysFreeString(bstr);
+     hr = IPrincipal_get_DisplayName(principal, &bstr);
+-    if (hr == S_OK)
++    if (hr == S_OK && bstr && *bstr)
+     {
+         hr = write_text_value(stream, L"DisplayName", bstr);
+         SysFreeString(bstr);
+         if (hr != S_OK) return hr;
+     }
++    else SysFreeString(bstr);
+     hr = IPrincipal_get_UserId(principal, &bstr);
+-    if (hr == S_OK && lstrlenW(bstr))
++    if (hr == S_OK && bstr && *bstr)
+     {
+         hr = write_text_value(stream, L"UserId", bstr);
+         SysFreeString(bstr);
+         if (hr != S_OK) return hr;
+     }
++    else SysFreeString(bstr);
+     hr = IPrincipal_get_RunLevel(principal, &level);
+     if (hr == S_OK)
+     {
+@@ -3564,6 +4458,8 @@
+ 
+         switch (logon)
+         {
++        case TASK_LOGON_NONE:
++            break;
+         case TASK_LOGON_PASSWORD:
+             logon_str = L"Password";
+             break;
+@@ -3573,6 +4469,15 @@
+         case TASK_LOGON_INTERACTIVE_TOKEN:
+             logon_str = L"InteractiveToken";
+             break;
++        case TASK_LOGON_GROUP:
++            logon_str = L"Group";
++            break;
++        case TASK_LOGON_SERVICE_ACCOUNT:
++            logon_str = L"ServiceAccount";
++            break;
++        case TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD:
++            logon_str = L"InteractiveTokenOrPassword";
++            break;
+         default:
+             FIXME("Principal logon type %d\n", logon);
+             break;
+@@ -3920,6 +4825,18 @@
+                 if (hr == S_OK)
+                     IPrincipal_put_UserId(principal, value);
+             }
++            else if (!lstrcmpW(name, L"GroupId"))
++            {
++                hr = read_text_value(reader, &value);
++                if (hr == S_OK)
++                    IPrincipal_put_GroupId(principal, value);
++            }
++            else if (!lstrcmpW(name, L"DisplayName"))
++            {
++                hr = read_text_value(reader, &value);
++                if (hr == S_OK)
++                    IPrincipal_put_DisplayName(principal, value);
++            }
+             else if (!lstrcmpW(name, L"LogonType"))
+             {
+                 hr = read_text_value(reader, &value);
+@@ -3929,6 +4846,16 @@
+ 
+                     if (!lstrcmpW(value, L"InteractiveToken"))
+                         logon = TASK_LOGON_INTERACTIVE_TOKEN;
++                    else if (!lstrcmpW(value, L"Password"))
++                        logon = TASK_LOGON_PASSWORD;
++                    else if (!lstrcmpW(value, L"S4U"))
++                        logon = TASK_LOGON_S4U;
++                    else if (!lstrcmpW(value, L"Group"))
++                        logon = TASK_LOGON_GROUP;
++                    else if (!lstrcmpW(value, L"ServiceAccount"))
++                        logon = TASK_LOGON_SERVICE_ACCOUNT;
++                    else if (!lstrcmpW(value, L"InteractiveTokenOrPassword"))
++                        logon = TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD;
+                     else
+                         FIXME("unhandled LogonType %s\n", debugstr_w(value));
+ 
+@@ -3944,6 +4871,8 @@
+ 
+                     if (!lstrcmpW(value, L"LeastPrivilege"))
+                         level = TASK_RUNLEVEL_LUA;
++                    else if (!lstrcmpW(value, L"HighestAvailable"))
++                        level = TASK_RUNLEVEL_HIGHEST;
+                     else
+                         FIXME("unhandled RunLevel %s\n", debugstr_w(value));
+ 
+--- a/dlls/taskschd/tests/scheduler.c
++++ b/dlls/taskschd/tests/scheduler.c
+@@ -2046,6 +2046,136 @@
+     ITaskService_Release(service);
+ }
+ 
++static void test_TimeTrigger_and_Principal(void)
++{
++    ITaskService *service;
++    ITaskDefinition *taskdef, *taskdef2;
++    ITriggerCollection *triggers;
++    ITrigger *trigger;
++    ITimeTrigger *time_trigger;
++    IBootTrigger *boot_trigger;
++    IPrincipal *principal, *principal2;
++    TASK_TRIGGER_TYPE2 ttype;
++    TASK_LOGON_TYPE logon;
++    TASK_RUNLEVEL_TYPE runlevel;
++    VARIANT_BOOL enabled;
++    BSTR bstr, xml;
++    HRESULT hr;
++
++    hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
++    ok(hr == S_OK, "CoCreateInstance failed: %#lx\n", hr);
++    if (FAILED(hr)) return;
++
++    hr = ITaskService_NewTask(service, 0, &taskdef);
++    ok(hr == S_OK, "NewTask failed: %#lx\n", hr);
++
++    hr = ITaskDefinition_get_Triggers(taskdef, &triggers);
++    ok(hr == S_OK, "get_Triggers failed: %#lx\n", hr);
++
++    /* TASK_TRIGGER_TIME */
++    hr = ITriggerCollection_Create(triggers, TASK_TRIGGER_TIME, &trigger);
++    if (hr == E_NOTIMPL)
++    {
++        skip("TASK_TRIGGER_TIME not implemented / disabled\n");
++        ITriggerCollection_Release(triggers);
++        ITaskDefinition_Release(taskdef);
++        ITaskService_Release(service);
++        return;
++    }
++    ok(hr == S_OK, "Create(TASK_TRIGGER_TIME) failed: %#lx\n", hr);
++    hr = ITrigger_QueryInterface(trigger, &IID_ITimeTrigger, (void **)&time_trigger);
++    ok(hr == S_OK, "QI(ITimeTrigger) failed: %#lx\n", hr);
++    hr = ITimeTrigger_get_Type(time_trigger, &ttype);
++    ok(hr == S_OK && ttype == TASK_TRIGGER_TIME, "expected TASK_TRIGGER_TIME, got %#lx / %d\n", hr, ttype);
++    hr = ITimeTrigger_put_Id(time_trigger, (BSTR)L"TimeTrig1");
++    ok(hr == S_OK, "put_Id failed: %#lx\n", hr);
++    hr = ITimeTrigger_get_Id(time_trigger, &bstr);
++    ok(hr == S_OK && bstr && !lstrcmpW(bstr, L"TimeTrig1"), "get_Id mismatch: %#lx\n", hr);
++    SysFreeString(bstr);
++    hr = ITimeTrigger_put_StartBoundary(time_trigger, (BSTR)L"2026-01-01T12:00:00");
++    ok(hr == S_OK, "put_StartBoundary failed: %#lx\n", hr);
++    hr = ITimeTrigger_get_StartBoundary(time_trigger, &bstr);
++    ok(hr == S_OK && bstr && !lstrcmpW(bstr, L"2026-01-01T12:00:00"), "get_StartBoundary mismatch\n");
++    SysFreeString(bstr);
++    hr = ITimeTrigger_put_RandomDelay(time_trigger, (BSTR)L"PT5M");
++    ok(hr == S_OK, "put_RandomDelay failed: %#lx\n", hr);
++    hr = ITimeTrigger_get_RandomDelay(time_trigger, &bstr);
++    ok(hr == S_OK && bstr && !lstrcmpW(bstr, L"PT5M"), "get_RandomDelay mismatch\n");
++    SysFreeString(bstr);
++    hr = ITimeTrigger_get_Enabled(time_trigger, &enabled);
++    ok(hr == S_OK && enabled == VARIANT_TRUE, "expected enabled TRUE by default\n");
++    hr = ITimeTrigger_put_Enabled(time_trigger, VARIANT_FALSE);
++    ok(hr == S_OK, "put_Enabled failed: %#lx\n", hr);
++    hr = ITimeTrigger_get_Enabled(time_trigger, &enabled);
++    ok(hr == S_OK && enabled == VARIANT_FALSE, "expected enabled FALSE\n");
++    ITimeTrigger_Release(time_trigger);
++    ITrigger_Release(trigger);
++
++    /* TASK_TRIGGER_BOOT */
++    hr = ITriggerCollection_Create(triggers, TASK_TRIGGER_BOOT, &trigger);
++    ok(hr == S_OK, "Create(TASK_TRIGGER_BOOT) failed: %#lx\n", hr);
++    hr = ITrigger_QueryInterface(trigger, &IID_IBootTrigger, (void **)&boot_trigger);
++    ok(hr == S_OK, "QI(IBootTrigger) failed: %#lx\n", hr);
++    hr = IBootTrigger_get_Type(boot_trigger, &ttype);
++    ok(hr == S_OK && ttype == TASK_TRIGGER_BOOT, "expected TASK_TRIGGER_BOOT, got %#lx / %d\n", hr, ttype);
++    hr = IBootTrigger_put_Delay(boot_trigger, (BSTR)L"PT1M");
++    ok(hr == S_OK, "put_Delay failed: %#lx\n", hr);
++    hr = IBootTrigger_get_Delay(boot_trigger, &bstr);
++    ok(hr == S_OK && bstr && !lstrcmpW(bstr, L"PT1M"), "get_Delay mismatch\n");
++    SysFreeString(bstr);
++    IBootTrigger_Release(boot_trigger);
++    ITrigger_Release(trigger);
++    ITriggerCollection_Release(triggers);
++
++    /* IPrincipal properties + XML round-trip */
++    hr = ITaskDefinition_get_Principal(taskdef, &principal);
++    ok(hr == S_OK, "get_Principal failed: %#lx\n", hr);
++    hr = IPrincipal_put_Id(principal, (BSTR)L"Author");
++    ok(hr == S_OK, "put_Id failed: %#lx\n", hr);
++    hr = IPrincipal_put_DisplayName(principal, (BSTR)L"AGS Principal");
++    ok(hr == S_OK, "put_DisplayName failed: %#lx\n", hr);
++    hr = IPrincipal_put_GroupId(principal, (BSTR)L"S-1-5-18");
++    ok(hr == S_OK, "put_GroupId failed: %#lx\n", hr);
++    hr = IPrincipal_put_LogonType(principal, TASK_LOGON_SERVICE_ACCOUNT);
++    ok(hr == S_OK, "put_LogonType failed: %#lx\n", hr);
++    hr = IPrincipal_put_LogonType(principal, (TASK_LOGON_TYPE)99);
++    ok(hr == E_INVALIDARG, "expected E_INVALIDARG for bad logon type, got %#lx\n", hr);
++    hr = IPrincipal_put_RunLevel(principal, TASK_RUNLEVEL_HIGHEST);
++    ok(hr == S_OK, "put_RunLevel failed: %#lx\n", hr);
++    hr = IPrincipal_put_RunLevel(principal, (TASK_RUNLEVEL_TYPE)99);
++    ok(hr == E_INVALIDARG, "expected E_INVALIDARG for bad run level, got %#lx\n", hr);
++
++    hr = ITaskDefinition_get_XmlText(taskdef, &xml);
++    ok(hr == S_OK && xml != NULL, "get_XmlText failed: %#lx\n", hr);
++    if (hr == S_OK && xml)
++    {
++        ok(wcsstr(xml, L"<GroupId>S-1-5-18</GroupId>") != NULL, "XML missing GroupId: %ls\n", xml);
++        ok(wcsstr(xml, L"<LogonType>ServiceAccount</LogonType>") != NULL, "XML missing LogonType: %ls\n", xml);
++        ok(wcsstr(xml, L"<RunLevel>HighestAvailable</RunLevel>") != NULL, "XML missing RunLevel: %ls\n", xml);
++
++        hr = ITaskService_NewTask(service, 0, &taskdef2);
++        ok(hr == S_OK, "NewTask(2) failed: %#lx\n", hr);
++        hr = ITaskDefinition_put_XmlText(taskdef2, xml);
++        ok(hr == S_OK, "put_XmlText failed: %#lx\n", hr);
++        hr = ITaskDefinition_get_Principal(taskdef2, &principal2);
++        ok(hr == S_OK, "get_Principal(2) failed: %#lx\n", hr);
++        hr = IPrincipal_get_GroupId(principal2, &bstr);
++        ok(hr == S_OK && bstr && !lstrcmpW(bstr, L"S-1-5-18"), "roundtrip GroupId mismatch\n");
++        SysFreeString(bstr);
++        hr = IPrincipal_get_LogonType(principal2, &logon);
++        ok(hr == S_OK && logon == TASK_LOGON_SERVICE_ACCOUNT, "roundtrip LogonType mismatch: %d\n", logon);
++        hr = IPrincipal_get_RunLevel(principal2, &runlevel);
++        ok(hr == S_OK && runlevel == TASK_RUNLEVEL_HIGHEST, "roundtrip RunLevel mismatch: %d\n", runlevel);
++        IPrincipal_Release(principal2);
++        ITaskDefinition_Release(taskdef2);
++        SysFreeString(xml);
++    }
++
++    IPrincipal_Release(principal);
++    ITaskDefinition_Release(taskdef);
++    ITaskService_Release(service);
++}
++
+ START_TEST(scheduler)
+ {
+     OleInitialize(NULL);
+@@ -2056,6 +2186,7 @@
+     test_GetTask();
+     test_TaskDefinition();
+     test_get_Count_and_Item();
++    test_TimeTrigger_and_Principal();
+ 
+     OleUninitialize();
+ }

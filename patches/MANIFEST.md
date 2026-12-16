@@ -2838,3 +2838,10 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### patches c66–c68, c70 — `winhttp` gzip decompression + AGS (`taskschd`/`advapi32`) + `mshtml` `file://` script onload
+1. `c66-wh` (`dlls/winhttp/request.c`, `tests/winhttp.c`): fixes `gzip_fill_buffer()` `offset = buf->size` multi-read corruption, checks per-encoding `WINHTTP_DECOMPRESSION_FLAG_GZIP`/`DEFLATE` flags (`NEUTRON_WINHTTP_GZIP_DECOMPRESS=0`), strips `Content-Encoding` inside the existing `NEUTRON_WINHTTP_GZIP_HEADERS` guard (so `=0` restores exact pre-patch behavior; matches Windows WinHTTP per `dotnet/runtime` `WinHttpResponseParser.cs`), and adds loopback `test_gzip_decompression_local`.
+2. `c67-tsk` (`dlls/taskschd/task.c`, `tests/scheduler.c`): implements `ITimeTrigger`, `IBootTrigger`, and `IPrincipal` properties/XML serialization needed by Adobe Genuine Service (`NEUTRON_TASKSCHD_PRINCIPAL=0`), with conformance tests (`610/610` pass).
+3. `c68-adv` (`dlls/advapi32/security.c`, `tests/security.c`): handles `LABEL_SECURITY_INFORMATION` in `Set/Get[Named]SecurityInfo` needed by AGS `AdobeGCInfo` (`NEUTRON_ADVAPI32_LABEL_INFO=0`), with `test_mandatory_label` conformance tests.
+4. `c70-msh` (`dlls/mshtml/htmlscript.h`, `dlls/mshtml/script.c`): clean 2-file fix for missing `onload` on synchronous `file://` scripts (`URL_SCHEME_FILE` `READYSTATE_LOADING` + `pending_load_event` + parent-before-queue check; `NEUTRON_MSHTML_FILE_SCRIPT_ONLOAD=0`), with all earlier timer/`bind_to_tree` workarounds removed so `asyncscriptload.js` is untouched.
+(Dropped `c69-w64` `wow64` `TokenLinkedToken` thunk for upstream Wine.)
