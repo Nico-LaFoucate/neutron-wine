@@ -2838,3 +2838,9 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### c72: `d2d1/ntdll` — Clang PE cross-compile compatibility (`--with-mingw=clang`, Clang 22)
+Two strict-C / MSVC-attribute fixes required when building Neutron's Wine 11.10 tree with Clang PE (`--with-mingw=clang`, Clang 22.1 + LLD, `--enable-archs=i386,x86_64`):
+1. `dlls/d2d1/device.c`: `d2d_device_context_push_layer_stencil()` declared `const D2D1_LAYER_PARAMETERS *`, while `ID2D1DeviceContext::PushLayer()` called it with `const D2D1_LAYER_PARAMETERS1 *` (hard `-Wincompatible-pointer-types` error on Clang). Refactored to take `(ID2D1Geometry *geometric_mask, const D2D1_MATRIX_3X2_F *mask_transform)` directly (no casts, zero runtime behavior change).
+2. `dlls/ntdll/sync.c`: moved `DECLSPEC_ALIGN(16)` before `CONTEXT ctx;` (`__declspec(align(16))` must precede the type in Clang PE mode; also valid in GCC/MinGW).
+Verified by a full `i386,x86_64` Clang PE build (`wine-neodesk 11.10.256-4`) with zero errors.
