@@ -240,14 +240,16 @@ must = {
                                       b"NEUTRON_DXVK_BAR_BUDGET",             # 0013: per-process share of a small (non-ReBAR) BAR
                                       b"NEUTRON_DXVK_PRESENT_INCOMPLETE"],    # 0014: format-count retry; present only an acquired image
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
-                                     b"NEUTRON_DXVK_HIDE_NVIDIA"],            # dxvk-dxgi 0007: the real GPU vendor
+                                     b"NEUTRON_DXVK_HIDE_NVIDIA",             # dxvk-dxgi 0007: the real GPU vendor
+                                     b"NEUTRON_DXVK_SINGLETON_RETRY"],        # dxvk-dxgi 0008: a failed instance is not counted (#78)
     # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.
-    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA"],
+    # patches/dxvk-stock 0005 (#78): a DXVK instance that failed to start is not counted (dxgi + d3d9, both arches).
+    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA", b"NEUTRON_DXVK_SINGLETON_RETRY"],
     # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
     # patches/dxvk-stock 0003: D3D9 opens D3D11 shared textures and keeps an opened texture's contents; GetRenderTargetData source check.
     # patches/dxvk-stock 0004: transform state values that name no matrix never index the transform array.
-    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range"],
-    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range"],
+    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range", b"NEUTRON_DXVK_SINGLETON_RETRY"],
+    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range", b"NEUTRON_DXVK_SINGLETON_RETRY"],
     "vkd3d-proton/x86_64-windows/d3d12core.dll": [b"NEUTRON_DISABLE_BTW", b"NEUTRON_VKD3D_RT_PROBE",
                                                   b"NEUTRON_VKD3D_SHARED_BUFFERS",    # 0002, 11.10-122
                                                   b"NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR",    # 0003, 11.10-151
@@ -292,7 +294,8 @@ dxgi_never = [b"\xa1\xf6\xd0\xb5\x4e\x7c\x2a\x4d\x9b\x8e\x3f\x5a\x2c\x1d\x0e\x9f
 # 0006 (11.10-188) never reports a vblank early or twice.
 dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN",
                  b"NEUTRON_DXVK_VBLANK_EARLY",   # 0006 (11.10-188): =1 brings back 0005's single sleep
-                 b"NEUTRON_DXVK_HIDE_NVIDIA"}    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
+                 b"NEUTRON_DXVK_HIDE_NVIDIA",    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
+                 b"NEUTRON_DXVK_SINGLETON_RETRY"}  # 0008 (#78): =0 brings back upstream's count-before-construct
 home_needles = [home.encode() + b"/", (home + "/").encode("utf-16-le"),
                 home.replace("/", "\\").encode(), home.replace("/", "\\").encode("utf-16-le")]
 # DXVK's version is `git describe --dirty=+`; the hash abbreviation length varies by clone.

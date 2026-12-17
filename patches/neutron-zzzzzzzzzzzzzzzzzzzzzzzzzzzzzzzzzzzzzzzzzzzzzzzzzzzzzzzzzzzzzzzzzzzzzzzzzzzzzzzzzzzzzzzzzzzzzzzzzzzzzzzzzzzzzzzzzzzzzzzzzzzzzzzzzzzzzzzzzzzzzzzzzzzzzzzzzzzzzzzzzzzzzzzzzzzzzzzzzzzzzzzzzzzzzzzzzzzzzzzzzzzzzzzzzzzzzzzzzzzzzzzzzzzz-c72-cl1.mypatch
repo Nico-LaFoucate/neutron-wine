@@ -1,0 +1,282 @@
+From: Randy Northrup (RandyNorthrup), external PR #7 (c63-cl1, head 2553fd2); imported by Neutron lab (r260) 2026-12-17 as c72, code unchanged
+Subject: [PATCH] opencl: Present Mesa Rusticl on Intel GPUs as Intel OpenCL.
+
+What was seen (Apple MacBook Air T2, Intel UHD Graphics 617 PCI 8086:87c0,
+Gen9.5 Amber Lake / Kaby Lake, Mesa 26.3.1 Rusticl on iris, Adobe Premiere
+Pro 2027):
+- GPUSniffer.exe fails with result 14 ("CL_PLATFORM_VENDOR check failed!
+  Vendor Name found: Mesa/X.org").
+- Even after vendor presentation, GPUSniffer and DXVK's Intel Device Info v2
+  see only 3 compute units (iris reports subslice_total = 3 instead of
+  eu_total = 24 EUs) and reject the GPU ("* Not chosen because it isn't
+  initialized.").
+
+Mechanism:
+Intel's compute-runtime (NEO) dropped support for Gen8-Gen9.5 GPUs (Broadwell,
+Cherryview, Skylake, Broxton, Kaby Lake, Gemini Lake, Coffee Lake, Amber Lake,
+Whiskey Lake, Comet Lake), leaving Mesa's Rusticl (RUSTICL_ENABLE=iris) as the
+only OpenCL ICD on Linux for those GPUs. Neutron's c47-rclamd solves this for
+AMD GPUs (PCI vendor 0x1002) on Rusticl, but not Intel GPUs (0x8086).
+
+Windows behavior:
+On Windows, Intel's OpenCL HD Graphics runtime reports:
+- CL_PLATFORM_NAME:   "Intel(R) OpenCL HD Graphics"
+- CL_PLATFORM_VENDOR: "Intel(R) Corporation"
+- CL_DEVICE_VENDOR:   "Intel(R) Corporation"
+- CL_DEVICE_NAME:     "Intel(R) UHD Graphics 617" (no "Mesa " prefix or
+                      "(AML-KBL)" Mesa codename suffix)
+- CL_DEVICE_MAX_COMPUTE_UNITS: hardware Execution Unit count (eu_total = 24
+  on UHD 617 GT2, vs iris's subslice_total = 3).
+
+Fix (dlls/opencl/pe_wrappers.c):
+When a host OpenCL platform is Mesa Rusticl, no native Intel OpenCL platform
+exists on the host, and a Rusticl device reports PCI vendor 0x8086:
+- Present CL_PLATFORM_NAME as "Intel(R) OpenCL HD Graphics" and
+  CL_PLATFORM_VENDOR / CL_DEVICE_VENDOR as "Intel(R) Corporation".
+- Strip the leading "Mesa " prefix and trailing " (...)" Mesa codename
+  parenthetical from CL_DEVICE_NAME.
+- Convert iris subslice counts to Intel EU counts ONLY for Gen8-Gen9.5
+  architectures identified by Mesa's codename tag in the raw device name
+  (BDW/SKL/KBL/CFL/AML/WHL/CML: 8 EUs/subslice; CHV/BXT/GLK: 6 EUs/subslice),
+  leaving newer Gen11+/Xe GPUs untouched.
+- Hide cl_khr_image2d_from_buffer when CL_DEVICE_IMAGE_PITCH_ALIGNMENT is 0,
+  matching c47-rclamd's AMD Rusticl safety guard.
+
+Kill switch:
+- NEUTRON_CL_PRESENT_INTEL=0 disables Intel presentation completely.
+- LAB ONLY: NEUTRON_CL_PRESENT_INTEL_TEST=1 presents any Rusticl device as
+  "Intel(R) UHD Graphics 617" (0x8086, 24 CUs) so maintainers without Intel
+  hardware can exercise the path (mirrors NEUTRON_CL_PRESENT_AMD_TEST=1).
+
+Hardware verification (Intel UHD Graphics 617 PCI 8086:87c0, Gen9.5 AML-KBL, Mesa 26.3.1 Rusticl):
+- Host clinfo:
+    CL_PLATFORM_NAME=rusticl, CL_PLATFORM_VENDOR=Mesa/X.org, CL_PLATFORM_VERSION=OpenCL 3.1
+    CL_DEVICE_NAME=Mesa Intel(R) UHD Graphics 617 (AML-KBL), CL_DEVICE_VENDOR_ID=0x8086
+    CL_DEVICE_MAX_COMPUTE_UNITS=3, CL_DEVICE_MAX_CLOCK_FREQUENCY=400
+- GPUSniffer.exe with NEUTRON_CL_PRESENT_INTEL=0:
+    result 14 ("CL_PLATFORM_VENDOR check failed! Vendor Name found: Mesa/X.org")
+- GPUSniffer.exe with c63-cl1 (default):
+    OpenCL device enabled ("Intel(R) UHD Graphics 617", 24 compute units, 3897 MB).
+
+Neutron notes (r260): acts only on a Rusticl platform whose device reports PCI vendor 0x8086 while the host has no
+Intel platform of its own; NVIDIA and AMD platforms are untouched (r260 lab: NVIDIA OpenCL device list identical to
+11.10-259). The lab test switch NEUTRON_CL_PRESENT_INTEL_TEST=1 is off unless set. The earlier cl2/cl3 parts of the PR
+are not taken.
+---
+--- a/dlls/opencl/pe_wrappers.c
++++ b/dlls/opencl/pe_wrappers.c
+@@ -323,6 +323,126 @@
+     return FALSE;
+ }
+ 
++static const char intel_platform_name[] = "Intel(R) OpenCL HD Graphics";
++static const char intel_vendor[] = "Intel(R) Corporation";
++static const char intel_test_device_name[] = "Intel(R) UHD Graphics 617";
++
++static int present_intel_mode(void)
++{
++    static int mode = -1;
++
++    if (mode == -1)
++    {
++        const char *env = getenv( "NEUTRON_CL_PRESENT_INTEL" );
++        const char *test = getenv( "NEUTRON_CL_PRESENT_INTEL_TEST" );
++
++        if (env && env[0] == '0')
++        {
++            mode = 0;
++            WARN( "NEUTRON_CL_PRESENT_INTEL=0: Rusticl's Intel devices are passed through as Mesa's\n" );
++        }
++        else if (test && test[0] == '1')
++        {
++            mode = 2;
++            WARN( "NEUTRON_CL_PRESENT_INTEL_TEST=1: presenting Rusticl device as Intel UHD Graphics 617 (LAB ONLY)\n" );
++        }
++        else mode = 1;
++    }
++    return mode;
++}
++
++static BOOL host_has_intel_platform(void)
++{
++    static int has_intel = -1;
++
++    if (has_intel == -1)
++    {
++        cl_platform_id platforms[16];
++        cl_uint count = 0, i;
++        char vendor[128];
++        struct clGetPlatformIDs_params params = { ARRAY_SIZE(platforms), platforms, &count };
++
++        has_intel = 0;
++        if (OPENCL_CALL( clGetPlatformIDs, &params ) == CL_SUCCESS)
++        {
++            for (i = 0; i < min( count, ARRAY_SIZE(platforms) ); ++i)
++                if (host_platform_string( platforms[i], CL_PLATFORM_VENDOR, vendor, sizeof(vendor) )
++                    && strstr( vendor, "Intel" )) has_intel = 1;
++        }
++        TRACE( "host has Intel's own platform: %d\n", has_intel );
++    }
++    return has_intel;
++}
++
++/* Return EUs per subslice for Intel Gen8-Gen9.5 iris codenames (0 for newer/unknown GPUs). */
++static cl_uint intel_gen8_9_eus_per_subslice( const char *raw_name )
++{
++    const char *tag = strstr( raw_name, " (" );
++
++    if (!tag) return 0;
++    if (strstr( tag, "BDW" ) || strstr( tag, "SKL" ) || strstr( tag, "KBL" ) ||
++        strstr( tag, "CFL" ) || strstr( tag, "AML" ) || strstr( tag, "WHL" ) ||
++        strstr( tag, "CML" ))
++        return 8;
++    if (strstr( tag, "CHV" ) || strstr( tag, "BXT" ) || strstr( tag, "GLK" ))
++        return 6;
++    return 0;
++}
++
++static BOOL intel_device_presentation( cl_device_id device, char *name_out, size_t name_size,
++                                       cl_uint *eu_override_out )
++{
++    char host_name[256], *s;
++    cl_platform_id platform;
++    cl_uint vendor_id = 0, cu = 0, eus_per_ss;
++    int mode = present_intel_mode();
++
++    if (eu_override_out) *eu_override_out = 0;
++    if (!mode || !device) return FALSE;
++    if (!host_device_value( device, CL_DEVICE_PLATFORM, &platform, sizeof(platform) )) return FALSE;
++    if (!platform_is_rusticl( platform )) return FALSE;
++    if (mode == 2)
++    {
++        snprintf( name_out, name_size, "%s", intel_test_device_name );
++        if (eu_override_out) *eu_override_out = 24;
++        return TRUE;
++    }
++    if (host_has_intel_platform()) return FALSE;
++    if (!host_device_value( device, CL_DEVICE_VENDOR_ID, &vendor_id, sizeof(vendor_id) )) return FALSE;
++    if (vendor_id != 0x8086) return FALSE;
++
++    if (!host_device_value( device, CL_DEVICE_NAME, host_name, sizeof(host_name) )) return FALSE;
++    host_name[sizeof(host_name) - 1] = 0;
++
++    if (eu_override_out && (eus_per_ss = intel_gen8_9_eus_per_subslice( host_name ))
++        && host_device_value( device, CL_DEVICE_MAX_COMPUTE_UNITS, &cu, sizeof(cu) ) && cu > 0 && cu <= 8)
++        *eu_override_out = cu * eus_per_ss;
++
++    s = host_name;
++    if (!strncmp( s, "Mesa ", 5 )) s += 5;
++    snprintf( name_out, name_size, "%s", s );
++    if ((s = strstr( name_out, " (" ))) *s = 0;
++
++    TRACE( "Rusticl Intel device %p presented as %s\n", device, debugstr_a(name_out) );
++    return TRUE;
++}
++
++static BOOL platform_presented_intel( cl_platform_id platform )
++{
++    cl_device_id devices[16];
++    cl_uint count = 0, i;
++    char name[128];
++    struct clGetDeviceIDs_params params = { platform, CL_DEVICE_TYPE_ALL, ARRAY_SIZE(devices), devices, &count };
++
++    if (!present_intel_mode() || !platform_is_rusticl( platform )) return FALSE;
++    if (present_intel_mode() != 2 && host_has_intel_platform()) return FALSE;
++    if (platform_presented( platform )) return FALSE;
++    if (OPENCL_CALL( clGetDeviceIDs, &params ) != CL_SUCCESS) return FALSE;
++    for (i = 0; i < min( count, ARRAY_SIZE(devices) ); ++i)
++        if (intel_device_presentation( devices[i], name, sizeof(name), NULL )) return TRUE;
++    return FALSE;
++}
++
+ static cl_int return_string( const char *str, size_t size, void *value, size_t *ret_size )
+ {
+     size_t len = strlen( str ) + 1;
+@@ -371,6 +491,25 @@
+     return exts;
+ }
+ 
++static char *present_intel_extensions( cl_device_id device, const char *unix_exts )
++{
++    cl_uint pitch = 0;
++    char *exts, *p;
++    size_t len = strlen( unix_exts );
++
++    if (!(exts = malloc( len + 1 ))) return NULL;
++    strcpy( exts, unix_exts );
++    if (!host_device_value( device, NEUTRON_CL_DEVICE_IMAGE_PITCH_ALIGNMENT, &pitch, sizeof(pitch) )) pitch = 0;
++    if (!pitch && (p = strstr( exts, image2d_from_buffer ))
++        && (p == exts || p[-1] == ' ') && (!p[strlen( image2d_from_buffer )] || p[strlen( image2d_from_buffer )] == ' '))
++    {
++        size_t n = strlen( image2d_from_buffer );
++        if (p[n] == ' ') ++n;
++        memmove( p, p + n, strlen( p + n ) + 1 );
++    }
++    return exts;
++}
++
+ /* returns TRUE and sets *ret when the presentation answers the query itself */
+ static BOOL present_device_info( cl_device_id device, cl_device_info name, SIZE_T size, void *value,
+                                  size_t *ret_size, cl_int *ret )
+@@ -392,7 +531,30 @@
+     default:
+         return FALSE;
+     }
+-    if (!device_presentation( device, &p )) return FALSE;
++    if (!device_presentation( device, &p ))
++    {
++        char intel_name[128];
++        cl_uint eu_override = 0;
++        if (intel_device_presentation( device, intel_name, sizeof(intel_name), &eu_override ))
++        {
++            if (name == CL_DEVICE_NAME || name == CL_DEVICE_VENDOR)
++            {
++                *ret = return_string( name == CL_DEVICE_NAME ? intel_name : intel_vendor, size, value, ret_size );
++                return TRUE;
++            }
++            if (name == CL_DEVICE_VENDOR_ID && present_intel_mode() == 2)
++            {
++                *ret = return_uint( 0x8086, size, value, ret_size );
++                return TRUE;
++            }
++            if (name == CL_DEVICE_MAX_COMPUTE_UNITS && eu_override)
++            {
++                *ret = return_uint( eu_override, size, value, ret_size );
++                return TRUE;
++            }
++        }
++        return FALSE;
++    }
+ 
+     switch (name)
+     {
+@@ -471,6 +633,10 @@
+     {
+         ret = return_string( name == CL_PLATFORM_NAME ? amd_platform_name : amd_vendor, size, value, ret_size );
+     }
++    else if ((name == CL_PLATFORM_NAME || name == CL_PLATFORM_VENDOR) && platform_presented_intel( platform ))
++    {
++        ret = return_string( name == CL_PLATFORM_NAME ? intel_platform_name : intel_vendor, size, value, ret_size );
++    }
+     else
+     {
+         struct clGetPlatformInfo_params params = { platform, name, size, value, ret_size };
+@@ -515,10 +681,18 @@
+             struct amd_presentation p;
+             char *exts;
+ 
++            char intel_name[128];
++
+             if (device_presentation( device, &p ) && (exts = present_extensions( device, unix_exts )))
+             {
+                 free( unix_exts );
+                 unix_exts = exts;
++            }
++            else if (intel_device_presentation( device, intel_name, sizeof(intel_name), NULL )
++                     && (exts = present_intel_extensions( device, unix_exts )))
++            {
++                free( unix_exts );
++                unix_exts = exts;
+             }
+         }
+ 

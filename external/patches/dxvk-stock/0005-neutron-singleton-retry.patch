@@ -1,0 +1,92 @@
+From: Neutron
+Subject: [PATCH] util: a DXVK instance that failed to start is not counted (GitHub Neutron#78)
+
+Applies to src/util/util_singleton.h of dxvk-dxgi (after 0001..0007, as 0008) and dxvk-stock (after 0001..0004, as
+0005); the file is identical in both trees and no other patch touches it. dxvk-dxgi builds the x64 dxgi.dll,
+dxvk-stock the x86 dxgi.dll and both d3d9.dll (the other Singleton<DxvkInstance> user). build-external.sh lists
+NEUTRON_DXVK_SINGLETON_RETRY as a marker of those four DLLs and in dxgi_switches.
+
+What the reporter saw (GitHub Neutron#78): "Premiere crashes on launch" / "definitely crashing :)" -- Adobe's crash
+reporter over the Premiere 2025 splash. Intel UHD 630 + Quadro RTX 3000 laptop; the launch's device filter "NVIDIA"
+matched neither GPU (Vulkan calls it "Quadro RTX 3000"; fixed in the CLI), so DXVK found no adapter.
+
+Mechanism (SOLID: the reporter's minidump, symbolized against the unstripped build of the same dxgi.dll, and the
+lab probe below). Singleton::acquire counted the user BEFORE constructing: `if (!(m_useCount++)) m_object = new T()`.
+The first CreateDXGIFactory threw inside new DxvkInstance ("DXVK: No adapters found", "Failed to initialize DXVK."),
+CreateDxgiFactory caught it and returned E_FAIL -- but the count stayed 1 with no object. Premiere's ML module
+(dvamachinelearning.dll) called CreateDXGIFactory again; acquire() saw a count and returned the null instance, and
+DxgiFactory's constructor read m_instance->config(): access violation reading 0x20 at dxgi.dll+0x14d3a8 =
+dxvk::Config::getOptionValue (this = 0x8, option "dxgi.customVendorId"), exactly the dump's fault.
+
+Windows: a failed CreateDXGIFactory leaves nothing behind; the next call starts from scratch and returns its own
+result. Now acquire() counts a user only once the object exists, so a later call constructs again (and fails the
+same clean way, or succeeds). Kill switch: NEUTRON_DXVK_SINGLETON_RETRY=0 restores the upstream order.
+
+Not covered: why no adapter was found on that machine (the CLI's filter, fixed there); a DxgiFactory whose
+constructor throws after acquire() succeeded still keeps its count (upstream, harmless: the object stays alive).
+
+Lab (RTX 5070, driver 620.85; probe dxgitwice.exe = CreateDXGIFactory1 x3 + adapter list + D3D11CreateDevice, fresh
+prefix, DXVK_FILTER_DEVICE_NAME=Quadro to make the filter match no device as on the reporter's machine):
+  - 256 (the reporter's runtime): factory 1 E_FAIL, factory 2 access violation at dxgi.dll+0x14d3a8 reading 0x20 (2/2)
+  - with this patch: factory 1/2/3 E_FAIL, D3D11CreateDevice E_FAIL, exit 0 (2/2); kill switch: the same access
+    violation (dxgi.dll+0x14d4e8, shifted code) (2/2); no filter / filter "NVIDIA": identical to 256 (3 factories,
+    one adapter, D3D11 feature level 11_0).
+
+---
+--- a/src/util/util_singleton.h
++++ b/src/util/util_singleton.h
+@@ -3,13 +3,14 @@
+ #include "rc/util_rc_ptr.h"
+ 
+ #include "thread.h"
++#include "util_env.h"
+ 
+ namespace dxvk {
+ 
+ /**
+  * \brief Singleton helper
+  *
+- * Class that manages a dynamically created 
++ * Class that manages a dynamically created
+  */
+ template<typename T>
+ class Singleton {
+@@ -20,9 +21,25 @@
+   Rc<T> acquire(Args... constantArgs) {
+     std::lock_guard lock(m_mutex);
+ 
+-    if (!(m_useCount++))
++    // NEUTRON (GitHub Neutron#78): count a user only once the object exists. Upstream counted first
++    // (`if (!(m_useCount++)) m_object = new T(...)`), so when the constructor threw -- DxvkInstance
++    // throws "Failed to initialize DXVK." when the device filter leaves no adapter -- the count stayed
++    // at 1 with no object, and every later CreateDXGIFactory / Direct3DCreate9 in the process was handed
++    // a null instance and crashed on it (Premiere 2025's ML module: AV reading 0x20 in
++    // Config::getOptionValue). On Windows a failed factory creation leaves nothing behind: the next call
++    // tries again and fails or succeeds on its own. NEUTRON_DXVK_SINGLETON_RETRY=0 brings back the
++    // upstream order.
++    if (!m_useCount) {
++      if (!retryAfterFailure()) {
++        m_useCount++;
++        m_object = new T(constantArgs...);
++        return m_object;
++      }
++
+       m_object = new T(constantArgs...);
++    }
+ 
++    m_useCount++;
+     return m_object;
+   }
+ 
+@@ -39,6 +56,11 @@
+   size_t      m_useCount  = 0;
+   Rc<T>       m_object    = nullptr;;
+ 
++  static bool retryAfterFailure() {
++    static const bool s_retry = env::getEnvVar("NEUTRON_DXVK_SINGLETON_RETRY") != "0";
++    return s_retry;
++  }
++
+ };
+ 
+ }
