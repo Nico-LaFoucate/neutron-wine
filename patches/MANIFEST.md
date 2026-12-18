@@ -2832,3 +2832,15 @@ owner); an iconic owner inside its own SC_RESTORE/SC_MAXIMIZE counts as on scree
 before restoring it), so minimize/restore keeps them subsurfaces. Win32 state only, no geometry test. Open: a rule-1
 toplevel is lost after the APP's own ShowWindow(owner, SW_MINIMIZE) + SW_RESTORE (owned-toplevel path, also on 262). Kill switch NEUTRON_OWNED_OFFSCREEN_OWNER=0. Files: winewayland.drv/window.c,
 waylanddrv.h. Lab: team/i12 (probe ownmin.exe).
+
+### `...c79-minop.mypatch` (2026-12-18) — owned popups hidden at EVERY minimize of their owner (neutron-wine#12 follow-up)
+Windows 11 probe (r96, ownmin.exe vis|min2|min|hide swfirst): the app's own ShowWindow(owner, SW_MINIMIZE) hides an
+owned dialog exactly like SC_MINIMIZE (WM_SHOWWINDOW FALSE/SW_PARENTCLOSING, then the ShowWindow hide; vis=0) and
+SW_RESTORE re-shows it (SW_PARENTOPENING). Upstream Wine did it only in DefWindowProc's SC_MINIMIZE/SC_RESTORE/
+SC_MAXIMIZE. Now win32u show_window() calls ShowOwnedPopups at the owner's WS_MINIMIZE transition (every path:
+ShowWindow minimize/restore cmds, SetWindowPlacement, SC_*); the SC_* cases no longer call it. Hidden after the owner
+is minimized, re-shown after it is restored (upstream SC_RESTORE re-showed them first). Also closes c78's open item
+(a c78 toplevel / NEUTRON_OWNED_SUBSURFACE=0 toplevel lost at the app's SW_MINIMIZE + SW_RESTORE). Not covered: a
+COMPOSITOR minimize (no xdg minimized state; KWin's v6 "suspended" also fires on a desktop switch; KWin keeps modal
+xdg children on screen, e.g. PS New Document). Kill switch NEUTRON_MINIMIZE_OWNED=0; NEUTRON_WL_DIAG=1 -> neutron-minown.
+Files: win32u/window.c, win32u/defwnd.c. Lab: team/i12 NOTES "i12b" (ownmin 17/17 line-identical to Windows).
