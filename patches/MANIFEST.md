@@ -2811,3 +2811,12 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### `...c77-clip1.mypatch` (2026-12-17) — #79 clipboard lost with an app open (niri / wlr data-control)
+"When I have Premiere pro opened, it loses my clipboard" (niri). Every Wine process had a zwlr data-control device (our
+drag-and-drop patches create the data devices per process) and imported each Linux copy with no clipboard window:
+EmptyClipboard + delayed SetClipboardData left the clipboard owned by nobody, the clipboard window then exported it
+back (text/plain;charset=utf-8 + winewayland tag, 0 bytes) and took the selection from the Linux app. Now only the
+process hosting the clipboard window creates the data-control device and imports, as upstream intends (the
+wl_data_device path already had this guard). KWin 6.8 (ext data-control only) never hit it. Kill switch
+NEUTRON_CLIPBOARD_ONE_PROCESS=0. Files: winewayland.drv/wayland_data_device.c.
