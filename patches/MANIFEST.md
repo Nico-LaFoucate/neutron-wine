@@ -2820,3 +2820,15 @@ back (text/plain;charset=utf-8 + winewayland tag, 0 bytes) and took the selectio
 process hosting the clipboard window creates the data-control device and imports, as upstream intends (the
 wl_data_device path already had this guard). KWin 6.8 (ext data-control only) never hit it. Kill switch
 NEUTRON_CLIPBOARD_ONE_PROCESS=0. Files: winewayland.drv/wayland_data_device.c.
+
+### `...c78-ofown.mypatch` (2026-12-18) — neutron-wine#12 owned dialog invisible while its owner is minimized
+QuickBooks Desktop 2020 setup.exe: "only the 160x31 proxy appears; the 701x398 dialog is completely invisible". The
+owned-subsurface rule made the dialog a wl_subsurface of its MINIMIZED owner (WS_VISIBLE|WS_MINIMIZE), and a
+subsurface is seen only with its parent. Also: a hidden/never-shown owner left the dialog a toplevel, and showing the
+owner re-roled the mapped dialog into an empty subsurface. Now an owned window shown while its owner is off screen
+(minimized, hidden, not shown; owner chain checked) is a toplevel and stays one while shown; the next Win32 show decides
+afresh; a live subsurface still goes and comes back with a minimized owner (Windows hides owned windows of a minimized
+owner); an iconic owner inside its own SC_RESTORE/SC_MAXIMIZE counts as on screen (DefWindowProc re-shows its popups
+before restoring it), so minimize/restore keeps them subsurfaces. Win32 state only, no geometry test. Open: a rule-1
+toplevel is lost after the APP's own ShowWindow(owner, SW_MINIMIZE) + SW_RESTORE (owned-toplevel path, also on 262). Kill switch NEUTRON_OWNED_OFFSCREEN_OWNER=0. Files: winewayland.drv/window.c,
+waylanddrv.h. Lab: team/i12 (probe ownmin.exe).
