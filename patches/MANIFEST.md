@@ -2844,3 +2844,14 @@ is minimized, re-shown after it is restored (upstream SC_RESTORE re-showed them 
 COMPOSITOR minimize (no xdg minimized state; KWin's v6 "suspended" also fires on a desktop switch; KWin keeps modal
 xdg children on screen, e.g. PS New Document). Kill switch NEUTRON_MINIMIZE_OWNED=0; NEUTRON_WL_DIAG=1 -> neutron-minown.
 Files: win32u/window.c, win32u/defwnd.c. Lab: team/i12 NOTES "i12b" (ownmin 17/17 line-identical to Windows).
+
+### `...c80-alpha.mypatch` (2026-12-18) — per-pixel-alpha layered windows scaled with their alpha (neutron-wine#13)
+Reported by the neutron-wine#13 reporter; reproduced and fixed independently (team/i13). win32u's scaled_surface
+(window dpi != monitor dpi) left UpdateLayeredWindow (alpha_mask) surfaces out of the area average (patch 102) and
+used NtGdiStretchBlt in the DC's default BLACKONWHITE mode, which ANDs merged pixels when shrinking: posterized
+gradients and text (lab, one 100% output + LogPixels 168: text MAE 8.73 -> 3.46, gradient p99 error 63 -> 1, n=3).
+Now: shrink = the same area average (premultiplied ARGB averages linearly), enlarge = bilinear on all four channels
+(Wine's HALFTONE drops alpha; was nearest-neighbor), color-keyed surfaces stay on the stretch with
+STRETCH_DELETESCANS (keeps the key exact). Opaque windows unchanged. On the owner layout only the enlarge half applies
+(DPI-unaware layered window on the 175% output); a system-aware window on the 100% output is scaled by KWin, not
+win32u. Kill switch NEUTRON_SCALED_AVERAGE_ALPHA=0; NEUTRON_WL_DIAG=1 -> neutron-scaledsurf. File: win32u/dce.c.
