@@ -2855,3 +2855,19 @@ Now: shrink = the same area average (premultiplied ARGB averages linearly), enla
 STRETCH_DELETESCANS (keeps the key exact). Opaque windows unchanged. On the owner layout only the enlarge half applies
 (DPI-unaware layered window on the 175% output); a system-aware window on the 100% output is scaled by KWin, not
 win32u. Kill switch NEUTRON_SCALED_AVERAGE_ALPHA=0; NEUTRON_WL_DIAG=1 -> neutron-scaledsurf. File: win32u/dce.c.
+
+### `...c81-gnome.mypatch` (2026-12-18) — GNOME/Mutter window gaps: popup before parent (crash), unminimize by activation, no late set_modal, owned rect rebuild, app-move read-back, probed work area
+Lab team/gnome1 "gnome4" (owner's "Approved" plan; gaps measured by "gnome3" on 263). GNOME Shell/Mutter 51.1 nested
+(175% + 100%, and one 100% monitor), LogPixels 168, probe wp3.exe; KDE nested KWin (175% + 100%) for the gates. Six
+fixes, one kill switch each (all six off = 263): (1) xdg_popups of a surface are destroyed before its role goes, deepest
+first, then re-decided in their own thread (own toplevel while the parent has no role, popup again after the parent's
+configure) -- Mutter killed the app at SW_HIDE with a mapped owned popup ("destroyed popup not top most popup"); all
+compositors; NEUTRON_POPUP_BEFORE_PARENT=0. (2) off KDE the app's SW_RESTORE from minimized activates the same toplevel
+(xdg_activation, last press serial) instead of a remap Mutter re-centers; NEUTRON_UNMINIMIZE_ACTIVATE=0. (3) off KDE
+xdg_dialog set_modal only before the first commit (a later owner disable moved a non-modal dialog 48 px);
+NEUTRON_DIALOG_LATE_MODAL=1 restores. (4) read-back rebuilds owned subsurface/popup Win32 rects from the owner's rect +
+their placed offset (were thrown (805,327) after an app move to monitor 2); NEUTRON_OWNED_REBUILD=0. (5) read-back right
+after an app move within its monitor (1/s, 3 per 10 s); NEUTRON_APP_MOVE_READBACK=0. (6) the read-back's popup-probe
+area is reported as the output's work-area measurement (no 32 px guess on a panel-less 2nd monitor; origin model
+unchanged); NEUTRON_WORKAREA_PROBED=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Numbers: see
+the lab NOTES (team/gnome1 NOTES.md "gnome4") and the 264 READY.md.
