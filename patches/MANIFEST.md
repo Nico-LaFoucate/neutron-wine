@@ -239,8 +239,10 @@ Fills in `win32k.sys` exports that were `stub`s (`RtlLookupFunctionEntry`, `RtlV
 `RtlCopyMemoryNonTemporal`) as forwards to `ntoskrnl.exe`, arch-gated `-arch=!i386`. Touches:
 `dlls/win32k.sys/win32k.sys.spec`.
 
-### `neutron-jsonobject-homescreen.mypatch`
-UXP home-screen locale/i18n fix (storage-based loader) so the Premiere home screen loads.
+### `neutron-jsonobject-homescreen.mypatch` — RETIRED in 11.10-266 (moved to patches/retired/)
+UXP home-screen locale/i18n fix (storage-based loader) so the Premiere home screen loads. It answered JsonObject's
+IMap<HSTRING, IJsonValue> IID with the backing PropertySet's untyped IMap<HSTRING, IInspectable>. Superseded by
+`windows-web-zjson-collections.mypatch` (a real typed IMap on JsonObject, same key order); its ERR lines are gone.
 
 ### `windows-web-jsonobjectstatics.mypatch`
 Supporting JSONObject statics fix (pairs with the home-screen fix).
@@ -2924,3 +2926,31 @@ ends at FFFF0000/7FFE0000; Ableton 12.4.16 (Inno 6.4.0) "Invalid pointer operati
 Inno 5.4.3 + 6.1.0 silent installs pass on all arms. r265: default = 264 limits, RESPECT_PE=1 = i16's numbers (see 265
 READY.md). Not covered: pure-WoW64 explicit-address VirtualAlloc above HighestUserAddress still granted. Files:
 ntdll/unix/virtual.c (modules: ntdll.so x86_64 + i386).
+
+### `neutron-msi-regkey-local.mypatch` (2026-12-19) — a registry key path no longer makes its feature run-from-source (GitHub neutron-wine#17) — IN 11.10-266 (rf1718, LOCAL test build, unpublished)
+Reported by Randy Northrup (RandyNorthrup): "query_feature_state() misclassifies registry keypaths (00:\..23:\) as
+INSTALLSTATE_SOURCE". The stored component key path is a file path, "NN:\key\[name]" for a registry key path (00-03,
+20-23 = 64-bit view; MsiGetComponentPath docs) or "NN\path" (disk id) for run-from-source. MsiQueryComponentStateW
+already checks the third character (':' = registry = local; Wine's msi tests pass "01:" as LOCAL on Windows);
+query_feature_state checked only two digits, so every feature with a registry-keypath component was SOURCE (4).
+Fix: one classifier keypath_is_source() for both (Randy's condition). Kill switch NEUTRON_MSI_REGKEY_LOCAL=0 (feature
+query = 265). Lab rf1718: own MSI (probe msikp.exe, a feature with a registry-keypath + a file-keypath component,
+per-machine). Results: team/rf1718/NOTES.md. Not covered: Microsoft documents no run-from-source registry form, and
+Wine writes NO component value for a registry-keypath component installed run-from-source (feature -> ADVERTISED);
+64-bit components stored with the 32-bit root (02: not 22:); MsiGetComponentPath returns ABSENT for registry key
+paths. Files: msi/msi.c (module msi.dll x86_64 + i386).
+
+### `windows-web-zjson-collections.mypatch` (2026-12-19) — JsonArray / JsonObject implement their declared collection interfaces, Stringify, TryParse (GitHub neutron-wine#18) — IN 11.10-266 (rf1718, LOCAL test build, unpublished)
+Reported by Randy Northrup (RandyNorthrup): "JsonArray missing IVector<IJsonValue> ... crashes Microsoft OneNote 365 on
+startup"; his patch (neodesk c39e0ef 27-windows-web-json-collections-and-stringify.patch) reviewed line by line as the
+reference. JsonArray: IJsonValue, IVector/IVectorView/IIterable/IIterator<IJsonValue>, IStringable; JsonObject: IJsonValue,
+typed IMap/IMapView/IKeyValuePair/IIterable/IIterator, IStringable; JsonValue: Stringify, TryParse, IStringable;
+GetRuntimeClassName/GetTrustLevel; GetNamed<Type> keeps its reference until read; Parse no longer leaks on trailing text.
+Changed from Randy's: sorted members + binary search (the PropertySet map's order and O(log n), not a linear
+insertion-order table), per-object/array lock + change serial (E_CHANGED_STATE on stale views/iterators, as
+wintypes/map.c), ReplaceAll takes new references before releasing old ones (his could free a passed-in element),
+NULL elements refused (E_POINTER) instead of turned into JSON null, shortest round-trip numbers (his %.17g gave
+"0.10000000000000001"). Supersedes neutron-jsonobject-homescreen (retired). Kill switch NEUTRON_JSON_COLLECTIONS=0:
+265's interface set (IJsonArray only; IJsonObject + typed IMap), Stringify/TryParse E_NOTIMPL. Lab rf1718: probe
+jsontest.exe + Premiere Home / Photoshop Home + Discover regression; results team/rf1718/NOTES.md. Files: windows.web
+json_array.c, json_object.c, json_value.c, private.h (module windows.web.dll x86_64 + i386).

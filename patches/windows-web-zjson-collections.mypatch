@@ -1,0 +1,2503 @@
+windows.web: JsonArray / JsonObject implement their declared collection interfaces, Stringify, TryParse (NEUTRON_JSON_COLLECTIONS=0)
+
+Reported by Randy Northrup (RandyNorthrup), neutron-wine#18: "JsonArray missing IVector<IJsonValue> ... crashes
+Microsoft OneNote 365 on startup" (QI {d44662bc-dce3-59a8-9272-4b210f33908b} -> E_NOINTERFACE, then a failfast).
+His patch (neodesk c39e0ef, 27-windows-web-json-collections-and-stringify.patch) was the reference; reviewed line by line.
+
+Windows (runtimeclass declarations in windows.data.json.idl, Microsoft's Windows.Data.Json documentation):
+JsonArray = IJsonArray + IJsonValue + IVector<IJsonValue> + IIterable<IJsonValue> + IStringable;
+JsonObject = IJsonObject + IJsonValue + IMap<HSTRING, IJsonValue> + IIterable<IKeyValuePair<HSTRING, IJsonValue>> +
+IStringable; JsonValue = IJsonValue + IStringable; IJsonValue::Stringify writes compact JSON; TryParse returns S_OK
+with succeeded TRUE/FALSE. Wine answered only IJsonArray / IJsonObject (our neutron-jsonobject-homescreen patch
+forwarded IMap<HSTRING, IJsonValue> to the PropertySet's untyped map), Stringify/TryParse were E_NOTIMPL, and
+GetNamed<Type> released the member before reading it.
+
+Fix:
+- json_array.c: IJsonValue (ValueType Array, GetArray = itself), IVector<IJsonValue> (all 12 methods, E_BOUNDS on
+  bad indexes, NULL elements refused), IVectorView + IIterable + IIterator (fail with E_CHANGED_STATE once the array
+  changed, like wintypes/map.c), IStringable, GetRuntimeClassName/GetTrustLevel; a critical section per array.
+- json_object.c: typed IMap / IMapView / IKeyValuePair / IIterable / IIterator, IJsonValue, IStringable. Members are a
+  sorted array with binary search (ordinal keys), as the PropertySet map it replaces (wintypes/map.c): lookups stay
+  O(log n), iteration and Stringify keep the same key order Premiere's Home screen saw on 265, a critical section per
+  object; GetNamed<Type> keeps the member's reference until it has read it.
+- json_value.c: Stringify (shortest round-trip numbers, "null" for NaN/Inf, RFC 8259 string escapes), TryParse,
+  IStringable, GetRuntimeClassName/GetTrustLevel; Parse no longer leaks the parsed value when text follows it.
+- Supersedes neutron-jsonobject-homescreen.mypatch (moved to patches/retired): the typed IMap it faked is now real,
+  and its ERR lines are gone.
+Changed from Randy's patch: sorted members + binary search instead of a linear table (insertion order, O(n) lookups),
+locking and change serials (his views and iterators had neither: no E_CHANGED_STATE, no lock), ReplaceAll takes the new references
+before releasing the old ones (his Clear-then-append could free a value passed in), NULL elements are refused
+(E_POINTER) instead of becoming JSON null, numbers print the shortest round-trip form ("0.1", his %.17g printed
+"0.10000000000000001"), Parse/TryParse trailing-text leak fixed; his null-value helper dropped.
+
+Kill switch NEUTRON_JSON_COLLECTIONS=0: JsonArray answers only IJsonArray, JsonObject only IJsonObject + the typed
+IMap (265 answered that IID through the homescreen patch), Stringify / TryParse / IStringable / GetRuntimeClassName
+are E_NOTIMPL / E_NOINTERFACE again (= 11.10-265). The GetNamed<Type> reference order and the sorted storage stay.
+
+--- a/dlls/windows.web/json_array.c
++++ b/dlls/windows.web/json_array.c
+@@ -22,10 +22,20 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(web);
+ 
++/* JsonArray: IJsonArray (default) + IJsonValue + IVector<IJsonValue> + IIterable<IJsonValue> + IStringable, as the
++ * runtimeclass declares.  Views and iterators carry the array's change serial and fail with E_CHANGED_STATE once the
++ * array changed (as Wine's own WinRT collections in wintypes/map.c do).  NEUTRON_JSON_COLLECTIONS=0 answers only
++ * IJsonArray again (= 11.10-265). */
+ struct json_array
+ {
+     IJsonArray IJsonArray_iface;
++    IJsonValue IJsonValue_iface;
++    IVector_IJsonValue IVector_IJsonValue_iface;
++    IIterable_IJsonValue IIterable_IJsonValue_iface;
++    IStringable IStringable_iface;
+     LONG ref;
++    CRITICAL_SECTION cs;
++    LONG64 serial;
+     IJsonValue **elements;
+     ULONG capacity;
+     ULONG length;
+@@ -36,24 +46,48 @@
+     return CONTAINING_RECORD( iface, struct json_array, IJsonArray_iface );
+ }
+ 
++static HRESULT json_array_reserve( struct json_array *impl, UINT32 needed )
++{
++    IJsonValue **new;
++    UINT32 capacity;
++
++    if (needed <= impl->capacity) return S_OK;
++    capacity = max( 32, impl->capacity * 3 / 2 );
++    if (capacity < needed) capacity = needed;
++    if (!(new = realloc( impl->elements, capacity * sizeof(*new) ))) return E_OUTOFMEMORY;
++    impl->elements = new;
++    impl->capacity = capacity;
++    return S_OK;
++}
++
+ HRESULT json_array_push( IJsonArray *iface, IJsonValue *value )
+ {
+     struct json_array *impl = impl_from_IJsonArray( iface );
++    HRESULT hr;
+ 
+     TRACE( "iface %p, value %p.\n", iface, value );
+ 
+-    if (impl->length == impl->capacity)
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (SUCCEEDED(hr = json_array_reserve( impl, impl->length + 1 )))
+     {
+-        UINT32 capacity = max( 32, impl->capacity * 3 / 2 );
+-        IJsonValue **new = impl->elements;
+-        if (!(new = realloc( new, capacity * sizeof(*new) ))) return E_OUTOFMEMORY;
+-        impl->elements = new;
+-        impl->capacity = capacity;
++        impl->elements[impl->length++] = value;
++        IJsonValue_AddRef( value );
++        impl->serial++;
+     }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
+ 
+-    impl->elements[impl->length++] = value;
+-    IJsonValue_AddRef( value );
+-    return S_OK;
++static HRESULT json_array_get_at( struct json_array *impl, UINT32 index, IJsonValue **value )
++{
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &impl->cs );
++    if (index >= impl->length) hr = E_BOUNDS;
++    else IJsonValue_AddRef( (*value = impl->elements[index]) );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI json_array_QueryInterface( IJsonArray *iface, REFIID iid, void **out )
+@@ -66,15 +100,24 @@
+         IsEqualGUID( iid, &IID_IInspectable ) ||
+         IsEqualGUID( iid, &IID_IAgileObject ) ||
+         IsEqualGUID( iid, &IID_IJsonArray ))
+-    {
+         *out = &impl->IJsonArray_iface;
+-        IInspectable_AddRef( *out );
+-        return S_OK;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IJsonValue ))
++        *out = &impl->IJsonValue_iface;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IVector_IJsonValue ))
++        *out = &impl->IVector_IJsonValue_iface;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IIterable_IJsonValue ))
++        *out = &impl->IIterable_IJsonValue_iface;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IStringable ))
++        *out = &impl->IStringable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
+     }
+ 
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
+ }
+ 
+ static ULONG WINAPI json_array_AddRef( IJsonArray *iface )
+@@ -97,6 +140,7 @@
+         for (UINT32 i = 0; i < impl->length; i++)
+             IJsonValue_Release( impl->elements[i] );
+ 
++        DeleteCriticalSection( &impl->cs );
+         free( impl->elements );
+         free( impl );
+     }
+@@ -111,91 +155,791 @@
+ 
+ static HRESULT WINAPI json_array_GetRuntimeClassName( IJsonArray *iface, HSTRING *class_name )
+ {
++    static const WCHAR name[] = L"Windows.Data.Json.JsonArray";
++
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++
++    if (!json_collections_enabled()) return E_NOTIMPL;
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++}
++
++static HRESULT WINAPI json_array_GetTrustLevel( IJsonArray *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++
++    if (!json_collections_enabled()) return E_NOTIMPL;
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++#define DEFINE_JSON_ARRAY_GET_AT( name, type, getter )                                       \
++static HRESULT WINAPI json_array_Get##name##At( IJsonArray *iface, UINT32 index, type *value ) \
++{                                                                                            \
++    struct json_array *impl = impl_from_IJsonArray( iface );                                 \
++    IJsonValue *element;                                                                     \
++    HRESULT hr;                                                                              \
++                                                                                             \
++    TRACE( "iface %p, index %u, value %p\n", iface, index, value );                          \
++                                                                                             \
++    if (!value) return E_INVALIDARG;                                                         \
++    if (FAILED(hr = json_array_get_at( impl, index, &element ))) return hr;                  \
++    hr = getter( element, value );                                                           \
++    IJsonValue_Release( element );                                                           \
++    return hr;                                                                               \
++}
++DEFINE_JSON_ARRAY_GET_AT( Object, IJsonObject *, IJsonValue_GetObject )
++DEFINE_JSON_ARRAY_GET_AT( Array, IJsonArray *, IJsonValue_GetArray )
++DEFINE_JSON_ARRAY_GET_AT( String, HSTRING, IJsonValue_GetString )
++DEFINE_JSON_ARRAY_GET_AT( Number, DOUBLE, IJsonValue_GetNumber )
++DEFINE_JSON_ARRAY_GET_AT( Boolean, boolean, IJsonValue_GetBoolean )
++
++static const struct IJsonArrayVtbl json_array_vtbl =
++{
++    json_array_QueryInterface,
++    json_array_AddRef,
++    json_array_Release,
++    /* IInspectable methods */
++    json_array_GetIids,
++    json_array_GetRuntimeClassName,
++    json_array_GetTrustLevel,
++    /* IJsonArray methods */
++    json_array_GetObjectAt,
++    json_array_GetArrayAt,
++    json_array_GetStringAt,
++    json_array_GetNumberAt,
++    json_array_GetBooleanAt,
++};
++
++/* IJsonValue on JsonArray */
++DEFINE_IINSPECTABLE( json_array_value, IJsonValue, struct json_array, IJsonArray_iface )
++
++static HRESULT WINAPI json_array_value_get_ValueType( IJsonValue *iface, JsonValueType *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = JsonValueType_Array;
++    return S_OK;
++}
++
++static HRESULT WINAPI json_array_value_Stringify( IJsonValue *iface, HSTRING *value )
++{
++    struct json_array *impl = impl_from_IJsonValue( iface );
++    struct json_strbuf buf = {0};
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    hr = json_strbuf_append( &buf, L"[", 1 );
++    for (UINT32 i = 0; SUCCEEDED(hr) && i < impl->length; i++)
++    {
++        if (i) hr = json_strbuf_append( &buf, L",", 1 );
++        if (SUCCEEDED(hr)) hr = json_stringify_value( impl->elements[i], &buf );
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (SUCCEEDED(hr)) hr = json_strbuf_append( &buf, L"]", 1 );
++    return json_strbuf_finish( &buf, hr, value );
++}
++
++static HRESULT WINAPI json_array_value_GetString( IJsonValue *iface, HSTRING *value )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI json_array_value_GetNumber( IJsonValue *iface, DOUBLE *value )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI json_array_value_GetBoolean( IJsonValue *iface, boolean *value )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI json_array_value_GetArray( IJsonValue *iface, IJsonArray **value )
++{
++    struct json_array *impl = impl_from_IJsonValue( iface );
++    if (!value) return E_POINTER;
++    IJsonArray_AddRef( (*value = &impl->IJsonArray_iface) );
++    return S_OK;
++}
++
++static HRESULT WINAPI json_array_value_GetObject( IJsonValue *iface, IJsonObject **value )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static const struct IJsonValueVtbl json_array_value_vtbl =
++{
++    json_array_value_QueryInterface,
++    json_array_value_AddRef,
++    json_array_value_Release,
++    /* IInspectable methods */
++    json_array_value_GetIids,
++    json_array_value_GetRuntimeClassName,
++    json_array_value_GetTrustLevel,
++    /* IJsonValue methods */
++    json_array_value_get_ValueType,
++    json_array_value_Stringify,
++    json_array_value_GetString,
++    json_array_value_GetNumber,
++    json_array_value_GetBoolean,
++    json_array_value_GetArray,
++    json_array_value_GetObject,
++};
++
++/* IStringable on JsonArray */
++DEFINE_IINSPECTABLE( json_array_stringable, IStringable, struct json_array, IJsonArray_iface )
++
++static HRESULT WINAPI json_array_stringable_ToString( IStringable *iface, HSTRING *value )
++{
++    struct json_array *impl = impl_from_IStringable( iface );
++    return json_array_value_Stringify( &impl->IJsonValue_iface, value );
++}
++
++static const struct IStringableVtbl json_array_stringable_vtbl =
++{
++    json_array_stringable_QueryInterface,
++    json_array_stringable_AddRef,
++    json_array_stringable_Release,
++    /* IInspectable methods */
++    json_array_stringable_GetIids,
++    json_array_stringable_GetRuntimeClassName,
++    json_array_stringable_GetTrustLevel,
++    /* IStringable methods */
++    json_array_stringable_ToString,
++};
++
++/* IIterator<IJsonValue *> */
++struct json_array_iterator
++{
++    IIterator_IJsonValue IIterator_IJsonValue_iface;
++    LONG ref;
++    struct json_array *array;
++    LONG64 serial;
++    UINT32 index;
++};
++
++static inline struct json_array_iterator *impl_from_IIterator_IJsonValue( IIterator_IJsonValue *iface )
++{
++    return CONTAINING_RECORD( iface, struct json_array_iterator, IIterator_IJsonValue_iface );
++}
++
++static HRESULT WINAPI json_array_iterator_QueryInterface( IIterator_IJsonValue *iface, REFIID iid, void **out )
++{
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_IJsonValue ))
++    {
++        IInspectable_AddRef( (IInspectable *)(*out = &impl->IIterator_IJsonValue_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI json_array_iterator_AddRef( IIterator_IJsonValue *iface )
++{
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI json_array_iterator_Release( IIterator_IJsonValue *iface )
++{
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        IJsonArray_Release( &impl->array->IJsonArray_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI json_array_iterator_GetIids( IIterator_IJsonValue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_array_iterator_GetRuntimeClassName( IIterator_IJsonValue *iface, HSTRING *class_name )
++{
+     FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI json_array_GetTrustLevel( IJsonArray *iface, TrustLevel *trust_level )
++static HRESULT WINAPI json_array_iterator_GetTrustLevel( IIterator_IJsonValue *iface, TrustLevel *trust_level )
+ {
+     FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI json_array_GetObjectAt( IJsonArray *iface, UINT32 index, IJsonObject **value )
++static HRESULT WINAPI json_array_iterator_get_Current( IIterator_IJsonValue *iface, IJsonValue **value )
+ {
+-    struct json_array *impl = impl_from_IJsonArray( iface );
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++    HRESULT hr = S_OK;
+ 
+-    TRACE( "iface %p, index %u, value %p\n", iface, index, value );
++    TRACE( "iface %p, value %p\n", iface, value );
+ 
+-    if (!value) return E_INVALIDARG;
+-    if (index >= impl->length) return E_BOUNDS;
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->array->cs );
++    if (impl->serial != impl->array->serial) hr = E_CHANGED_STATE;
++    else if (impl->index >= impl->array->length) hr = E_BOUNDS;
++    else IJsonValue_AddRef( (*value = impl->array->elements[impl->index]) );
++    LeaveCriticalSection( &impl->array->cs );
++    return hr;
++}
+ 
+-    return IJsonValue_GetObject( impl->elements[index], value );
++static HRESULT WINAPI json_array_iterator_get_HasCurrent( IIterator_IJsonValue *iface, boolean *value )
++{
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->array->cs );
++    if (impl->serial != impl->array->serial) hr = E_CHANGED_STATE;
++    else *value = impl->index < impl->array->length;
++    LeaveCriticalSection( &impl->array->cs );
++    return hr;
+ }
+ 
+-static HRESULT WINAPI json_array_GetArrayAt( IJsonArray *iface, UINT32 index, IJsonArray **value )
++static HRESULT WINAPI json_array_iterator_MoveNext( IIterator_IJsonValue *iface, boolean *value )
+ {
+-    struct json_array *impl = impl_from_IJsonArray( iface );
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++    HRESULT hr = S_OK;
+ 
+-    TRACE( "iface %p, index %u, value %p\n", iface, index, value );
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->array->cs );
++    if (impl->serial != impl->array->serial) hr = E_CHANGED_STATE;
++    else
++    {
++        if (impl->index < impl->array->length) impl->index++;
++        *value = impl->index < impl->array->length;
++    }
++    LeaveCriticalSection( &impl->array->cs );
++    return hr;
++}
+ 
+-    if (!value) return E_INVALIDARG;
+-    if (index >= impl->length) return E_BOUNDS;
++static HRESULT WINAPI json_array_iterator_GetMany( IIterator_IJsonValue *iface, UINT32 items_size,
++                                                   IJsonValue **items, UINT32 *count )
++{
++    struct json_array_iterator *impl = impl_from_IIterator_IJsonValue( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, items_size %u, items %p, count %p\n", iface, items_size, items, count );
+ 
+-    return IJsonValue_GetArray( impl->elements[index], value );
++    if (!count || (items_size && !items)) return E_POINTER;
++    *count = 0;
++    EnterCriticalSection( &impl->array->cs );
++    if (impl->serial != impl->array->serial) hr = E_CHANGED_STATE;
++    else while (*count < items_size && impl->index < impl->array->length)
++        IJsonValue_AddRef( (items[(*count)++] = impl->array->elements[impl->index++]) );
++    LeaveCriticalSection( &impl->array->cs );
++    return hr;
+ }
+ 
+-static HRESULT WINAPI json_array_GetStringAt( IJsonArray *iface, UINT32 index, HSTRING *value )
++static const struct IIterator_IJsonValueVtbl json_array_iterator_vtbl =
+ {
+-    struct json_array *impl = impl_from_IJsonArray( iface );
++    json_array_iterator_QueryInterface,
++    json_array_iterator_AddRef,
++    json_array_iterator_Release,
++    /* IInspectable methods */
++    json_array_iterator_GetIids,
++    json_array_iterator_GetRuntimeClassName,
++    json_array_iterator_GetTrustLevel,
++    /* IIterator<IJsonValue *> methods */
++    json_array_iterator_get_Current,
++    json_array_iterator_get_HasCurrent,
++    json_array_iterator_MoveNext,
++    json_array_iterator_GetMany,
++};
++
++static HRESULT json_array_create_iterator( struct json_array *array, LONG64 serial, IIterator_IJsonValue **out )
++{
++    struct json_array_iterator *iter;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
++    iter->IIterator_IJsonValue_iface.lpVtbl = &json_array_iterator_vtbl;
++    iter->ref = 1;
++    iter->array = array;
++    iter->serial = serial;
++    IJsonArray_AddRef( &array->IJsonArray_iface );
++    *out = &iter->IIterator_IJsonValue_iface;
++    return S_OK;
++}
++
++/* IVectorView<IJsonValue *> (+ IIterable): a view of the array until the array changes */
++struct json_array_view
++{
++    IVectorView_IJsonValue IVectorView_IJsonValue_iface;
++    IIterable_IJsonValue IIterable_IJsonValue_iface;
++    LONG ref;
++    struct json_array *array;
++    LONG64 serial;
++};
++
++static inline struct json_array_view *impl_from_IVectorView_IJsonValue( IVectorView_IJsonValue *iface )
++{
++    return CONTAINING_RECORD( iface, struct json_array_view, IVectorView_IJsonValue_iface );
++}
++
++static HRESULT WINAPI json_array_view_QueryInterface( IVectorView_IJsonValue *iface, REFIID iid, void **out )
++{
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IVectorView_IJsonValue ))
++        *out = &impl->IVectorView_IJsonValue_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_IJsonValue ))
++        *out = &impl->IIterable_IJsonValue_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI json_array_view_AddRef( IVectorView_IJsonValue *iface )
++{
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI json_array_view_Release( IVectorView_IJsonValue *iface )
++{
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        IJsonArray_Release( &impl->array->IJsonArray_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI json_array_view_GetIids( IVectorView_IJsonValue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_array_view_GetRuntimeClassName( IVectorView_IJsonValue *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_array_view_GetTrustLevel( IVectorView_IJsonValue *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++/* element identity for IndexOf: the same COM object (IUnknown), like any WinRT vector of objects */
++static BOOL json_value_is_same( IJsonValue *a, IJsonValue *b )
++{
++    IUnknown *ua = NULL, *ub = NULL;
++    BOOL same;
++
++    if (a == b) return TRUE;
++    if (!a || !b) return FALSE;
++    IJsonValue_QueryInterface( a, &IID_IUnknown, (void **)&ua );
++    IJsonValue_QueryInterface( b, &IID_IUnknown, (void **)&ub );
++    same = ua && ua == ub;
++    if (ua) IUnknown_Release( ua );
++    if (ub) IUnknown_Release( ub );
++    return same;
++}
++
++static HRESULT json_array_index_of( struct json_array *impl, LONG64 serial, IJsonValue *element, UINT32 *index, boolean *found )
++{
++    HRESULT hr = S_OK;
++
++    if (!index || !found) return E_POINTER;
++    *index = 0;
++    *found = FALSE;
++    EnterCriticalSection( &impl->cs );
++    if (serial != -1 && serial != impl->serial) hr = E_CHANGED_STATE;
++    else for (UINT32 i = 0; i < impl->length; i++)
++    {
++        if (!json_value_is_same( impl->elements[i], element )) continue;
++        *index = i;
++        *found = TRUE;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT json_array_get_many( struct json_array *impl, LONG64 serial, UINT32 start, UINT32 items_size,
++                                    IJsonValue **items, UINT32 *count )
++{
++    HRESULT hr = S_OK;
++
++    if (!count || (items_size && !items)) return E_POINTER;
++    *count = 0;
++    EnterCriticalSection( &impl->cs );
++    if (serial != -1 && serial != impl->serial) hr = E_CHANGED_STATE;
++    else if (start > impl->length) hr = E_BOUNDS;
++    else while (*count < items_size && start + *count < impl->length)
++    {
++        items[*count] = impl->elements[start + *count];
++        IJsonValue_AddRef( items[(*count)++] );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_array_view_GetAt( IVectorView_IJsonValue *iface, UINT32 index, IJsonValue **value )
++{
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++    HRESULT hr;
+ 
+     TRACE( "iface %p, index %u, value %p\n", iface, index, value );
+ 
+-    if (!value) return E_INVALIDARG;
+-    if (index >= impl->length) return E_BOUNDS;
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->array->cs );
++    if (impl->serial != impl->array->serial) hr = E_CHANGED_STATE;
++    else hr = json_array_get_at( impl->array, index, value );
++    LeaveCriticalSection( &impl->array->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_array_view_get_Size( IVectorView_IJsonValue *iface, UINT32 *value )
++{
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++    HRESULT hr = S_OK;
+ 
+-    return IJsonValue_GetString( impl->elements[index], value );
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->array->cs );
++    if (impl->serial != impl->array->serial) hr = E_CHANGED_STATE;
++    else *value = impl->array->length;
++    LeaveCriticalSection( &impl->array->cs );
++    return hr;
+ }
+ 
+-static HRESULT WINAPI json_array_GetNumberAt( IJsonArray *iface, UINT32 index, DOUBLE *value )
++static HRESULT WINAPI json_array_view_IndexOf( IVectorView_IJsonValue *iface, IJsonValue *element, UINT32 *index, boolean *found )
+ {
+-    struct json_array *impl = impl_from_IJsonArray( iface );
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++    TRACE( "iface %p, element %p, index %p, found %p\n", iface, element, index, found );
++    return json_array_index_of( impl->array, impl->serial, element, index, found );
++}
+ 
++static HRESULT WINAPI json_array_view_GetMany( IVectorView_IJsonValue *iface, UINT32 start, UINT32 items_size,
++                                               IJsonValue **items, UINT32 *count )
++{
++    struct json_array_view *impl = impl_from_IVectorView_IJsonValue( iface );
++    TRACE( "iface %p, start %u, items_size %u, items %p, count %p\n", iface, start, items_size, items, count );
++    return json_array_get_many( impl->array, impl->serial, start, items_size, items, count );
++}
++
++static const struct IVectorView_IJsonValueVtbl json_array_view_vtbl =
++{
++    json_array_view_QueryInterface,
++    json_array_view_AddRef,
++    json_array_view_Release,
++    /* IInspectable methods */
++    json_array_view_GetIids,
++    json_array_view_GetRuntimeClassName,
++    json_array_view_GetTrustLevel,
++    /* IVectorView<IJsonValue *> methods */
++    json_array_view_GetAt,
++    json_array_view_get_Size,
++    json_array_view_IndexOf,
++    json_array_view_GetMany,
++};
++
++DEFINE_IINSPECTABLE_( json_array_view_iterable, IIterable_IJsonValue, struct json_array_view,
++                      impl_from_view_IIterable_IJsonValue, IIterable_IJsonValue_iface, &impl->IVectorView_IJsonValue_iface )
++
++static HRESULT WINAPI json_array_view_iterable_First( IIterable_IJsonValue *iface, IIterator_IJsonValue **value )
++{
++    struct json_array_view *impl = impl_from_view_IIterable_IJsonValue( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    return json_array_create_iterator( impl->array, impl->serial, value );
++}
++
++static const struct IIterable_IJsonValueVtbl json_array_view_iterable_vtbl =
++{
++    json_array_view_iterable_QueryInterface,
++    json_array_view_iterable_AddRef,
++    json_array_view_iterable_Release,
++    /* IInspectable methods */
++    json_array_view_iterable_GetIids,
++    json_array_view_iterable_GetRuntimeClassName,
++    json_array_view_iterable_GetTrustLevel,
++    /* IIterable<IJsonValue *> methods */
++    json_array_view_iterable_First,
++};
++
++/* IVector<IJsonValue *> on JsonArray */
++DEFINE_IINSPECTABLE( json_array_vector, IVector_IJsonValue, struct json_array, IJsonArray_iface )
++
++static HRESULT WINAPI json_array_vector_GetAt( IVector_IJsonValue *iface, UINT32 index, IJsonValue **value )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
+     TRACE( "iface %p, index %u, value %p\n", iface, index, value );
++    if (!value) return E_POINTER;
++    return json_array_get_at( impl, index, value );
++}
+ 
+-    if (!value) return E_INVALIDARG;
+-    if (index >= impl->length) return E_BOUNDS;
++static HRESULT WINAPI json_array_vector_get_Size( IVector_IJsonValue *iface, UINT32 *value )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->length;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI json_array_vector_GetView( IVector_IJsonValue *iface, IVectorView_IJsonValue **value )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    struct json_array_view *view;
+ 
+-    return IJsonValue_GetNumber( impl->elements[index], value );
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(view = calloc( 1, sizeof(*view) ))) return E_OUTOFMEMORY;
++    view->IVectorView_IJsonValue_iface.lpVtbl = &json_array_view_vtbl;
++    view->IIterable_IJsonValue_iface.lpVtbl = &json_array_view_iterable_vtbl;
++    view->ref = 1;
++    view->array = impl;
++    IJsonArray_AddRef( &impl->IJsonArray_iface );
++    EnterCriticalSection( &impl->cs );
++    view->serial = impl->serial;
++    LeaveCriticalSection( &impl->cs );
++    *value = &view->IVectorView_IJsonValue_iface;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI json_array_GetBooleanAt( IJsonArray *iface, UINT32 index, boolean *value )
++static HRESULT WINAPI json_array_vector_IndexOf( IVector_IJsonValue *iface, IJsonValue *element, UINT32 *index, boolean *found )
+ {
+-    struct json_array *impl = impl_from_IJsonArray( iface );
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    TRACE( "iface %p, element %p, index %p, found %p\n", iface, element, index, found );
++    return json_array_index_of( impl, -1, element, index, found );
++}
++
++static HRESULT WINAPI json_array_vector_SetAt( IVector_IJsonValue *iface, UINT32 index, IJsonValue *value )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    IJsonValue *old = NULL;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, index %u, value %p\n", iface, index, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (index >= impl->length) hr = E_BOUNDS;
++    else
++    {
++        old = impl->elements[index];
++        IJsonValue_AddRef( (impl->elements[index] = value) );
++        impl->serial++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IJsonValue_Release( old );
++    return hr;
++}
++
++static HRESULT WINAPI json_array_vector_InsertAt( IVector_IJsonValue *iface, UINT32 index, IJsonValue *value )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    HRESULT hr = S_OK;
+ 
+     TRACE( "iface %p, index %u, value %p\n", iface, index, value );
+ 
+-    if (!value) return E_INVALIDARG;
+-    if (index >= impl->length) return E_BOUNDS;
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (index > impl->length) hr = E_BOUNDS;
++    else if (SUCCEEDED(hr = json_array_reserve( impl, impl->length + 1 )))
++    {
++        memmove( impl->elements + index + 1, impl->elements + index, (impl->length - index) * sizeof(*impl->elements) );
++        IJsonValue_AddRef( (impl->elements[index] = value) );
++        impl->length++;
++        impl->serial++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_array_vector_RemoveAt( IVector_IJsonValue *iface, UINT32 index )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    IJsonValue *old = NULL;
++    HRESULT hr = S_OK;
+ 
+-    return IJsonValue_GetBoolean( impl->elements[index], value );
++    TRACE( "iface %p, index %u\n", iface, index );
++
++    EnterCriticalSection( &impl->cs );
++    if (index >= impl->length) hr = E_BOUNDS;
++    else
++    {
++        old = impl->elements[index];
++        memmove( impl->elements + index, impl->elements + index + 1, (impl->length - index - 1) * sizeof(*impl->elements) );
++        impl->length--;
++        impl->serial++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IJsonValue_Release( old );
++    return hr;
+ }
+ 
+-static const struct IJsonArrayVtbl json_array_vtbl =
++static HRESULT WINAPI json_array_vector_Append( IVector_IJsonValue *iface, IJsonValue *value )
+ {
+-    json_array_QueryInterface,
+-    json_array_AddRef,
+-    json_array_Release,
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    return json_array_push( &impl->IJsonArray_iface, value );
++}
++
++static HRESULT WINAPI json_array_vector_RemoveAtEnd( IVector_IJsonValue *iface )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    IJsonValue *old = NULL;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (!impl->length) hr = E_BOUNDS;
++    else
++    {
++        old = impl->elements[--impl->length];
++        impl->serial++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IJsonValue_Release( old );
++    return hr;
++}
++
++/* swap in a new element list (taking references first, so items may already be elements), release the old one */
++static HRESULT json_array_replace( struct json_array *impl, UINT32 count, IJsonValue **items )
++{
++    IJsonValue **old, **new = NULL;
++    UINT32 old_length;
++
++    if (count && !items) return E_POINTER;
++    for (UINT32 i = 0; i < count; i++) if (!items[i]) return E_POINTER;
++    if (count && !(new = malloc( count * sizeof(*new) ))) return E_OUTOFMEMORY;
++    for (UINT32 i = 0; i < count; i++) IJsonValue_AddRef( (new[i] = items[i]) );
++
++    EnterCriticalSection( &impl->cs );
++    old = impl->elements;
++    old_length = impl->length;
++    impl->elements = new;
++    impl->capacity = impl->length = count;
++    impl->serial++;
++    LeaveCriticalSection( &impl->cs );
++
++    for (UINT32 i = 0; i < old_length; i++) IJsonValue_Release( old[i] );
++    free( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI json_array_vector_Clear( IVector_IJsonValue *iface )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    TRACE( "iface %p\n", iface );
++    return json_array_replace( impl, 0, NULL );
++}
++
++static HRESULT WINAPI json_array_vector_GetMany( IVector_IJsonValue *iface, UINT32 start, UINT32 items_size,
++                                                 IJsonValue **items, UINT32 *count )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    TRACE( "iface %p, start %u, items_size %u, items %p, count %p\n", iface, start, items_size, items, count );
++    return json_array_get_many( impl, -1, start, items_size, items, count );
++}
++
++static HRESULT WINAPI json_array_vector_ReplaceAll( IVector_IJsonValue *iface, UINT32 count, IJsonValue **items )
++{
++    struct json_array *impl = impl_from_IVector_IJsonValue( iface );
++    TRACE( "iface %p, count %u, items %p\n", iface, count, items );
++    return json_array_replace( impl, count, items );
++}
++
++static const struct IVector_IJsonValueVtbl json_array_vector_vtbl =
++{
++    json_array_vector_QueryInterface,
++    json_array_vector_AddRef,
++    json_array_vector_Release,
+     /* IInspectable methods */
+-    json_array_GetIids,
+-    json_array_GetRuntimeClassName,
+-    json_array_GetTrustLevel,
+-    /* IJsonArray methods */
+-    json_array_GetObjectAt,
+-    json_array_GetArrayAt,
+-    json_array_GetStringAt,
+-    json_array_GetNumberAt,
+-    json_array_GetBooleanAt,
++    json_array_vector_GetIids,
++    json_array_vector_GetRuntimeClassName,
++    json_array_vector_GetTrustLevel,
++    /* IVector<IJsonValue *> methods */
++    json_array_vector_GetAt,
++    json_array_vector_get_Size,
++    json_array_vector_GetView,
++    json_array_vector_IndexOf,
++    json_array_vector_SetAt,
++    json_array_vector_InsertAt,
++    json_array_vector_RemoveAt,
++    json_array_vector_Append,
++    json_array_vector_RemoveAtEnd,
++    json_array_vector_Clear,
++    json_array_vector_GetMany,
++    json_array_vector_ReplaceAll,
++};
++
++/* IIterable<IJsonValue *> on JsonArray */
++DEFINE_IINSPECTABLE( json_array_iterable, IIterable_IJsonValue, struct json_array, IJsonArray_iface )
++
++static HRESULT WINAPI json_array_iterable_First( IIterable_IJsonValue *iface, IIterator_IJsonValue **value )
++{
++    struct json_array *impl = impl_from_IIterable_IJsonValue( iface );
++    LONG64 serial;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    EnterCriticalSection( &impl->cs );
++    serial = impl->serial;
++    LeaveCriticalSection( &impl->cs );
++    return json_array_create_iterator( impl, serial, value );
++}
++
++static const struct IIterable_IJsonValueVtbl json_array_iterable_vtbl =
++{
++    json_array_iterable_QueryInterface,
++    json_array_iterable_AddRef,
++    json_array_iterable_Release,
++    /* IInspectable methods */
++    json_array_iterable_GetIids,
++    json_array_iterable_GetRuntimeClassName,
++    json_array_iterable_GetTrustLevel,
++    /* IIterable<IJsonValue *> methods */
++    json_array_iterable_First,
+ };
+ 
+ struct json_array_statics
+@@ -274,7 +1018,12 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IJsonArray_iface.lpVtbl = &json_array_vtbl;
++    impl->IJsonValue_iface.lpVtbl = &json_array_value_vtbl;
++    impl->IVector_IJsonValue_iface.lpVtbl = &json_array_vector_vtbl;
++    impl->IIterable_IJsonValue_iface.lpVtbl = &json_array_iterable_vtbl;
++    impl->IStringable_iface.lpVtbl = &json_array_stringable_vtbl;
+     impl->ref = 1;
++    InitializeCriticalSection( &impl->cs );
+ 
+     *instance = (IInspectable *)&impl->IJsonArray_iface;
+     return S_OK;
+--- a/dlls/windows.web/json_object.c
++++ b/dlls/windows.web/json_object.c
+@@ -23,11 +23,30 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(web);
+ 
++/* JsonObject: IJsonObject (default) + IJsonValue + IMap<HSTRING, IJsonValue> + IIterable<IKeyValuePair<HSTRING,
++ * IJsonValue>> + IStringable, as the runtimeclass declares.  Members are kept sorted by ordinal key with a binary
++ * search, as the PropertySet map (wintypes/map.c) this replaces did, so lookups stay O(log n) and iteration keeps the
++ * same key order; views and iterators fail with E_CHANGED_STATE once the object changed.  NEUTRON_JSON_COLLECTIONS=0
++ * answers only IJsonObject + IMap<HSTRING, IJsonValue> again (= 11.10-265, where the map was the PropertySet's). */
++struct json_object_entry
++{
++    HSTRING key;
++    IJsonValue *value;
++};
++
+ struct json_object
+ {
+     IJsonObject IJsonObject_iface;
++    IJsonValue IJsonValue_iface;
++    IMap_HSTRING_IJsonValue IMap_HSTRING_IJsonValue_iface;
++    IIterable_IKeyValuePair_HSTRING_IJsonValue IIterable_IKeyValuePair_HSTRING_IJsonValue_iface;
++    IStringable IStringable_iface;
+     LONG ref;
+-    IMap_HSTRING_IInspectable *members;
++    CRITICAL_SECTION cs;
++    LONG64 serial;
++    struct json_object_entry *entries;
++    UINT32 capacity;
++    UINT32 length;
+ };
+ 
+ static inline struct json_object *impl_from_IJsonObject( IJsonObject *iface )
+@@ -35,6 +54,86 @@
+     return CONTAINING_RECORD( iface, struct json_object, IJsonObject_iface );
+ }
+ 
++/* first entry not less than key (caller holds cs); *found = exact match */
++static UINT32 json_object_lower_bound( struct json_object *impl, HSTRING key, BOOL *found )
++{
++    UINT32 begin = 0, end = impl->length, mid;
++    INT32 order;
++
++    *found = FALSE;
++    while (begin < end)
++    {
++        mid = begin + (end - begin) / 2;
++        WindowsCompareStringOrdinal( impl->entries[mid].key, key, &order );
++        if (order < 0) begin = mid + 1;
++        else if (order > 0) end = mid;
++        else { *found = TRUE; return mid; }
++    }
++    return begin;
++}
++
++static HRESULT json_object_lookup( struct json_object *impl, HSTRING key, IJsonValue **value )
++{
++    HRESULT hr = S_OK;
++    UINT32 i;
++    BOOL found;
++
++    EnterCriticalSection( &impl->cs );
++    i = json_object_lower_bound( impl, key, &found );
++    if (!found) hr = E_BOUNDS;
++    else IJsonValue_AddRef( (*value = impl->entries[i].value) );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT json_object_insert( struct json_object *impl, HSTRING key, IJsonValue *value, boolean *replaced )
++{
++    IJsonValue *old = NULL;
++    HSTRING copy = NULL;
++    HRESULT hr = S_OK;
++    UINT32 i;
++    BOOL found;
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    i = json_object_lower_bound( impl, key, &found );
++    if (found)
++    {
++        old = impl->entries[i].value;
++        IJsonValue_AddRef( (impl->entries[i].value = value) );
++    }
++    else if (SUCCEEDED(hr = WindowsDuplicateString( key, &copy )))
++    {
++        if (impl->length == impl->capacity)
++        {
++            UINT32 capacity = max( 16, impl->capacity * 3 / 2 );
++            struct json_object_entry *new = realloc( impl->entries, capacity * sizeof(*new) );
++            if (!new) hr = E_OUTOFMEMORY;
++            else
++            {
++                impl->entries = new;
++                impl->capacity = capacity;
++            }
++        }
++        if (FAILED(hr)) WindowsDeleteString( copy );
++        else
++        {
++            memmove( impl->entries + i + 1, impl->entries + i, (impl->length - i) * sizeof(*impl->entries) );
++            impl->entries[i].key = copy;
++            IJsonValue_AddRef( (impl->entries[i].value = value) );
++            impl->length++;
++        }
++    }
++    if (SUCCEEDED(hr))
++    {
++        impl->serial++;
++        if (replaced) *replaced = found;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IJsonValue_Release( old );
++    return hr;
++}
++
+ static HRESULT WINAPI json_object_QueryInterface( IJsonObject *iface, REFIID iid, void **out )
+ {
+     struct json_object *impl = impl_from_IJsonObject( iface );
+@@ -45,15 +144,24 @@
+         IsEqualGUID( iid, &IID_IInspectable ) ||
+         IsEqualGUID( iid, &IID_IAgileObject ) ||
+         IsEqualGUID( iid, &IID_IJsonObject ))
+-    {
+         *out = &impl->IJsonObject_iface;
+-        IInspectable_AddRef( *out );
+-        return S_OK;
++    else if (IsEqualGUID( iid, &IID_IMap_HSTRING_IJsonValue ))
++        *out = &impl->IMap_HSTRING_IJsonValue_iface;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IJsonValue ))
++        *out = &impl->IJsonValue_iface;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue ))
++        *out = &impl->IIterable_IKeyValuePair_HSTRING_IJsonValue_iface;
++    else if (json_collections_enabled() && IsEqualGUID( iid, &IID_IStringable ))
++        *out = &impl->IStringable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
+     }
+ 
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
+ }
+ 
+ static ULONG WINAPI json_object_AddRef( IJsonObject *iface )
+@@ -73,7 +181,13 @@
+ 
+     if (!ref)
+     {
+-        IMap_HSTRING_IInspectable_Release( impl->members );
++        for (UINT32 i = 0; i < impl->length; i++)
++        {
++            WindowsDeleteString( impl->entries[i].key );
++            IJsonValue_Release( impl->entries[i].value );
++        }
++        DeleteCriticalSection( &impl->cs );
++        free( impl->entries );
+         free( impl );
+     }
+     return ref;
+@@ -87,154 +201,841 @@
+ 
+ static HRESULT WINAPI json_object_GetRuntimeClassName( IJsonObject *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    static const WCHAR name[] = L"Windows.Data.Json.JsonObject";
++
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++
++    if (!json_collections_enabled()) return E_NOTIMPL;
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+ }
+ 
+ static HRESULT WINAPI json_object_GetTrustLevel( IJsonObject *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++
++    if (!json_collections_enabled()) return E_NOTIMPL;
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI json_object_GetNamedValue( IJsonObject *iface, HSTRING name, IJsonValue **value )
+ {
+     struct json_object *impl = impl_from_IJsonObject( iface );
+-    boolean exists;
+-    HRESULT hr;
+ 
+     TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
+ 
+     if (!value) return E_POINTER;
+-
+-    hr = IMap_HSTRING_IInspectable_HasKey( impl->members, name, &exists );
+-    if (FAILED(hr) || !exists) return WEB_E_JSON_VALUE_NOT_FOUND;
+-
+-    return IMap_HSTRING_IInspectable_Lookup( impl->members, name, (IInspectable **)value );
++    if (FAILED(json_object_lookup( impl, name, value ))) return WEB_E_JSON_VALUE_NOT_FOUND;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI json_object_SetNamedValue( IJsonObject *iface, HSTRING name, IJsonValue *value )
+ {
+     struct json_object *impl = impl_from_IJsonObject( iface );
+-    boolean dummy;
+ 
+     TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
+ 
+-    return IMap_HSTRING_IInspectable_Insert( impl->members, name, (IInspectable *)value, &dummy );
++    return json_object_insert( impl, name, value, NULL );
++}
++
++/* GetNamed<Type>: keep the member's reference until the typed getter has run (the old code released it first) */
++#define DEFINE_JSON_OBJECT_GET_NAMED( name, type, value_type, getter )                                   \
++static HRESULT WINAPI json_object_GetNamed##name( IJsonObject *iface, HSTRING key, type *value )         \
++{                                                                                                        \
++    IJsonValue *internal_value;                                                                          \
++    JsonValueType t;                                                                                     \
++    HRESULT hr;                                                                                          \
++                                                                                                         \
++    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( key ), value );                    \
++                                                                                                         \
++    if (!value) return E_POINTER;                                                                        \
++    if (FAILED(hr = IJsonObject_GetNamedValue( iface, key, &internal_value ))) return hr;                \
++    if (SUCCEEDED(hr = IJsonValue_get_ValueType( internal_value, &t )))                                  \
++        hr = t == value_type ? getter( internal_value, value ) : E_ILLEGAL_METHOD_CALL;                  \
++    IJsonValue_Release( internal_value );                                                                \
++    return hr;                                                                                           \
++}
++DEFINE_JSON_OBJECT_GET_NAMED( Object, IJsonObject *, JsonValueType_Object, IJsonValue_GetObject )
++DEFINE_JSON_OBJECT_GET_NAMED( Array, IJsonArray *, JsonValueType_Array, IJsonValue_GetArray )
++DEFINE_JSON_OBJECT_GET_NAMED( String, HSTRING, JsonValueType_String, IJsonValue_GetString )
++DEFINE_JSON_OBJECT_GET_NAMED( Number, DOUBLE, JsonValueType_Number, IJsonValue_GetNumber )
++DEFINE_JSON_OBJECT_GET_NAMED( Boolean, boolean, JsonValueType_Boolean, IJsonValue_GetBoolean )
++
++static const struct IJsonObjectVtbl json_object_vtbl =
++{
++    json_object_QueryInterface,
++    json_object_AddRef,
++    json_object_Release,
++    /* IInspectable methods */
++    json_object_GetIids,
++    json_object_GetRuntimeClassName,
++    json_object_GetTrustLevel,
++    /* IJsonObject methods */
++    json_object_GetNamedValue,
++    json_object_SetNamedValue,
++    json_object_GetNamedObject,
++    json_object_GetNamedArray,
++    json_object_GetNamedString,
++    json_object_GetNamedNumber,
++    json_object_GetNamedBoolean,
++};
++
++/* IJsonValue on JsonObject */
++DEFINE_IINSPECTABLE( json_object_value, IJsonValue, struct json_object, IJsonObject_iface )
++
++static HRESULT WINAPI json_object_value_get_ValueType( IJsonValue *iface, JsonValueType *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = JsonValueType_Object;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI json_object_GetNamedObject( IJsonObject *iface, HSTRING name, IJsonObject **value )
++static HRESULT WINAPI json_object_value_Stringify( IJsonValue *iface, HSTRING *value )
+ {
+-    IJsonValue *internal_value;
+-    JsonValueType value_type;
++    struct json_object *impl = impl_from_IJsonValue( iface );
++    struct json_strbuf buf = {0};
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
++    TRACE( "iface %p, value %p\n", iface, value );
+ 
+     if (!value) return E_POINTER;
+-    if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
+-        return hr;
++    *value = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    hr = json_strbuf_append( &buf, L"{", 1 );
++    for (UINT32 i = 0; SUCCEEDED(hr) && i < impl->length; i++)
++    {
++        if (i) hr = json_strbuf_append( &buf, L",", 1 );
++        if (SUCCEEDED(hr)) hr = json_strbuf_append_string( &buf, impl->entries[i].key );
++        if (SUCCEEDED(hr)) hr = json_strbuf_append( &buf, L":", 1 );
++        if (SUCCEEDED(hr)) hr = json_stringify_value( impl->entries[i].value, &buf );
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (SUCCEEDED(hr)) hr = json_strbuf_append( &buf, L"}", 1 );
++    return json_strbuf_finish( &buf, hr, value );
++}
+ 
+-    IJsonValue_Release( internal_value );
+-    IJsonValue_get_ValueType( internal_value, &value_type );
+-    if (value_type != JsonValueType_Object) return E_ILLEGAL_METHOD_CALL;
++static HRESULT WINAPI json_object_value_GetString( IJsonValue *iface, HSTRING *value )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
+ 
+-    return IJsonValue_GetObject( internal_value, value );
++static HRESULT WINAPI json_object_value_GetNumber( IJsonValue *iface, DOUBLE *value )
++{
++    return E_ILLEGAL_METHOD_CALL;
+ }
+ 
+-static HRESULT WINAPI json_object_GetNamedArray( IJsonObject *iface, HSTRING name, IJsonArray **value )
++static HRESULT WINAPI json_object_value_GetBoolean( IJsonValue *iface, boolean *value )
+ {
+-    IJsonValue *internal_value;
+-    JsonValueType value_type;
+-    HRESULT hr;
++    return E_ILLEGAL_METHOD_CALL;
++}
+ 
+-    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
++static HRESULT WINAPI json_object_value_GetArray( IJsonValue *iface, IJsonArray **value )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
+ 
++static HRESULT WINAPI json_object_value_GetObject( IJsonValue *iface, IJsonObject **value )
++{
++    struct json_object *impl = impl_from_IJsonValue( iface );
+     if (!value) return E_POINTER;
+-    if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
+-        return hr;
++    IJsonObject_AddRef( (*value = &impl->IJsonObject_iface) );
++    return S_OK;
++}
++
++static const struct IJsonValueVtbl json_object_value_vtbl =
++{
++    json_object_value_QueryInterface,
++    json_object_value_AddRef,
++    json_object_value_Release,
++    /* IInspectable methods */
++    json_object_value_GetIids,
++    json_object_value_GetRuntimeClassName,
++    json_object_value_GetTrustLevel,
++    /* IJsonValue methods */
++    json_object_value_get_ValueType,
++    json_object_value_Stringify,
++    json_object_value_GetString,
++    json_object_value_GetNumber,
++    json_object_value_GetBoolean,
++    json_object_value_GetArray,
++    json_object_value_GetObject,
++};
+ 
+-    IJsonValue_Release( internal_value );
+-    IJsonValue_get_ValueType( internal_value, &value_type );
+-    if (value_type != JsonValueType_Array) return E_ILLEGAL_METHOD_CALL;
++/* IStringable on JsonObject */
++DEFINE_IINSPECTABLE( json_object_stringable, IStringable, struct json_object, IJsonObject_iface )
+ 
+-    return IJsonValue_GetArray( internal_value, value );
++static HRESULT WINAPI json_object_stringable_ToString( IStringable *iface, HSTRING *value )
++{
++    struct json_object *impl = impl_from_IStringable( iface );
++    return json_object_value_Stringify( &impl->IJsonValue_iface, value );
+ }
+ 
+-static HRESULT WINAPI json_object_GetNamedString( IJsonObject *iface, HSTRING name, HSTRING *value )
++static const struct IStringableVtbl json_object_stringable_vtbl =
+ {
+-    IJsonValue *internal_value;
+-    JsonValueType value_type;
+-    HRESULT hr;
++    json_object_stringable_QueryInterface,
++    json_object_stringable_AddRef,
++    json_object_stringable_Release,
++    /* IInspectable methods */
++    json_object_stringable_GetIids,
++    json_object_stringable_GetRuntimeClassName,
++    json_object_stringable_GetTrustLevel,
++    /* IStringable methods */
++    json_object_stringable_ToString,
++};
+ 
+-    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
++/* IKeyValuePair<HSTRING, IJsonValue *> */
++struct json_pair
++{
++    IKeyValuePair_HSTRING_IJsonValue IKeyValuePair_HSTRING_IJsonValue_iface;
++    LONG ref;
++    HSTRING key;
++    IJsonValue *value;
++};
++
++static inline struct json_pair *impl_from_IKeyValuePair_HSTRING_IJsonValue( IKeyValuePair_HSTRING_IJsonValue *iface )
++{
++    return CONTAINING_RECORD( iface, struct json_pair, IKeyValuePair_HSTRING_IJsonValue_iface );
++}
++
++static HRESULT WINAPI json_pair_QueryInterface( IKeyValuePair_HSTRING_IJsonValue *iface, REFIID iid, void **out )
++{
++    struct json_pair *impl = impl_from_IKeyValuePair_HSTRING_IJsonValue( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IKeyValuePair_HSTRING_IJsonValue ))
++    {
++        IInspectable_AddRef( (IInspectable *)(*out = &impl->IKeyValuePair_HSTRING_IJsonValue_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI json_pair_AddRef( IKeyValuePair_HSTRING_IJsonValue *iface )
++{
++    struct json_pair *impl = impl_from_IKeyValuePair_HSTRING_IJsonValue( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI json_pair_Release( IKeyValuePair_HSTRING_IJsonValue *iface )
++{
++    struct json_pair *impl = impl_from_IKeyValuePair_HSTRING_IJsonValue( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->key );
++        IJsonValue_Release( impl->value );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI json_pair_GetIids( IKeyValuePair_HSTRING_IJsonValue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_pair_GetRuntimeClassName( IKeyValuePair_HSTRING_IJsonValue *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_pair_GetTrustLevel( IKeyValuePair_HSTRING_IJsonValue *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_pair_get_Key( IKeyValuePair_HSTRING_IJsonValue *iface, HSTRING *key )
++{
++    struct json_pair *impl = impl_from_IKeyValuePair_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, key %p\n", iface, key );
++    if (!key) return E_POINTER;
++    return WindowsDuplicateString( impl->key, key );
++}
+ 
++static HRESULT WINAPI json_pair_get_Value( IKeyValuePair_HSTRING_IJsonValue *iface, IJsonValue **value )
++{
++    struct json_pair *impl = impl_from_IKeyValuePair_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
+     if (!value) return E_POINTER;
+-    if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
++    IJsonValue_AddRef( (*value = impl->value) );
++    return S_OK;
++}
++
++static const struct IKeyValuePair_HSTRING_IJsonValueVtbl json_pair_vtbl =
++{
++    json_pair_QueryInterface,
++    json_pair_AddRef,
++    json_pair_Release,
++    /* IInspectable methods */
++    json_pair_GetIids,
++    json_pair_GetRuntimeClassName,
++    json_pair_GetTrustLevel,
++    /* IKeyValuePair<HSTRING, IJsonValue *> methods */
++    json_pair_get_Key,
++    json_pair_get_Value,
++};
++
++static HRESULT json_pair_create( const struct json_object_entry *entry, IKeyValuePair_HSTRING_IJsonValue **out )
++{
++    struct json_pair *pair;
++    HRESULT hr;
++
++    if (!(pair = calloc( 1, sizeof(*pair) ))) return E_OUTOFMEMORY;
++    pair->IKeyValuePair_HSTRING_IJsonValue_iface.lpVtbl = &json_pair_vtbl;
++    pair->ref = 1;
++    if (FAILED(hr = WindowsDuplicateString( entry->key, &pair->key )))
++    {
++        free( pair );
+         return hr;
++    }
++    IJsonValue_AddRef( (pair->value = entry->value) );
++    *out = &pair->IKeyValuePair_HSTRING_IJsonValue_iface;
++    return S_OK;
++}
++
++/* IIterator<IKeyValuePair<HSTRING, IJsonValue *> *> */
++struct json_object_iterator
++{
++    IIterator_IKeyValuePair_HSTRING_IJsonValue IIterator_IKeyValuePair_HSTRING_IJsonValue_iface;
++    LONG ref;
++    struct json_object *object;
++    LONG64 serial;
++    UINT32 index;
++};
++
++static inline struct json_object_iterator *impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface )
++{
++    return CONTAINING_RECORD( iface, struct json_object_iterator, IIterator_IKeyValuePair_HSTRING_IJsonValue_iface );
++}
++
++static HRESULT WINAPI json_object_iterator_QueryInterface( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, REFIID iid, void **out )
++{
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
+ 
+-    IJsonValue_Release( internal_value );
+-    IJsonValue_get_ValueType( internal_value, &value_type );
+-    if (value_type != JsonValueType_String) return E_ILLEGAL_METHOD_CALL;
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+ 
+-    return IJsonValue_GetString( internal_value, value );
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_IKeyValuePair_HSTRING_IJsonValue ))
++    {
++        IInspectable_AddRef( (IInspectable *)(*out = &impl->IIterator_IKeyValuePair_HSTRING_IJsonValue_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
+ }
+ 
+-static HRESULT WINAPI json_object_GetNamedNumber( IJsonObject *iface, HSTRING name, DOUBLE *value )
++static ULONG WINAPI json_object_iterator_AddRef( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface )
+ {
+-    IJsonValue *internal_value;
+-    JsonValueType value_type;
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI json_object_iterator_Release( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface )
++{
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        IJsonObject_Release( &impl->object->IJsonObject_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI json_object_iterator_GetIids( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_object_iterator_GetRuntimeClassName( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_object_iterator_GetTrustLevel( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_object_iterator_get_Current( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface,
++                                                        IKeyValuePair_HSTRING_IJsonValue **value )
++{
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
++    TRACE( "iface %p, value %p\n", iface, value );
+ 
+     if (!value) return E_POINTER;
+-    if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
+-        return hr;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else if (impl->index >= impl->object->length) hr = E_BOUNDS;
++    else hr = json_pair_create( impl->object->entries + impl->index, value );
++    LeaveCriticalSection( &impl->object->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_object_iterator_get_HasCurrent( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, boolean *value )
++{
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else *value = impl->index < impl->object->length;
++    LeaveCriticalSection( &impl->object->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_object_iterator_MoveNext( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, boolean *value )
++{
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else
++    {
++        if (impl->index < impl->object->length) impl->index++;
++        *value = impl->index < impl->object->length;
++    }
++    LeaveCriticalSection( &impl->object->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_object_iterator_GetMany( IIterator_IKeyValuePair_HSTRING_IJsonValue *iface, UINT32 items_size,
++                                                    IKeyValuePair_HSTRING_IJsonValue **items, UINT32 *count )
++{
++    struct json_object_iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_IJsonValue( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, items_size %u, items %p, count %p\n", iface, items_size, items, count );
++
++    if (!count || (items_size && !items)) return E_POINTER;
++    *count = 0;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else while (SUCCEEDED(hr) && *count < items_size && impl->index < impl->object->length)
++    {
++        if (SUCCEEDED(hr = json_pair_create( impl->object->entries + impl->index, items + *count )))
++        {
++            impl->index++;
++            (*count)++;
++        }
++    }
++    LeaveCriticalSection( &impl->object->cs );
++    if (FAILED(hr))
++    {
++        while (*count) IKeyValuePair_HSTRING_IJsonValue_Release( items[--(*count)] );
++    }
++    return hr;
++}
++
++static const struct IIterator_IKeyValuePair_HSTRING_IJsonValueVtbl json_object_iterator_vtbl =
++{
++    json_object_iterator_QueryInterface,
++    json_object_iterator_AddRef,
++    json_object_iterator_Release,
++    /* IInspectable methods */
++    json_object_iterator_GetIids,
++    json_object_iterator_GetRuntimeClassName,
++    json_object_iterator_GetTrustLevel,
++    /* IIterator<IKeyValuePair<HSTRING, IJsonValue *> *> methods */
++    json_object_iterator_get_Current,
++    json_object_iterator_get_HasCurrent,
++    json_object_iterator_MoveNext,
++    json_object_iterator_GetMany,
++};
++
++static HRESULT json_object_create_iterator( struct json_object *object, LONG64 serial,
++                                            IIterator_IKeyValuePair_HSTRING_IJsonValue **out )
++{
++    struct json_object_iterator *iter;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
++    iter->IIterator_IKeyValuePair_HSTRING_IJsonValue_iface.lpVtbl = &json_object_iterator_vtbl;
++    iter->ref = 1;
++    iter->object = object;
++    iter->serial = serial;
++    IJsonObject_AddRef( &object->IJsonObject_iface );
++    *out = &iter->IIterator_IKeyValuePair_HSTRING_IJsonValue_iface;
++    return S_OK;
++}
++
++static LONG64 json_object_serial( struct json_object *impl )
++{
++    LONG64 serial;
++    EnterCriticalSection( &impl->cs );
++    serial = impl->serial;
++    LeaveCriticalSection( &impl->cs );
++    return serial;
++}
++
++/* IMapView<HSTRING, IJsonValue *> (+ IIterable): a view of the object until the object changes */
++struct json_object_view
++{
++    IMapView_HSTRING_IJsonValue IMapView_HSTRING_IJsonValue_iface;
++    IIterable_IKeyValuePair_HSTRING_IJsonValue IIterable_IKeyValuePair_HSTRING_IJsonValue_iface;
++    LONG ref;
++    struct json_object *object;
++    LONG64 serial;
++};
++
++static inline struct json_object_view *impl_from_IMapView_HSTRING_IJsonValue( IMapView_HSTRING_IJsonValue *iface )
++{
++    return CONTAINING_RECORD( iface, struct json_object_view, IMapView_HSTRING_IJsonValue_iface );
++}
++
++static HRESULT WINAPI json_object_view_QueryInterface( IMapView_HSTRING_IJsonValue *iface, REFIID iid, void **out )
++{
++    struct json_object_view *impl = impl_from_IMapView_HSTRING_IJsonValue( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMapView_HSTRING_IJsonValue ))
++        *out = &impl->IMapView_HSTRING_IJsonValue_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_IJsonValue ))
++        *out = &impl->IIterable_IKeyValuePair_HSTRING_IJsonValue_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
+ 
+-    IJsonValue_Release( internal_value );
+-    IJsonValue_get_ValueType( internal_value, &value_type );
+-    if (value_type != JsonValueType_Number) return E_ILLEGAL_METHOD_CALL;
++static ULONG WINAPI json_object_view_AddRef( IMapView_HSTRING_IJsonValue *iface )
++{
++    struct json_object_view *impl = impl_from_IMapView_HSTRING_IJsonValue( iface );
++    return InterlockedIncrement( &impl->ref );
++}
+ 
+-    return IJsonValue_GetNumber( internal_value, value );
++static ULONG WINAPI json_object_view_Release( IMapView_HSTRING_IJsonValue *iface )
++{
++    struct json_object_view *impl = impl_from_IMapView_HSTRING_IJsonValue( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        IJsonObject_Release( &impl->object->IJsonObject_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI json_object_view_GetIids( IMapView_HSTRING_IJsonValue *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_object_view_GetRuntimeClassName( IMapView_HSTRING_IJsonValue *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI json_object_view_GetTrustLevel( IMapView_HSTRING_IJsonValue *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI json_object_GetNamedBoolean( IJsonObject *iface, HSTRING name, boolean *value )
++static HRESULT WINAPI json_object_view_Lookup( IMapView_HSTRING_IJsonValue *iface, HSTRING key, IJsonValue **value )
+ {
+-    IJsonValue *internal_value;
+-    JsonValueType value_type;
++    struct json_object_view *impl = impl_from_IMapView_HSTRING_IJsonValue( iface );
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
++    TRACE( "iface %p, key %s, value %p\n", iface, debugstr_hstring( key ), value );
+ 
+     if (!value) return E_POINTER;
+-    if (FAILED(hr = IJsonObject_GetNamedValue( iface, name, &internal_value )))
+-        return hr;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else hr = json_object_lookup( impl->object, key, value );
++    LeaveCriticalSection( &impl->object->cs );
++    return hr;
++}
+ 
+-    IJsonValue_Release( internal_value );
+-    IJsonValue_get_ValueType( internal_value, &value_type );
+-    if (value_type != JsonValueType_Boolean) return E_ILLEGAL_METHOD_CALL;
++static HRESULT WINAPI json_object_view_get_Size( IMapView_HSTRING_IJsonValue *iface, UINT32 *size )
++{
++    struct json_object_view *impl = impl_from_IMapView_HSTRING_IJsonValue( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, size %p\n", iface, size );
+ 
+-    return IJsonValue_GetBoolean( internal_value, value );
++    if (!size) return E_POINTER;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else *size = impl->object->length;
++    LeaveCriticalSection( &impl->object->cs );
++    return hr;
+ }
+ 
+-static const struct IJsonObjectVtbl json_object_vtbl =
++static HRESULT WINAPI json_object_view_HasKey( IMapView_HSTRING_IJsonValue *iface, HSTRING key, boolean *found )
+ {
+-    json_object_QueryInterface,
+-    json_object_AddRef,
+-    json_object_Release,
++    struct json_object_view *impl = impl_from_IMapView_HSTRING_IJsonValue( iface );
++    HRESULT hr = S_OK;
++    BOOL exists;
++
++    TRACE( "iface %p, key %s, found %p\n", iface, debugstr_hstring( key ), found );
++
++    if (!found) return E_POINTER;
++    EnterCriticalSection( &impl->object->cs );
++    if (impl->serial != impl->object->serial) hr = E_CHANGED_STATE;
++    else
++    {
++        json_object_lower_bound( impl->object, key, &exists );
++        *found = exists;
++    }
++    LeaveCriticalSection( &impl->object->cs );
++    return hr;
++}
++
++static HRESULT WINAPI json_object_view_Split( IMapView_HSTRING_IJsonValue *iface, IMapView_HSTRING_IJsonValue **first,
++                                              IMapView_HSTRING_IJsonValue **second )
++{
++    TRACE( "iface %p, first %p, second %p\n", iface, first, second );
++
++    /* a valid split is no split: both halves empty (IMapView::Split leaves both NULL for a small map) */
++    if (!first || !second) return E_POINTER;
++    *first = *second = NULL;
++    return S_OK;
++}
++
++static const struct IMapView_HSTRING_IJsonValueVtbl json_object_view_vtbl =
++{
++    json_object_view_QueryInterface,
++    json_object_view_AddRef,
++    json_object_view_Release,
+     /* IInspectable methods */
+-    json_object_GetIids,
+-    json_object_GetRuntimeClassName,
+-    json_object_GetTrustLevel,
+-    /* IJsonObject methods */
+-    json_object_GetNamedValue,
+-    json_object_SetNamedValue,
+-    json_object_GetNamedObject,
+-    json_object_GetNamedArray,
+-    json_object_GetNamedString,
+-    json_object_GetNamedNumber,
+-    json_object_GetNamedBoolean,
++    json_object_view_GetIids,
++    json_object_view_GetRuntimeClassName,
++    json_object_view_GetTrustLevel,
++    /* IMapView<HSTRING, IJsonValue *> methods */
++    json_object_view_Lookup,
++    json_object_view_get_Size,
++    json_object_view_HasKey,
++    json_object_view_Split,
++};
++
++DEFINE_IINSPECTABLE_( json_object_view_iterable, IIterable_IKeyValuePair_HSTRING_IJsonValue, struct json_object_view,
++                      impl_from_view_IIterable_IKeyValuePair_HSTRING_IJsonValue,
++                      IIterable_IKeyValuePair_HSTRING_IJsonValue_iface, &impl->IMapView_HSTRING_IJsonValue_iface )
++
++static HRESULT WINAPI json_object_view_iterable_First( IIterable_IKeyValuePair_HSTRING_IJsonValue *iface,
++                                                       IIterator_IKeyValuePair_HSTRING_IJsonValue **value )
++{
++    struct json_object_view *impl = impl_from_view_IIterable_IKeyValuePair_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    return json_object_create_iterator( impl->object, impl->serial, value );
++}
++
++static const struct IIterable_IKeyValuePair_HSTRING_IJsonValueVtbl json_object_view_iterable_vtbl =
++{
++    json_object_view_iterable_QueryInterface,
++    json_object_view_iterable_AddRef,
++    json_object_view_iterable_Release,
++    /* IInspectable methods */
++    json_object_view_iterable_GetIids,
++    json_object_view_iterable_GetRuntimeClassName,
++    json_object_view_iterable_GetTrustLevel,
++    /* IIterable<IKeyValuePair<HSTRING, IJsonValue *> *> methods */
++    json_object_view_iterable_First,
++};
++
++/* IMap<HSTRING, IJsonValue *> on JsonObject */
++DEFINE_IINSPECTABLE( json_object_map, IMap_HSTRING_IJsonValue, struct json_object, IJsonObject_iface )
++
++static HRESULT WINAPI json_object_map_Lookup( IMap_HSTRING_IJsonValue *iface, HSTRING key, IJsonValue **value )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, key %s, value %p\n", iface, debugstr_hstring( key ), value );
++    if (!value) return E_POINTER;
++    return json_object_lookup( impl, key, value );
++}
++
++static HRESULT WINAPI json_object_map_get_Size( IMap_HSTRING_IJsonValue *iface, UINT32 *size )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, size %p\n", iface, size );
++    if (!size) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *size = impl->length;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI json_object_map_HasKey( IMap_HSTRING_IJsonValue *iface, HSTRING key, boolean *found )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    BOOL exists;
++
++    TRACE( "iface %p, key %s, found %p\n", iface, debugstr_hstring( key ), found );
++
++    if (!found) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    json_object_lower_bound( impl, key, &exists );
++    LeaveCriticalSection( &impl->cs );
++    *found = exists;
++    return S_OK;
++}
++
++static HRESULT WINAPI json_object_map_GetView( IMap_HSTRING_IJsonValue *iface, IMapView_HSTRING_IJsonValue **value )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    struct json_object_view *view;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(view = calloc( 1, sizeof(*view) ))) return E_OUTOFMEMORY;
++    view->IMapView_HSTRING_IJsonValue_iface.lpVtbl = &json_object_view_vtbl;
++    view->IIterable_IKeyValuePair_HSTRING_IJsonValue_iface.lpVtbl = &json_object_view_iterable_vtbl;
++    view->ref = 1;
++    view->object = impl;
++    view->serial = json_object_serial( impl );
++    IJsonObject_AddRef( &impl->IJsonObject_iface );
++    *value = &view->IMapView_HSTRING_IJsonValue_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI json_object_map_Insert( IMap_HSTRING_IJsonValue *iface, HSTRING key, IJsonValue *value, boolean *replaced )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, key %s, value %p, replaced %p\n", iface, debugstr_hstring( key ), value, replaced );
++    if (!replaced) return E_POINTER;
++    return json_object_insert( impl, key, value, replaced );
++}
++
++static HRESULT WINAPI json_object_map_Remove( IMap_HSTRING_IJsonValue *iface, HSTRING key )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    struct json_object_entry old = {0};
++    HRESULT hr = S_OK;
++    UINT32 i;
++    BOOL found;
++
++    TRACE( "iface %p, key %s\n", iface, debugstr_hstring( key ) );
++
++    EnterCriticalSection( &impl->cs );
++    i = json_object_lower_bound( impl, key, &found );
++    if (!found) hr = E_BOUNDS;
++    else
++    {
++        old = impl->entries[i];
++        memmove( impl->entries + i, impl->entries + i + 1, (impl->length - i - 1) * sizeof(*impl->entries) );
++        impl->length--;
++        impl->serial++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old.value)
++    {
++        WindowsDeleteString( old.key );
++        IJsonValue_Release( old.value );
++    }
++    return hr;
++}
++
++static HRESULT WINAPI json_object_map_Clear( IMap_HSTRING_IJsonValue *iface )
++{
++    struct json_object *impl = impl_from_IMap_HSTRING_IJsonValue( iface );
++    struct json_object_entry *entries;
++    UINT32 length;
++
++    TRACE( "iface %p\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    entries = impl->entries;
++    length = impl->length;
++    impl->entries = NULL;
++    impl->capacity = impl->length = 0;
++    impl->serial++;
++    LeaveCriticalSection( &impl->cs );
++
++    while (length--)
++    {
++        WindowsDeleteString( entries[length].key );
++        IJsonValue_Release( entries[length].value );
++    }
++    free( entries );
++    return S_OK;
++}
++
++static const struct IMap_HSTRING_IJsonValueVtbl json_object_map_vtbl =
++{
++    json_object_map_QueryInterface,
++    json_object_map_AddRef,
++    json_object_map_Release,
++    /* IInspectable methods */
++    json_object_map_GetIids,
++    json_object_map_GetRuntimeClassName,
++    json_object_map_GetTrustLevel,
++    /* IMap<HSTRING, IJsonValue *> methods */
++    json_object_map_Lookup,
++    json_object_map_get_Size,
++    json_object_map_HasKey,
++    json_object_map_GetView,
++    json_object_map_Insert,
++    json_object_map_Remove,
++    json_object_map_Clear,
++};
++
++/* IIterable<IKeyValuePair<HSTRING, IJsonValue *> *> on JsonObject */
++DEFINE_IINSPECTABLE( json_object_iterable, IIterable_IKeyValuePair_HSTRING_IJsonValue, struct json_object, IJsonObject_iface )
++
++static HRESULT WINAPI json_object_iterable_First( IIterable_IKeyValuePair_HSTRING_IJsonValue *iface,
++                                                  IIterator_IKeyValuePair_HSTRING_IJsonValue **value )
++{
++    struct json_object *impl = impl_from_IIterable_IKeyValuePair_HSTRING_IJsonValue( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    return json_object_create_iterator( impl, json_object_serial( impl ), value );
++}
++
++static const struct IIterable_IKeyValuePair_HSTRING_IJsonValueVtbl json_object_iterable_vtbl =
++{
++    json_object_iterable_QueryInterface,
++    json_object_iterable_AddRef,
++    json_object_iterable_Release,
++    /* IInspectable methods */
++    json_object_iterable_GetIids,
++    json_object_iterable_GetRuntimeClassName,
++    json_object_iterable_GetTrustLevel,
++    /* IIterable<IKeyValuePair<HSTRING, IJsonValue *> *> methods */
++    json_object_iterable_First,
+ };
+ 
+ struct json_object_statics
+@@ -313,11 +1114,7 @@
+ 
+ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+ {
+-    IPropertySet *property_set;
+-    HSTRING property_set_class;
+     struct json_object *impl;
+-    HSTRING_HEADER header;
+-    HRESULT hr;
+ 
+     TRACE( "iface %p, instance %p.\n", iface, instance );
+ 
+@@ -325,22 +1122,15 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IJsonObject_iface.lpVtbl = &json_object_vtbl;
++    impl->IJsonValue_iface.lpVtbl = &json_object_value_vtbl;
++    impl->IMap_HSTRING_IJsonValue_iface.lpVtbl = &json_object_map_vtbl;
++    impl->IIterable_IKeyValuePair_HSTRING_IJsonValue_iface.lpVtbl = &json_object_iterable_vtbl;
++    impl->IStringable_iface.lpVtbl = &json_object_stringable_vtbl;
+     impl->ref = 1;
+-
+-    WindowsCreateStringReference( RuntimeClass_Windows_Foundation_Collections_PropertySet, wcslen( RuntimeClass_Windows_Foundation_Collections_PropertySet ),
+-                                  &header, &property_set_class );
+-    if (FAILED(hr = RoActivateInstance( property_set_class, (IInspectable **)&property_set ))) goto failed;
+-
+-    hr = IPropertySet_QueryInterface( property_set, &IID_IMap_HSTRING_IInspectable, (void **)&impl->members );
+-    IPropertySet_Release( property_set );
+-    if (FAILED(hr)) goto failed;
++    InitializeCriticalSection( &impl->cs );
+ 
+     *instance = (IInspectable *)&impl->IJsonObject_iface;
+     return S_OK;
+-
+-failed:
+-    free( impl );
+-    return hr;
+ }
+ 
+ static const struct IActivationFactoryVtbl factory_vtbl =
+--- a/dlls/windows.web/json_value.c
++++ b/dlls/windows.web/json_value.c
+@@ -23,6 +23,155 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(web);
+ 
++/* NEUTRON_JSON_COLLECTIONS=0: JsonArray answers only IJsonArray, JsonObject only IJsonObject + IMap<HSTRING, IJsonValue>,
++ * Stringify / TryParse / IStringable / GetRuntimeClassName are not implemented again (= 11.10-265). */
++BOOL json_collections_enabled(void)
++{
++    static LONG enabled = -1;
++    LONG value;
++
++    if ((value = ReadNoFence( &enabled )) == -1)
++    {
++        WCHAR buf[8];
++        value = !(GetEnvironmentVariableW( L"NEUTRON_JSON_COLLECTIONS", buf, ARRAY_SIZE(buf) ) && buf[0] == '0');
++        if (!value) ERR( "NEUTRON_JSON_COLLECTIONS=0: JSON collection interfaces, Stringify and TryParse disabled\n" );
++        InterlockedExchange( &enabled, value );
++    }
++    return value;
++}
++
++HRESULT json_strbuf_append( struct json_strbuf *buf, const WCHAR *str, UINT32 len )
++{
++    if (buf->len + len + 1 > buf->capacity)
++    {
++        UINT32 capacity = max( 64, buf->capacity * 2 );
++        WCHAR *data;
++
++        if (capacity < buf->len + len + 1) capacity = buf->len + len + 1;
++        if (!(data = realloc( buf->data, capacity * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        buf->data = data;
++        buf->capacity = capacity;
++    }
++    memcpy( buf->data + buf->len, str, len * sizeof(WCHAR) );
++    buf->len += len;
++    return S_OK;
++}
++
++/* a JSON string literal (RFC 8259): '"' and '\' escaped, control characters as \b \f \n \r \t or \u00XX */
++HRESULT json_strbuf_append_string( struct json_strbuf *buf, HSTRING str )
++{
++    static const WCHAR hex[] = L"0123456789abcdef";
++    UINT32 len, start = 0;
++    const WCHAR *raw = WindowsGetStringRawBuffer( str, &len );
++    HRESULT hr = json_strbuf_append( buf, L"\"", 1 );
++
++    for (UINT32 i = 0; SUCCEEDED(hr) && i < len; i++)
++    {
++        WCHAR esc[6] = {'\\', 0};
++        UINT32 esc_len = 2;
++
++        switch (raw[i])
++        {
++        case '"': esc[1] = '"'; break;
++        case '\\': esc[1] = '\\'; break;
++        case '\b': esc[1] = 'b'; break;
++        case '\f': esc[1] = 'f'; break;
++        case '\n': esc[1] = 'n'; break;
++        case '\r': esc[1] = 'r'; break;
++        case '\t': esc[1] = 't'; break;
++        default:
++            if (raw[i] >= 0x20) continue;
++            esc[1] = 'u'; esc[2] = '0'; esc[3] = '0'; esc[4] = hex[raw[i] >> 4]; esc[5] = hex[raw[i] & 0xf];
++            esc_len = 6;
++            break;
++        }
++        if (SUCCEEDED(hr = json_strbuf_append( buf, raw + start, i - start ))) hr = json_strbuf_append( buf, esc, esc_len );
++        start = i + 1;
++    }
++    if (SUCCEEDED(hr)) hr = json_strbuf_append( buf, raw + start, len - start );
++    if (SUCCEEDED(hr)) hr = json_strbuf_append( buf, L"\"", 1 );
++    return hr;
++}
++
++/* the shortest decimal form that reads back as the same double ("0.1", "3", "1e+21") */
++static HRESULT json_strbuf_append_number( struct json_strbuf *buf, double number )
++{
++    WCHAR tmp[64], *exp;
++    int len = 0;
++
++    if (number != number || number - number != 0) return json_strbuf_append( buf, L"null", 4 ); /* NaN, +-Inf */
++    if (number == 0) return json_strbuf_append( buf, L"0", 1 );
++
++    for (int precision = 1; precision <= 17; precision++)
++    {
++        len = swprintf( tmp, ARRAY_SIZE(tmp), L"%.*g", precision, number );
++        if (len > 0 && wcstod( tmp, NULL ) == number) break;
++    }
++    if (len <= 0) return E_FAIL;
++
++    /* no leading zeros in the exponent ("1e+021" -> "1e+21"), '.' whatever the C runtime's locale */
++    if ((exp = wcschr( tmp, 'e' )) && (exp[1] == '+' || exp[1] == '-'))
++    {
++        WCHAR *digits = exp + 2, *first = digits;
++        while (*first == '0' && first[1]) first++;
++        memmove( digits, first, (wcslen( first ) + 1) * sizeof(WCHAR) );
++    }
++    for (exp = tmp; *exp; exp++) if (*exp == ',') *exp = '.';
++    return json_strbuf_append( buf, tmp, wcslen( tmp ) );
++}
++
++HRESULT json_strbuf_finish( struct json_strbuf *buf, HRESULT hr, HSTRING *out )
++{
++    if (SUCCEEDED(hr)) hr = WindowsCreateString( buf->data, buf->len, out );
++    free( buf->data );
++    memset( buf, 0, sizeof(*buf) );
++    return hr;
++}
++
++HRESULT json_stringify_value( IJsonValue *value, struct json_strbuf *buf )
++{
++    JsonValueType type;
++    HSTRING str;
++    HRESULT hr;
++
++    if (FAILED(hr = IJsonValue_get_ValueType( value, &type ))) return hr;
++    switch (type)
++    {
++    case JsonValueType_Null:
++        return json_strbuf_append( buf, L"null", 4 );
++    case JsonValueType_Boolean:
++    {
++        boolean b;
++        if (FAILED(hr = IJsonValue_GetBoolean( value, &b ))) return hr;
++        return b ? json_strbuf_append( buf, L"true", 4 ) : json_strbuf_append( buf, L"false", 5 );
++    }
++    case JsonValueType_Number:
++    {
++        DOUBLE number;
++        if (FAILED(hr = IJsonValue_GetNumber( value, &number ))) return hr;
++        return json_strbuf_append_number( buf, number );
++    }
++    case JsonValueType_String:
++        if (FAILED(hr = IJsonValue_GetString( value, &str ))) return hr;
++        hr = json_strbuf_append_string( buf, str );
++        break;
++    case JsonValueType_Array:
++    case JsonValueType_Object:
++    {
++        UINT32 len;
++        const WCHAR *raw;
++        if (FAILED(hr = IJsonValue_Stringify( value, &str ))) return hr;
++        raw = WindowsGetStringRawBuffer( str, &len );
++        hr = json_strbuf_append( buf, raw, len );
++        break;
++    }
++    default:
++        return E_UNEXPECTED;
++    }
++    WindowsDeleteString( str );
++    return hr;
++}
++
+ struct json_value_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+@@ -119,6 +268,7 @@
+ struct json_value
+ {
+     IJsonValue IJsonValue_iface;
++    IStringable IStringable_iface;
+     LONG ref;
+ 
+     JsonValueType json_value_type;
+@@ -132,6 +282,8 @@
+     };
+ };
+ 
++static const struct IStringableVtbl json_value_stringable_vtbl;
++
+ static inline struct json_value *impl_from_IJsonValue( IJsonValue *iface )
+ {
+     return CONTAINING_RECORD( iface, struct json_value, IJsonValue_iface );
+@@ -153,6 +305,13 @@
+         return S_OK;
+     }
+ 
++    if (json_collections_enabled() && IsEqualGUID( iid, &IID_IStringable ))
++    {
++        *out = &impl->IStringable_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -195,14 +354,23 @@
+ 
+ static HRESULT WINAPI json_value_GetRuntimeClassName( IJsonValue *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    static const WCHAR name[] = L"Windows.Data.Json.JsonValue";
++
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++
++    if (!json_collections_enabled()) return E_NOTIMPL;
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+ }
+ 
+ static HRESULT WINAPI json_value_GetTrustLevel( IJsonValue *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++
++    if (!json_collections_enabled()) return E_NOTIMPL;
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI json_value_get_ValueType( IJsonValue *iface, JsonValueType *value )
+@@ -219,8 +387,36 @@
+ 
+ static HRESULT WINAPI json_value_Stringify( IJsonValue *iface, HSTRING *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    struct json_value *impl = impl_from_IJsonValue( iface );
++    struct json_strbuf buf = {0};
++    IJsonValue *inner;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!json_collections_enabled())
++    {
++        FIXME( "iface %p, value %p stub!\n", iface, value );
++        return E_NOTIMPL;
++    }
++    if (!value) return E_POINTER;
++    *value = NULL;
++
++    /* a parsed array / object value wraps a JsonArray / JsonObject: it writes itself */
++    if (impl->json_value_type == JsonValueType_Array || impl->json_value_type == JsonValueType_Object)
++    {
++        if (impl->json_value_type == JsonValueType_Array)
++            hr = IJsonArray_QueryInterface( impl->array_value, &IID_IJsonValue, (void **)&inner );
++        else
++            hr = IJsonObject_QueryInterface( impl->object_value, &IID_IJsonValue, (void **)&inner );
++        if (FAILED(hr)) return hr;
++        hr = IJsonValue_Stringify( inner, value );
++        IJsonValue_Release( inner );
++        return hr;
++    }
++
++    hr = json_stringify_value( iface, &buf );
++    return json_strbuf_finish( &buf, hr, value );
+ }
+ 
+ static HRESULT WINAPI json_value_GetString( IJsonValue *iface, HSTRING *value )
+@@ -308,6 +504,27 @@
+     json_value_GetObject,
+ };
+ 
++DEFINE_IINSPECTABLE( json_value_stringable, IStringable, struct json_value, IJsonValue_iface )
++
++static HRESULT WINAPI json_value_stringable_ToString( IStringable *iface, HSTRING *value )
++{
++    struct json_value *impl = impl_from_IStringable( iface );
++    return IJsonValue_Stringify( &impl->IJsonValue_iface, value );
++}
++
++static const struct IStringableVtbl json_value_stringable_vtbl =
++{
++    json_value_stringable_QueryInterface,
++    json_value_stringable_AddRef,
++    json_value_stringable_Release,
++    /* IInspectable methods */
++    json_value_stringable_GetIids,
++    json_value_stringable_GetRuntimeClassName,
++    json_value_stringable_GetTrustLevel,
++    /* IStringable methods */
++    json_value_stringable_ToString,
++};
++
+ DEFINE_IINSPECTABLE( json_value_statics, IJsonValueStatics, struct json_value_statics, IActivationFactory_iface )
+ 
+ struct json_buffer
+@@ -477,6 +694,7 @@
+ 
+     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
+     impl->IJsonValue_iface.lpVtbl = &json_value_vtbl;
++    impl->IStringable_iface.lpVtbl = &json_value_stringable_vtbl;
+     impl->ref = 1;
+ 
+     if (json_buffer_take( json, L"null", TRUE ))
+@@ -546,7 +764,13 @@
+     json.str = WindowsGetStringRawBuffer( string, &json.len );
+ 
+     if (FAILED(hr = parse_json_value( &json, value ))) return hr;
+-    if (!json_buffer_take( &json, L"", TRUE ) || json.len) return WEB_E_INVALID_JSON_STRING;
++    if (!json_buffer_take( &json, L"", TRUE ) || json.len)
++    {
++        /* trailing text: the value parsed so far is not returned (it leaked before) */
++        IJsonValue_Release( *value );
++        *value = NULL;
++        return WEB_E_INVALID_JSON_STRING;
++    }
+     return S_OK;
+ }
+ 
+@@ -567,8 +791,17 @@
+ 
+ static HRESULT WINAPI json_value_statics_TryParse( IJsonValueStatics *iface, HSTRING input, IJsonValue **result, boolean *succeeded )
+ {
+-    FIXME( "iface %p, input %s, result %p, succeeded %p stub!\n", iface, debugstr_hstring( input ), result, succeeded );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, input %s, result %p, succeeded %p\n", iface, debugstr_hstring( input ), result, succeeded );
++
++    if (!json_collections_enabled())
++    {
++        FIXME( "iface %p, input %s, result %p, succeeded %p stub!\n", iface, debugstr_hstring( input ), result, succeeded );
++        return E_NOTIMPL;
++    }
++    if (!result || !succeeded) return E_POINTER;
++    *result = NULL;
++    *succeeded = input && SUCCEEDED(parse_json( input, result ));
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI json_value_statics_CreateBooleanValue( IJsonValueStatics *iface, boolean input, IJsonValue **value )
+@@ -581,6 +814,7 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IJsonValue_iface.lpVtbl = &json_value_vtbl;
++    impl->IStringable_iface.lpVtbl = &json_value_stringable_vtbl;
+     impl->ref = 1;
+     impl->json_value_type = JsonValueType_Boolean;
+     impl->boolean_value = input != FALSE;
+@@ -600,6 +834,7 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IJsonValue_iface.lpVtbl = &json_value_vtbl;
++    impl->IStringable_iface.lpVtbl = &json_value_stringable_vtbl;
+     impl->ref = 1;
+     impl->json_value_type = JsonValueType_Number;
+     impl->number_value = input;
+@@ -620,6 +855,7 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IJsonValue_iface.lpVtbl = &json_value_vtbl;
++    impl->IStringable_iface.lpVtbl = &json_value_stringable_vtbl;
+     impl->ref = 1;
+     impl->json_value_type = JsonValueType_String;
+     if (FAILED(hr = WindowsDuplicateString( input, &impl->string_value )))
+--- a/dlls/windows.web/private.h
++++ b/dlls/windows.web/private.h
+@@ -41,6 +41,19 @@
+ extern IActivationFactory *json_object_factory;
+ extern IActivationFactory *json_value_factory;
+ 
++struct json_strbuf
++{
++    WCHAR *data;
++    UINT32 len;
++    UINT32 capacity;
++};
++
++BOOL json_collections_enabled(void);
++HRESULT json_strbuf_append( struct json_strbuf *buf, const WCHAR *str, UINT32 len );
++HRESULT json_strbuf_append_string( struct json_strbuf *buf, HSTRING str );
++HRESULT json_strbuf_finish( struct json_strbuf *buf, HRESULT hr, HSTRING *out );
++HRESULT json_stringify_value( IJsonValue *value, struct json_strbuf *buf );
++
+ HRESULT json_array_push( IJsonArray *iface, IJsonValue *value );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
