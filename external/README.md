@@ -56,7 +56,10 @@ development. `test-vkenc.sh` tests the encoder on its own;
   `NEUTRON_VKD3D_SHARED_BUFFERS=0`). `0003` (11.10-151) keeps a command allocator alive while a
   closed command list recorded into it still exists, so a list executed after its allocator was
   released (Illustrator's Image Trace) no longer submits freed command buffers (kill switch
-  `NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR=0`).
+  `NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR=0`). `0007` accepts the compute-only minimum feature levels
+  `D3D_FEATURE_LEVEL_1_0_CORE` / `1_0_GENERIC` in D3D12CreateDevice, as Windows does on a GPU, so
+  DirectML-based features start (Photoshop's on-device Select Subject / Remove Background,
+  neutron-wine#14; kill switch `NEUTRON_VKD3D_FL_1_0_CORE=0`).
 - **nvcuda** (`patches/nvcuda/`): `cuGraphicsD3D11RegisterResource` and the D3D11/CUDA interop
   that After Effects needs to render compositions. `0002` (11.10-122) imports D3D12 heaps,
   resources and fences (and D3D11 resources and fences) through their D3DKMT objects: Premiere

@@ -1872,6 +1872,9 @@ build-external.sh: d3d11.dll marker gate += NEUTRON_DXVK_BAR_BUDGET.
 DxvkContext::clearRenderTarget defers clears; prepareSharedImages flushed deferred clears only for images in m_nonDefaultLayoutImages, and a shared image lives in GENERAL (its default layout), so its clear stayed pending past the submit; ReleaseSync saw an idle image and did not flush. Fix: every pending clear on a shared image (info().shared) is flushed at submit; ReleaseSync submits pending work first. Kill NEUTRON_D3D11_SHARED_CLEAR_FLUSH=0. Lab (11.10-236dc, probe dxc.exe n=2 per arm): 2nd D3D11 device, D3D9Ex, keyed mutex, NT handle all the clear color (kill/236: 00000000); shr9c C1 = Windows; vMix GT title = 236gs; Premiere playback + NVENC export = 236. Not covered: x86 d3d11 (dxvk-stock, same upstream code). The lab's own regression pass was incomplete (11.10-238's regression pass covers it).
 build-external.sh: d3d11.dll marker gate += NEUTRON_D3D11_SHARED_CLEAR_FLUSH.
 
+### external: vkd3d-proton `0007-neutron-compute-only-feature-levels.patch` — D3D12CreateDevice accepts D3D_FEATURE_LEVEL_1_0_CORE / 1_0_GENERIC (neutron-wine#14, reporter's words: "In Photoshop, AI selection (the on-device tools such as Select Subject / Remove Background) does nothing: you click, and nothing happens.") — lab i14 (12-19) — IN 11.10-265 (r265, LOCAL test build, unpublished)
+libs/vkd3d/vkd3d_main.c (x64 d3d12core.dll; the i386 d3d12core is the unmodified v3.0.1 build). Mechanism (SOLID, log counts + probe): Photoshop 2027's Sensei on-device engine (ONNX Runtime + DirectML EP, "Using backend - DML GPU") calls D3D12CreateDevice with MinimumFeatureLevel 1_0_CORE (0x1000); vkd3d_create_device() rejected every minimum below 11_0 with E_INVALIDARG ("Invalid feature level 0x1000"), Sensei logged "Failed to create D3D12 device" and Select Subject / Remove Background failed, on NVIDIA as well as AMD (Sensei uses DML on NVIDIA too). Windows: 1_0_CORE and 1_0_GENERIC are valid minimum levels and a GPU meets them. Fix: both pass the argument check (d3d12_device_create still compares against the device's maximum); other levels unchanged. Not changed (Windows parity, WARN only): E_NOINTERFACE for ID3D12InfoQueue on the device (debug layer only on Windows), ID3D12Heap/ID3D12Resource on pipeline states, ID3D11Texture2D on a resource. Kill switch NEUTRON_VKD3D_FL_1_0_CORE=0 (build-external.sh d3d12core marker). Lab (264 + this d3d12core, PS 2027, RTX 5070, JSX on a generated image): fix 4/4 Select Subject 238187 px (truth 237376), Remove Background mask 238187 px, 0/0 errors; kill switch 2/2 + stock 1/1: no selection, "Couldn't find background to remove.", 6+6 errors each. Credit: reported by the neutron-wine#14 reporter, Willian Zanella (willzmkv), whose PR #15 carried a 1_0_CORE-only version of the check change (no kill switch).
+
 ### external: dxvk-stock `0003-neutron-d3d9-shared-open.patch` — D3D9 opens D3D11 shared textures, keeps an opened texture's contents, refuses non-RT GetRenderTargetData sources (lab, vMix 29: every GT title input is black in Preview and Program) — lab gtshare (11-30) — IN TEST 11.10-238
 vMix opens GT's D3D11 shared texture in D3D9Ex (the documented DXGI <-> D3D9Ex sharing). DXVK's d3d9 ValidateSharedTexture accepted only the D3D9 descriptor (our d3d11 writes the D3D11 one: "Invalid size: 104 or version: 4" -> E_INVALIDARG), and an accepted open was cleared to zero by InitTexture (also blanked D3D9 -> D3D9 opens). Windows (shr9/shr9c on the owner's box): opens as A8R8G8B8 RT / usage 0 / CreateRenderTarget with the D3D11 pixels; X8R8G8B8, other size, keyed mutex -> E_INVALIDARG; opening never changes contents; GetRenderTargetData of a non-RT DEFAULT-pool source -> D3DERR_INVALIDCALL. Fix: the D3D11 descriptor accepted under exactly those rules; imported images not initialized; GetRenderTargetData source check. Kill switches NEUTRON_D3D9_SHARED_OPEN=0 (parts 1-2), NEUTRON_D3D9_RTD_SOURCE_CHECK=0 (part 3). Lab (11.10-236gs, x64 + x86 d3d9): shr9 fix n=2 identical / kill n=2 identical; vMix GT title input on Program (kill: black + the old log line). Named differences from Windows: A8B8G8R8 format support (driver caps); a cleared-only texture (fixed by dxvk 0012).
 build-external.sh: both d3d9.dll marker gates += NEUTRON_D3D9_SHARED_OPEN, NEUTRON_D3D9_RTD_SOURCE_CHECK.
@@ -2872,7 +2875,7 @@ area is reported as the output's work-area measurement (no 32 px guess on a pane
 unchanged); NEUTRON_WORKAREA_PROBED=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Numbers: see
 the lab NOTES (team/gnome1 NOTES.md "gnome4") and the 264 READY.md.
 
-### `...c82-pbpre.mypatch` (2026-12-19) — Hyprland: an owned panel that stood in for a popup while its owner was hidden is decided again when the owner is back; its stand-in configure does not resize it
+### `...c82-pbpre.mypatch` (2026-12-19) — Hyprland: an owned panel that stood in for a popup while its owner was hidden is decided again when the owner is back; its stand-in configure does not resize it — IN 11.10-265 (r265, LOCAL test build, unpublished)
 Lab team/hypr3 (Hyprland 1.0-bar pass, owner's "Yes"). Nested Hyprland 0.56.2 (175% + 100%), LogPixels 168, probe wp3.exe.
 On 264 an owner hide/show (SW_HIDE, SW_SHOW) with a shown captioned owned panel (c36 popup of the tiled owner) brought the
 panel back as an application window: c81's re-decision ran inside the owner's ShowWindow before the owner had a role, the
@@ -2883,3 +2886,41 @@ once the owner is mapped and configured again rule 2 no longer holds it, so the 
 (popup on a tile, subsurface elsewhere). Fix 2/2 (main keeps its tile, panel a 380x500 popup again) vs
 NEUTRON_PBP_REDECIDE=0 2/2 (= 264). Residual: the panel keeps its old screen place when Hyprland re-inserts the owner in
 another tile slot. Kill switch NEUTRON_PBP_REDECIDE=0. File: winewayland.drv/window.c.
+
+### `...c83-niri.mypatch` (2026-12-19) — niri: a plain configure size is the column (niri-column), MAXIMIZED is a real maximize (niri-max) — IN 11.10-265 (r265, LOCAL test build, unpublished)
+Lab team/niri1 (niri pass after Hyprland, owner's "Yes"; the 1.0 bar of 12-07). niri 26.04 nested (winit) in a lab KWin desk,
+default config, 175% (LogPixels 168), probes hp.exe + wp3.exe, natives GTK 4.24 + PySide6 6.12. (1) niri-column: niri sends a
+tiled window its column size in a configure WITHOUT a tiled state (tiled_* only with prefer-no-csd) and upstream Wine ignores
+the size of a stateless configure, so every Wine main window kept its own size in its column (800x514 where GTK/Qt fill
+616x768; Mod+F, Mod+R, set-column-width did nothing; after restore / leaving fullscreen it stayed 1280x800). On niri only
+(NIRI_SOCKET or XDG_CURRENT_DESKTOP=niri) the size of a stateless configure is applied as the window's normal size
+(resizable windows only, > 1 logical px difference, never minimized windows or c81/c82 popup-before-parent stand-ins).
+Kill switch NEUTRON_NIRI_COLUMN=0. Fix n=2 = natives on start, Mod+F, presets, max/restore, fullscreen and back, consume;
+NEUTRON_NIRI_COLUMN=0 n=2 = 264. (2) niri-max: an application SW_MAXIMIZE got niri's configure(1280x800, maximized), and
+c32's tiled-not-max check (neutron_tnm_check / neutron_tnm_reapply) demoted it because niri's learned popup area
+(1264x784) is not the output size; SW_RESTORE then sent no unset_maximized and the window stayed 1280x800. On niri the
+MAXIMIZED state stands as sent (both checks return early). Kill switch NEUTRON_NIRI_MAX=0. wp3 A/B n=2: fix maximized,
+restore -> column 616x768, 0 demotions; switch 0: 3 demotions, restore stuck 1280x800. Clipboard (i79 suite) 6/6 on niri.
+KDE/GNOME/Hyprland: both gates are off (no niri socket / desktop name). Not covered: niri's own tile position is not read
+back; a live output-scale change can leave a wrong size (gap exists either way); niri multi-monitor; Adobe runs used the
+column-only module. Files: winewayland.drv/{window.c,wayland_surface.c}.
+
+### `...c84-laa.mypatch` (2026-12-19) — WoW64 never hands out the top 64 KB; 4 GB only with the large-address-aware flag is OPT-IN (GitHub neutron-wine#16) — IN 11.10-265 (r265, LOCAL test build, unpublished)
+Lab team/i16 (owner's "Yes. Include it"; part 1 made opt-in by the owner for 265, numbers team/laa2). Reported by the
+neutron-wine#16 reporter: on a pure-WoW64 build the 32-bit Inno Setup 6.4 Ableton installer (no LAA flag) died with
+"Invalid pointer operation". (2, ON) in a 64-bit host process (new-style WoW64) wow64's zero-bits mask 0xffffffff let
+map_view search up to 0x100000000: FastMM4's top-down VirtualAlloc(0x60000) got 0xfffa0000 and its end wrapped to NULL;
+every 32-bit-range request is now capped at the reported HighestUserAddress (0xfffeffff / 0x7ffeffff). The shipped
+old-style runtime (32-bit host process) already stopped at 0xffff0000: no change there. Kill switch NEUTRON_LAA_WINDOWS=0.
+(1, OFF by default) wine-tkg's LAA patch defaults the WINE_LARGE_ADDRESS_AWARE override ON, so every 32-bit program gets
+4 GB (Windows: 2 GB, highest 0x7ffeffff, unless the exe sets IMAGE_FILE_LARGE_ADDRESS_AWARE). NEUTRON_LAA_RESPECT_PE=1
+makes the override follow the exe flag (WINE_LARGE_ADDRESS_AWARE=1 still forces 4 GB). Opt-in because: Adobe Desktop
+Service (the only no-flag 32-bit process in an Adobe session) fits in 2 GB offline (58% of the low 2 GB at its peak, laa2)
+but online use is unmeasured, and under part 1 VirtualQuery in no-flag processes reports unused low space as MEM_RESERVE
+(b04's HIGH_FREE part is LAA-only); both to be fixed before part 1 is enabled. NEUTRON_LAA_WINDOWS=0 = 264 behavior
+(RESPECT_PE ignored). Lab i16 (first version, part 1 on), probe laatest.exe with/without --large-address-aware, n=2:
+old-style no-flag exe 4 GB -> 2 GB (7FFEFFFF, 2020 MB reservable), flag exe unchanged; pure-WoW64 top-down FFFA0000 wrap ->
+ends at FFFF0000/7FFE0000; Ableton 12.4.16 (Inno 6.4.0) "Invalid pointer operation" at 004076D4 2/2 kill switch, 0/2 fix;
+Inno 5.4.3 + 6.1.0 silent installs pass on all arms. r265: default = 264 limits, RESPECT_PE=1 = i16's numbers (see 265
+READY.md). Not covered: pure-WoW64 explicit-address VirtualAlloc above HighestUserAddress still granted. Files:
+ntdll/unix/virtual.c (modules: ntdll.so x86_64 + i386).

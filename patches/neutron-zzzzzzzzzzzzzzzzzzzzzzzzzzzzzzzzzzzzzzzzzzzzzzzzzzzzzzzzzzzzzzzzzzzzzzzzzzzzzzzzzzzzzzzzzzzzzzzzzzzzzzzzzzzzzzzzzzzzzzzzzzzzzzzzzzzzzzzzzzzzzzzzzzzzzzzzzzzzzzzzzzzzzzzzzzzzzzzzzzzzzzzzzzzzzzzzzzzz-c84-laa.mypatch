@@ -1,0 +1,111 @@
+ntdll: WoW64 never hands out the top 64 KB; 4 GB only with the large-address-aware flag is opt-in (NEUTRON_LAA_RESPECT_PE=1)
+
+Reported by the neutron-wine#16 reporter: on a pure-WoW64 build of 256 the 32-bit Inno Setup 6.4 installer of
+Ableton Live (no IMAGE_FILE_LARGE_ADDRESS_AWARE in its exe) stopped at once with "Invalid pointer operation";
+WINE_LARGE_ADDRESS_AWARE=0 made it install.
+
+Mechanism (two parts):
+1. wine-tkg's LAA patch defaults __wine_needs_override_large_address_aware() to TRUE when WINE_LARGE_ADDRESS_AWARE
+   is unset, so EVERY 32-bit program gets the 4 GB space, with or without the flag in its exe.
+2. In a 64-bit host process (new-style WoW64) HighestUserAddress already reads 0xfffeffff (LAA) / 0x7ffeffff, but
+   wow64 passes its default zero-bits mask 0xffffffff for 32-bit allocations, so map_view searched up to
+   0x100000000: Delphi FastMM4's VirtualAlloc(NULL, 0x60000, MEM_TOP_DOWN|MEM_COMMIT|MEM_RESERVE) got
+   0xfffa0000, and base + size wrapped to NULL (AV at 004076D4 -> "Invalid pointer operation").
+
+Windows: a 32-bit program on 64-bit Windows has 2 GB (highest user address 0x7ffeffff) unless its exe sets
+IMAGE_FILE_LARGE_ADDRESS_AWARE (then 4 GB, highest 0xfffeffff); the top 64 KB is never user space, so a top-down
+allocation ends at or below 0xffff0000.
+
+Fix:
+- Part 2 (ON by default): in a WoW64 process every 32-bit-range request (limit below 4 GB) is capped at the reported
+  HighestUserAddress in map_view. 32-bit host processes (old-style WoW64, what Neutron ships) already stopped at
+  address_space_limit 0xffff0000: unchanged there. 64-bit processes: unchanged.
+- Part 1 (OFF by default, opt-in NEUTRON_LAA_RESPECT_PE=1): the override follows the exe flag; only
+  WINE_LARGE_ADDRESS_AWARE=1 then gives 4 GB to a program without it. Default = 11.10-264 (tkg default: every 32-bit
+  program gets 4 GB unless WINE_LARGE_ADDRESS_AWARE=0).
+Why part 1 is opt-in (lab team/laa2, Photoshop 2027 + Premiere 2025 sessions): the only 32-bit no-flag process in an
+Adobe session, Adobe Desktop Service, fits in 2 GB offline (58% of the low 2 GB in use at its peak, no memory errors),
+but signed-in/online use is unmeasured; and in a no-flag process under part 1 VirtualQuery reports unused low space
+outside Wine's reserved areas as MEM_RESERVE, because b04's HIGH_FREE part is LAA-only. Both are to be measured and
+fixed before part 1 is enabled.
+
+Lab (team/i16, 11.10-264 + the first version of this patch where part 1 was on, probe laatest.exe built with and
+without --large-address-aware, n=2 each):
+- shipped old-style runtime: no-flag exe 4 GB (max FFFEFFFF, 4063 MB reservable) -> 2 GB with part 1 (max 7FFEFFFF,
+  TotalVirtual 0x7ffe0000, 2020 MB); flag exe unchanged 4 GB; top 64 KB refused before and after.
+- pure-WoW64 (same build, i386-unix removed): top-down 0x60000 = FFFA0000, end wraps to 0 (both exes) -> ends at
+  FFFF0000 (flag) / 7FFE0000 (no flag, part 1). Ableton 12.4.16 Inno 6.4.0 installer: "Invalid pointer operation" at
+  004076D4 2/2 with NEUTRON_LAA_WINDOWS=0, 0/2 with the fix (reaches its next step, as old-style does).
+- Inno 5.4.3 (Construct Classic) and Inno 6.1.0 (VSDC) silent installs complete on every arm.
+Not covered: in a pure-WoW64 process a 32-bit VirtualAlloc at an EXPLICIT address above HighestUserAddress is
+still granted (wow64 passes no limit with a base address).
+Switches: NEUTRON_LAA_WINDOWS=0 (11.10-264 behavior: no part 2, and NEUTRON_LAA_RESPECT_PE is ignored);
+NEUTRON_LAA_RESPECT_PE=1 (part 1 on).
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2314,6 +2314,43 @@
+     return on;
+ }
+ 
++/* neutron (neutron-wine#16): NEUTRON_LAA_WINDOWS=0 -> no WoW64 cap below the top 64 KB (and no NEUTRON_LAA_RESPECT_PE),
++ * as in 11.10-264. */
++static BOOL neutron_laa_windows(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_LAA_WINDOWS" ); on = !(e && e[0] == '0'); }
++    return on;
++}
++
++/* neutron (neutron-wine#16): NEUTRON_LAA_RESPECT_PE=1 (opt-in, off by default) -> a 32-bit program gets the 4 GB space
++ * only when its exe sets IMAGE_FILE_LARGE_ADDRESS_AWARE, as on Windows. Off: the tkg default (every 32-bit program
++ * gets 4 GB unless WINE_LARGE_ADDRESS_AWARE=0), as in 11.10-264. */
++static BOOL neutron_laa_respect_pe(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv( "NEUTRON_LAA_RESPECT_PE" ); on = e && e[0] == '1' && neutron_laa_windows(); }
++    return on;
++}
++
++/* neutron (neutron-wine#16): Windows' WoW64 never hands a 32-bit program the top 64 KB of its space
++ * (MM_HIGHEST_USER_ADDRESS = 0x7ffeffff, or 0xfffeffff with IMAGE_FILE_LARGE_ADDRESS_AWARE), and HighestUserAddress
++ * already reports that. But wow64 passes its default zero-bits mask 0xffffffff for 32-bit allocations, so in a 64-bit
++ * host process a top-down VirtualAlloc could get 0xfffa0000..0xffffffff, whose end pointer wraps to NULL (Inno Setup
++ * 6.4 / Delphi FastMM4: "Invalid pointer operation"). Cap every 32-bit-range request at the reported limit.
++ * 32-bit host processes (old-style WoW64) already stop at address_space_limit = 0xffff0000: unchanged. */
++static ULONG_PTR wow_cap_limit_high( ULONG_PTR limit_high )
++{
++#ifdef _WIN64
++    if (limit_high && limit_high < limit_4g && user_space_wow_limit && is_wow64() && neutron_laa_windows())
++    {
++        ULONG_PTR top = get_wow_user_space_limit() - 1;
++        if (limit_high > top) limit_high = top;
++    }
++#endif
++    return limit_high;
++}
++
+ static void clear_native_views(void)
+ {
+     struct file_view *view, *next_view;
+@@ -2364,6 +2401,7 @@
+         return STATUS_SUCCESS;
+     }
+ 
++    limit_high = wow_cap_limit_high( limit_high );
+     if (limit_high && limit_low >= limit_high) return STATUS_INVALID_PARAMETER;
+ 
+     if (use_kernel_writewatch && vprot & VPROT_WRITEWATCH)
+@@ -5283,7 +5321,11 @@
+     {
+         const char *str = getenv( "WINE_LARGE_ADDRESS_AWARE" );
+ 
+-        needs_override = !str || atoi(str) == 1;
++        /* neutron (neutron-wine#16): with NEUTRON_LAA_RESPECT_PE=1 (opt-in), as on Windows, a 32-bit program gets
++         * the 4 GB space only when its exe sets IMAGE_FILE_LARGE_ADDRESS_AWARE (WINE_LARGE_ADDRESS_AWARE=1 still gives
++         * it to every program). Default: the tkg default (every program, unless WINE_LARGE_ADDRESS_AWARE=0). */
++        if (neutron_laa_respect_pe()) needs_override = str && atoi(str) == 1;
++        else needs_override = !str || atoi(str) == 1;
+     }
+     return needs_override;
+ }
