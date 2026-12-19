@@ -2871,3 +2871,15 @@ after an app move within its monitor (1/s, 3 per 10 s); NEUTRON_APP_MOVE_READBAC
 area is reported as the output's work-area measurement (no 32 px guess on a panel-less 2nd monitor; origin model
 unchanged); NEUTRON_WORKAREA_PROBED=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Numbers: see
 the lab NOTES (team/gnome1 NOTES.md "gnome4") and the 264 READY.md.
+
+### `...c82-pbpre.mypatch` (2026-12-19) — Hyprland: an owned panel that stood in for a popup while its owner was hidden is decided again when the owner is back; its stand-in configure does not resize it
+Lab team/hypr3 (Hyprland 1.0-bar pass, owner's "Yes"). Nested Hyprland 0.56.2 (175% + 100%), LogPixels 168, probe wp3.exe.
+On 264 an owner hide/show (SW_HIDE, SW_SHOW) with a shown captioned owned panel (c36 popup of the tiled owner) brought the
+panel back as an application window: c81's re-decision ran inside the owner's ShowWindow before the owner had a role, the
+#12 owned-offscreen-owner rule 2 then kept that stand-in toplevel; it had no parent at its first commit, so Hyprland tiled
+it (the owner's tile split in half), its tile configure resized the Win32 panel (380x500 -> 1069x649), and it stayed tiled.
+Now (off KDE): a stand-in's configure is handled as a normal (state 0) configure (Win32 rect stays the application's), and
+once the owner is mapped and configured again rule 2 no longer holds it, so the role is decided as for any owned window
+(popup on a tile, subsurface elsewhere). Fix 2/2 (main keeps its tile, panel a 380x500 popup again) vs
+NEUTRON_PBP_REDECIDE=0 2/2 (= 264). Residual: the panel keeps its old screen place when Hyprland re-inserts the owner in
+another tile slot. Kill switch NEUTRON_PBP_REDECIDE=0. File: winewayland.drv/window.c.
