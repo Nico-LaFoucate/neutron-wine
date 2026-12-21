@@ -1,0 +1,120 @@
+winewayland: no subsurface outlives its parent when a window loses its window surface; commit a live mapped parent when its subsurface goes (neutron-wine#19)
+
+Idea and first patch: Randy Northrup (RandyNorthrup), neutron-wine#19 (two of its three parts; the
+Office MSO_BORDEREFFECT_WINDOW_CLASS gate was declined as app-specific). Written here, not copied.
+
+(a) WAYLAND_WindowPosChanged(), !surface branch: neutron_detach_subsurfaces_of() before
+    wayland_surface_destroy(), as wayland_win_data_destroy() and the role change in
+    wayland_win_data_create_wayland_surface() already do. A subsurface still parented to the destroyed
+    wl_surface gets a "no parent" protocol error on its next request.
+(b) wayland_surface_clear_role(), WAYLAND_SURFACE_ROLE_SUBSURFACE: after the wl_subsurface is destroyed,
+    commit the parent wl_surface so a damage-tracking compositor repaints the uncovered area now. Only a
+    parent that is the live wl_surface of the window the subsurface was placed on, was committed before,
+    holds a role object and content, and has no client image held by a resize transaction. Never a hidden
+    or never-committed surface (mutter, C609 / session-strict).
+
+Kill switch NEUTRON_SUBSURF_TEARDOWN=0 (both parts; 266 behavior).
+
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2259,9 +2259,50 @@
+  * plain surface again. We can later assign the same role (but not a
+  * different one!) to the surface.
+  */
++/* NEUTRON subsurf-teardown (neutron-wine#19, idea and first patch by Randy Northrup (RandyNorthrup)): the parent
++ * wl_surface of a subsurface whose role is being cleared, IF committing it is safe: it is the live wl_surface of the
++ * window the subsurface was placed on, it has been committed before, and it is mapped now (holds a role object and
++ * content). wl_subsurface.destroy unmaps the child at once by the protocol, but a compositor that repaints by damage
++ * may leave the child's last pixels on the parent until the parent's next commit. A parent commit with no pending
++ * state changes nothing else. Never a hidden or never-committed parent: mutter refuses restore_toplevel on a
++ * wl_surface with ANY earlier commit (C609, session-strict), and a hidden window has no role. Never while a resize
++ * transaction holds a client image for the parent's next commit (resize-txn-client). Caller holds win_data_mutex
++ * (as for every clear_role). Kill switch NEUTRON_SUBSURF_TEARDOWN=0 (266 behavior). */
++static BOOL neutron_subsurf_teardown(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_SUBSURF_TEARDOWN", TRUE);
++    return on;
++}
++
++static struct wayland_surface *neutron_subsurf_parent_to_commit(struct wayland_surface *surface)
++{
++    struct wayland_win_data *pdata;
++    struct wayland_surface *parent;
++    BOOL mapped;
++
++    if (!surface->wl_subsurface || !surface->subsurface_parent || !surface->toplevel_hwnd) return NULL;
++    if (!neutron_subsurf_teardown()) return NULL;
++    if (!(pdata = wayland_win_data_get_nolock(surface->toplevel_hwnd)) || !(parent = pdata->wayland_surface))
++        return NULL;
++    if (parent == surface || parent->wl_surface != surface->subsurface_parent) return NULL;
++    if (!parent->neutron_wl_committed || parent->neutron_txn_client_held || parent->content_width <= 0) return NULL;
++    switch (parent->role)
++    {
++    case WAYLAND_SURFACE_ROLE_TOPLEVEL:   mapped = parent->xdg_toplevel != NULL; break;
++    case WAYLAND_SURFACE_ROLE_POPUP:      mapped = parent->xdg_popup != NULL; break;
++    case WAYLAND_SURFACE_ROLE_SUBSURFACE: mapped = parent->wl_subsurface != NULL; break;
++    case WAYLAND_SURFACE_ROLE_LAYER:      mapped = parent->layer_surface != NULL; break;
++    default:                              mapped = FALSE; break;
++    }
++    return mapped ? parent : NULL;
++}
++
+ void wayland_surface_clear_role(struct wayland_surface *surface)
+ {
+     TRACE("surface=%p\n", surface);
++    struct wayland_surface *neutron_parent_commit = NULL;   /* NEUTRON subsurf-teardown */
++
+     neutron_zorder_changed();   /* NEUTRON zgen: the owned-subsurface set may change */
+     surface->neutron_sub_off_valid = FALSE;   /* NEUTRON owned-rebuild: per role */
+ 
+@@ -2361,6 +2402,7 @@
+         break;
+ 
+     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
++        neutron_parent_commit = neutron_subsurf_parent_to_commit(surface);   /* NEUTRON subsurf-teardown */
+         if (surface->wl_subsurface)
+         {
+             wl_subsurface_destroy(surface->wl_subsurface);
+@@ -2410,6 +2452,12 @@
+     surface->buffer_width = 0;
+     surface->buffer_height = 0;
+ 
++    if (neutron_parent_commit)   /* NEUTRON subsurf-teardown: show the uncovered parent area now */
++    {
++        TRACE("hwnd=%p commits parent hwnd=%p after its subsurface went\n", surface->hwnd, neutron_parent_commit->hwnd);
++        neutron_surface_commit(neutron_parent_commit);
++    }
++
+     wl_display_flush(process_wayland.wl_display);
+ }
+ 
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -234,6 +234,14 @@
+  * re-creates a client subsurface on the toplevel's current wl_surface. Caller holds
+  * win_data_mutex; this makes no user-lock calls.
+  */
++/* NEUTRON subsurf-teardown kill switch (window.c side; wayland_surface.c reads the same variable) */
++static BOOL neutron_subsurf_teardown_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_SUBSURF_TEARDOWN", TRUE);
++    return on;
++}
++
+ static void neutron_detach_subsurfaces_of(struct wl_surface *parent, HWND self)
+ {
+     struct wayland_win_data *d;
+@@ -2981,6 +2989,11 @@
+ 
+         if (data->wayland_surface)
+         {
++            /* NEUTRON subsurf-teardown (neutron-wine#19, Randy Northrup (RandyNorthrup)): as in wayland_win_data_destroy
++             * and the role change in wayland_win_data_create_wayland_surface, no subsurface may outlive its parent
++             * wl_surface (the next request on it is a "no parent" protocol error). Kill switch NEUTRON_SUBSURF_TEARDOWN=0. */
++            if (neutron_subsurf_teardown_on())
++                neutron_detach_subsurfaces_of(data->wayland_surface->wl_surface, data->hwnd);
+             neutron_detach_popups_of(data->wayland_surface, 0);   /* NEUTRON popup-before-parent */
+             wayland_surface_destroy(data->wayland_surface);
+             data->wayland_surface = NULL;

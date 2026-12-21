@@ -1,0 +1,177 @@
+From: Neutron lab (ocl82) 2026-12-20
+Subject: [PATCH] opencl: list only platforms that have a device, as Windows' OpenCL loader does (cl-hide-empty-platforms)
+
+What the reporter saw (GitHub Neutron#82, Premiere Pro 2026, NVIDIA Quadro RTX 3000 + Intel UHD 630, runtime 262):
+"Sapphire doesn't work, it shows up blank effect with nothing there, and in playback it's just red". While looking for
+the cause, Premiere's own log under Neutron says "GPUFoundation/OpenCL: Querying devices failed" on an NVIDIA machine.
+
+Mechanism (lab, Premiere 26.5.2, RTX 5070, runtime 266, +opencl): the host has two OpenCL platforms, NVIDIA's and
+Mesa's Rusticl. Rusticl has zero devices unless RUSTICL_ENABLE names a driver, but its ICD is installed with
+opencl-mesa, so ocl-icd lists it. Premiere asks every platform for its GPUs; Rusticl answers CL_DEVICE_NOT_FOUND and
+Premiere logs the whole query as failed. With only NVIDIA's ICD visible (one platform), the line is gone and the calls
+on the NVIDIA device are the same.
+
+Windows: OpenCL.dll (the Khronos ICD loader) loads a vendor ICD only for a display adapter that is present (the
+display driver registers OpenCLDriverName under its adapter's key), so every platform an application sees has a
+device. This patch leaves platforms without a device of any type (ALL, then CUSTOM) out of clGetPlatformIDs; with none
+left it returns CL_PLATFORM_NOT_FOUND_KHR, the loader's answer without any ICD. Our own presentation helpers (AMD and
+Intel over Rusticl) query the host directly and are unchanged; a Rusticl platform that has devices is still listed.
+
+Also: an extension list with no supported entry (Rusticl's platform lists only cl_khr_icd, which is filtered) reported
+size 0 and then wrote the NUL past a buffer of that size; it now reports 1, as a Windows ICD does (under the existing
+NEUTRON_CL_EXACT_EXT_SIZE switch).
+
+Not covered: Premiere renders through CUDA on NVIDIA either way (it never creates an OpenCL context there, with or
+without this patch), so this changes Premiere's log and the platform list other apps see, not Premiere's renderer.
+Not shown to fix Sapphire.
+
+Kill switch: NEUTRON_CL_HIDE_EMPTY_PLATFORMS=0 lists every host platform again.
+
+--- a/dlls/opencl/make_opencl
++++ b/dlls/opencl/make_opencl
+@@ -338,6 +338,9 @@
+             "clGetDeviceInfo" => 1,
+             "clGetPlatformInfo" => 1,
+ 
++            # NEUTRON (GitHub Neutron#82): platforms without a device are not listed, as on Windows
++            "clGetPlatformIDs" => 1,
++
+             # needs function pointer conversion
+             "clGetExtensionFunctionAddress" => 1,
+             "clGetExtensionFunctionAddressForPlatform" => 1,
+--- a/dlls/opencl/pe_thunks.c
++++ b/dlls/opencl/pe_thunks.c
+@@ -541,16 +541,6 @@
+     return __retval;
+ }
+ 
+-cl_int WINAPI clGetPlatformIDs( cl_uint num_entries, cl_platform_id* platforms, cl_uint* num_platforms )
+-{
+-    cl_int __retval;
+-    struct clGetPlatformIDs_params params = { num_entries, platforms, num_platforms };
+-    TRACE( "(%u, %p, %p)\n", num_entries, platforms, num_platforms );
+-    __retval = OPENCL_CALL( clGetPlatformIDs, &params );
+-    TRACE( "returning %d\n", __retval );
+-    return __retval;
+-}
+-
+ cl_int WINAPI clGetProgramBuildInfo( cl_program program, cl_device_id device, cl_program_build_info param_name, size_t param_value_size, void* param_value, size_t* param_value_size_ret )
+ {
+     cl_int __retval;
+--- a/dlls/opencl/pe_wrappers.c
++++ b/dlls/opencl/pe_wrappers.c
+@@ -83,6 +83,10 @@
+     }
+     if (d3d11 & D3D_SHARING_D3D11) win_size += sizeof(d3d11_sharing);
+     if (d3d11 & D3D_SHARING_D3D10) win_size += sizeof(d3d10_sharing);
++    /* NEUTRON (GitHub Neutron#82): no supported extension is "", one byte for its NUL, as a Windows ICD reports it.
++     * Rusticl's platform lists only cl_khr_icd, which is filtered out: size 0 was reported, and the NUL was then
++     * written past a buffer of that size. NEUTRON_CL_EXACT_EXT_SIZE=0 restores the old count. */
++    if (!win_size && exact_ext_size()) win_size = 1;
+ 
+     if (ret_size) *ret_size = win_size;
+     if (!win_exts) return CL_SUCCESS;
+@@ -596,6 +600,103 @@
+     return FALSE;
+ }
+ 
++/* NEUTRON (GitHub Neutron#82, Premiere Pro 2026 on NVIDIA: its log says "GPUFoundation/OpenCL: Querying devices
++ * failed"): Windows' OpenCL loader (OpenCL.dll) loads a vendor's ICD only for a display adapter that is present -- the
++ * display driver registers it under that adapter's registry key -- so every platform an application sees has a
++ * device. On Linux every installed ICD is listed, even when its driver has nothing to drive: Mesa's Rusticl without
++ * RUSTICL_ENABLE is a platform with zero devices on any machine with opencl-mesa installed. Premiere asks each
++ * platform for its GPUs, gets CL_DEVICE_NOT_FOUND from that one and logs the query as failed; an NVIDIA-only Windows
++ * PC lists the NVIDIA platform alone. Platforms without a device of any type are left out here, as Windows' loader
++ * never lists them; with none left the result is CL_PLATFORM_NOT_FOUND_KHR, the loader's answer without an ICD.
++ * NEUTRON_CL_HIDE_EMPTY_PLATFORMS=0 lists every host platform again. */
++#define NEUTRON_CL_PLATFORM_NOT_FOUND_KHR -1001
++
++static BOOL hide_empty_platforms(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_CL_HIDE_EMPTY_PLATFORMS" );
++
++        enabled = !(env && env[0] == '0');
++        if (!enabled) WARN( "NEUTRON_CL_HIDE_EMPTY_PLATFORMS=0: platforms without devices are listed\n" );
++    }
++    return enabled;
++}
++
++static BOOL platform_has_devices( cl_platform_id platform )
++{
++    /* CL_DEVICE_TYPE_ALL does not include custom devices */
++    static const cl_device_type types[] = { CL_DEVICE_TYPE_ALL, CL_DEVICE_TYPE_CUSTOM };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(types); ++i)
++    {
++        cl_uint count = 0;
++        struct clGetDeviceIDs_params params = { platform, types[i], 0, NULL, &count };
++
++        if (OPENCL_CALL( clGetDeviceIDs, &params ) == CL_SUCCESS && count) return TRUE;
++    }
++    return FALSE;
++}
++
++cl_int WINAPI clGetPlatformIDs( cl_uint num_entries, cl_platform_id *platforms, cl_uint *num_platforms )
++{
++    struct clGetPlatformIDs_params params = { num_entries, platforms, num_platforms };
++    cl_uint host_count = 0, count = 0, i;
++    cl_platform_id *host;
++    cl_int ret;
++
++    TRACE( "(%u, %p, %p)\n", num_entries, platforms, num_platforms );
++
++    /* invalid arguments: the host's answer */
++    if (!hide_empty_platforms() || (!num_entries && platforms) || (!platforms && !num_platforms))
++    {
++        ret = OPENCL_CALL( clGetPlatformIDs, &params );
++        TRACE( "returning %d\n", ret );
++        return ret;
++    }
++
++    params.num_entries = 0;
++    params.platforms = NULL;
++    params.num_platforms = &host_count;
++    if ((ret = OPENCL_CALL( clGetPlatformIDs, &params )) != CL_SUCCESS || !host_count)
++    {
++        if (num_platforms) *num_platforms = 0;
++        TRACE( "returning %d, no host platform\n", ret );
++        return ret;
++    }
++    if (!(host = malloc( host_count * sizeof(*host) ))) return CL_OUT_OF_HOST_MEMORY;
++    params.num_entries = host_count;
++    params.platforms = host;
++    params.num_platforms = NULL;
++    if ((ret = OPENCL_CALL( clGetPlatformIDs, &params )) != CL_SUCCESS)
++    {
++        free( host );
++        TRACE( "returning %d\n", ret );
++        return ret;
++    }
++
++    for (i = 0; i < host_count; ++i)
++    {
++        if (!platform_has_devices( host[i] ))
++        {
++            TRACE( "host platform %p has no device: not listed, as on Windows\n", host[i] );
++            continue;
++        }
++        if (platforms && count < num_entries) platforms[count] = host[i];
++        ++count;
++    }
++    free( host );
++
++    if (num_platforms) *num_platforms = count;
++    if (!count) ret = NEUTRON_CL_PLATFORM_NOT_FOUND_KHR;
++    TRACE( "returning %d, %u of %u host platforms\n", ret, count, host_count );
++    return ret;
++}
++
++
+ cl_int WINAPI clGetPlatformInfo( cl_platform_id platform, cl_platform_info name,
+                                  SIZE_T size, void *value, size_t *ret_size )
+ {
