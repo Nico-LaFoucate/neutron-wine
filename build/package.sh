@@ -298,6 +298,9 @@ for f in selawk.ttf selawkb.ttf selawkl.ttf selawksb.ttf selawksl.ttf; do
 done
 cp "$REPO/build/licenses/selawik/LICENSE.txt" "$TREE/licenses/selawik/LICENSE.txt" \
     || { echo "error: build/licenses/selawik/LICENSE.txt missing" >&2; exit 7; }
+FFMPEG_VERSION="$(. "$REPO/external/wmenc/ffmpeg.conf" && echo "$FFMPEG_VERSION")"
+[ -f "$TREE/licenses/ffmpeg/COPYING.LGPLv2.1" ] \
+    || { echo "error: licenses/ffmpeg/COPYING.LGPLv2.1 missing (external/wmenc)" >&2; exit 7; }
 cat > "$TREE/licenses/README" <<LICENSES
 neutron-wine $VERSION bundles the following components.
 
@@ -315,6 +318,8 @@ ucrtbase shim     LGPL-2.1-or-later   part of neutron-wine (external/ucrtshim)
 amfrt64           LGPL-2.1-or-later   part of neutron-wine (external/amfrt64), licenses/amfrt64/
 libmfx64-gen      LGPL-2.1-or-later   part of neutron-wine (external/libmfx64-gen), licenses/libmfx64-gen/
                                       (built against Intel's oneVPL API headers, MIT; no Intel code included)
+libneutron-wmenc  LGPL-2.1-or-later   part of neutron-wine (external/wmenc) + FFmpeg $FFMPEG_VERSION's wmv1, wmv2 and
+                                      wmav2 encoders (LGPL-2.1-or-later), licenses/ffmpeg/
 Selawik 1.01      SIL OFL 1.1         licenses/selawik/       (share/wine/fonts/selawk*.ttf)
 Exact upstream commits, and which of these carry Neutron patches: share/neutron/natives.json.
 The complete source of this release is attached to it as $NAME-source.tar.xz.
@@ -332,6 +337,7 @@ Recipe commit: $SRC_COMMIT
 Wine base:     $WINE_BASE
 wine-tkg:      https://github.com/Frogging-Family/wine-tkg-git @ $TKG_COMMIT
 External:      $(awk '!/^#/ && NF { printf "%s%s @ %s%s", sep, $2, $3, ($4 == "-" ? "" : " + external/patches/" $4); sep = "\n               " }' "$REPO/external/sources.conf")
+               $(. "$REPO/external/wmenc/ffmpeg.conf" && echo "$FFMPEG_URL (sha256 $FFMPEG_SHA256)")
 Full source:   $NAME-source.tar.xz (attached to the release)
 Rebuild:       see RELEASING.md in the source repository.
 SOURCEFILE

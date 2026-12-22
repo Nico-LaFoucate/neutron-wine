@@ -2982,3 +2982,96 @@ holds a client image for its next commit. Never a hidden or never-committed wl_s
 session-strict: mutter refuses restore_toplevel on a wl_surface with any earlier commit). Kill switch
 NEUTRON_SUBSURF_TEARDOWN=0 (both parts). Lab r267: results team/r267/NOTES.md. Files: winewayland.drv window.c,
 wayland_surface.c (module winewayland.so x86_64 + i386).
+
+### `...c87-wmen.mypatch` (2026-12-21) — wmvcore, qasf: Windows Media Video 7, 8 and Windows Media Audio 9.2 encoding; the WM ASF Writer filter — IN 11.10-268 (r268, LOCAL test build)
+On top of the writer patches of 236 (227a93 and the one after it). Encoders: external/wmenc (libneutron-wmenc.so, x86_64 + i386;
+FFmpeg 8.0.1 wmv1/wmv2/wmav2, LGPL, static, hidden symbols), loaded by full path next to wmvcore.so, never the host's FFmpeg.
+IWMCodecInfo3 lists the encoders that open; LoadProfileByData reads profile XML; IWMStreamConfig2/3, IWMVideoMediaProps,
+WMCreateWriterFileSink, SetOutputFilename, input formats/properties, simple index. Any other codec in a profile fails in
+BeginWriting with NS_E_VIDEO/AUDIO_CODEC_NOT_INSTALLED; nothing is substituted or relabeled. qasf: CLSID_WMAsfWriter.
+Lessons: nAvgBytesPerSec of the audio stream must be the encoder's exact bit rate / 8 (decoders choose tables from it; the
+rate of the rounded packets broke 3 of 43 formats); vMix feeds 48 kHz into the 44.1 kHz format it picks, so the writer resamples.
+Vegas Pro also needs header attributes on the writer (IWMHeaderInfo3: headerinfo.c; Wine's todo tests for it pass now) and
+WMCreateIndexer (indexer.c; the spec stub ended the program): it reports success for a file that has its time index and logs a
+FIXME when an index by frame numbers was asked for, which is not written.
+IWMProfileManager2::SetSystemProfileVersion stays a stub on purpose: with it Media Encoder replaces the WMV 9 of its presets by
+WMV 7 and reports "Done" without a file; without it the job says "Failed".
+Kill switch NEUTRON_WM_ENCODERS=0. Needs the unix lib: a runtime with this patch and without external/wmenc lists no codecs.
+**Windows 11 reads the files to the end (round 99, 2026-12-22, the 2 s test files of 2ee1af9):** IWMSyncReader, Media Foundation and
+DirectShow, 4 of 4 files, 59 of 59 pictures, 46 of 46 sound objects, same bytes, 1 kHz tone at 999.75 ms. Cause of round 98's 0xc00d002f,
+MEASURED one change at a time: a sound object split over two packets. Windows delivered exactly the objects before the first split one
+(3 in V7, 8 in V8); old file + "never split" reads to the end, new file + "split again" stops. Key flag, packet duration, stream
+properties, codec list, index placeholder, replicated bytes, packet size and preroll change nothing. Media Foundation read the old files too.
+Taken over from round 99: packet size 400 to 8000 (28 kbit/s and from 1 Mbit/s up), E_FAIL from ConfigureFilterUsingProfile outside a
+graph, the writer's 23 attributes, send duration in 100 ns units (Windows has read no file with these header and size changes yet). Found in
+vMix files: packet send times went back (3 of 994 packets) when a picture came after newer sound; fixed, with a test. Confirmed as they were: preroll 3000 without a window, 0 with window 0;
+the five video inputs asked. The probe's sound was not in Windows' own files (its profile had one stream): no reference for sound there.
+Left different: send times (Windows paces them at the bit rate), 1444-byte packets (200 kbit/s, 1 s window), window 0 raises the bit
+rate field on Windows, overhead in the bit rate fields, padding 3954 against 3928, the picture duration extension at 28 kbit/s (Windows: none), sound
+objects of one frame, frame index objects, order of a program's attributes after the 23 (INFERRED).
+Lab: team/wmv2/NOTES.md, team/wmv1/NOTES.md.
+
+### `...c88-qzst.mypatch` (2026-12-21) — quartz: Stop() after a Run() that failed half way stops the filters that did start — IN 11.10-268 (r268, LOCAL test build)
+Without it vMix hangs when a WMV 9 recording is refused (n=3), with it the program goes on and quits normally.
+Kill switch NEUTRON_GRAPH_PARTIAL_STOP=0. Test: quartz/tests/filtergraph.c.
+
+### `...c89-hkwv.mypatch` (2026-12-21) — kernelbase: a key below an HKCR handle stays in the handle's 32-bit or 64-bit view (hkcr-wow64-view, GitHub neutron-wine#21) — lab i21 — IN 11.10-268 (r268, LOCAL test build)
+Regression in a58-hkcrmrg (222 to 267), reported there with its cause. hkcr_open rebuilt a child
+from the classes root with the child's own flags only, so a child of a KEY_WOW64_32KEY handle landed in the 64-bit view (open,
+create, delete, RegDeleteTree, RegSetKeyValue, RegGetValue; both directions; every generation). Effect: a 32-bit MSI with a
+Class table installed by the 64-bit msiexec leaves its classes in the 64-bit view (CoCreateInstance 80040154 in 32-bit
+programs), and its uninstall removes a 64-bit registration of the same CLSID. The HKLM side is now opened below the parent's
+real key, as before a58; the HKCU side uses the path plus the view worked out from parent and child. Matrix of 894 cases per
+process vs merge off, n=2: 267 148/187 differences, fixed 0/0 (the reported 6-line change 55/108: conflicting flags). Wine's
+msi:action 64-bit 6 failures -> 0; new advapi32 test_classesroot_redirection. No own kill switch (restores the pre-a58 view);
+NEUTRON_HKCR_USER_MERGE=0 still turns the merged view off. MEASURED on Windows 11 (round 99): below a 32-bit HKCR handle a
+child stays in the 32-bit view, also with KEY_WOW64_64KEY; HKCR and HKLM\Software\Classes agree in every line. Classes
+already registered in the wrong view need a reinstall of that program. Files: kernelbase/registry.c,
+advapi32/tests/registry.c.
+
+### `...c90-rvhg.mypatch` (2026-12-22) — user32, shell32, explorer: a window that never reads its messages no longer freezes the folder window that opens a file (reveal-nohang, Discussion #73) — lab reveal1 + reveal2 — IN 11.10-268 (r268, LOCAL test build)
+"if I double click on file both Premiere and Explorere freeze." Reproduced for the Explorer half (Premiere 26.5.2, 256 and 267,
+KDE and GNOME, .png; Illustrator 2026, 267): the file's class opens through DDE, DdeConnect() broadcast WM_DDE_INITIATE with no
+time limit, and a running Premiere or Illustrator has 4-8 top-level windows whose threads never read messages (After Effects and
+Photoshop: none). Premiere itself never froze in the lab.
+(a) DdeConnect() asks all threads at once whether they read messages, sends WM_DDE_INITIATE to the windows of a thread as soon as
+it answers, stops at the first conversation and waits 30 s at most, for all silent threads together. Windows 11 (26200, one run per
+case) returns after 16 ms without silent windows, 30.0 s with one, 30.0-45.0 s with four; it does not skip a window that is
+already silent. The first version gave up after 5 s: ShellExecute() then started a second copy of a program that was busy for
+10 s and lost the document at 20 s. (b) a folder view opens files from a thread of its own, so its window stays usable during that
+wait; (c) SHOpenFolderAndSelectItems() waits 5 s at most for the folder window; (d) IShellWindows::FindWindowSW() leaves out
+windows that no longer exist (after a killed folder window every later reveal of that folder failed). Kill switch
+NEUTRON_REVEAL_NOHANG=0 (all four). Files: user32 dde_client.c + tests/dde.c, shell32 shlfolder.c, shlview.c, explorer desktop.c
+(user32.dll, shell32.dll, explorer.exe, x86_64 + i386).
+
+### `...c91-nafm.mypatch` (2026-12-22) — explorer, shell32: show files and folders in the desktop's own file manager (native-file-manager, Discussion #73) — lab reveal1 + reveal2 — IN 11.10-268 (r268, LOCAL test build); default ON (owner, 12-22: "as long as that doesn't cause any issues itself")
+All entry points end in explorer.exe, which asks org.freedesktop.FileManager1 (gdbus, dbus-send or busctl), then xdg-open for
+the folder if the default program for folders is a file manager, then opens its own window, now with the files selected. A file
+manager that gives no answer in 10 s also ends in the own window. The Unix programs get a clean environment. Unchanged: /desktop,
+/root, no path, virtual folders, Start Menu folders, SEE_MASK_NOCLOSEPROCESS on a folder, programs started through explorer.exe.
+The dlls/shell32 test of SHOpenFolderAndSelectItems looks for Wine's own window (5 failures otherwise): run it with the switch at
+0. Kill switch NEUTRON_NATIVE_FILE_MANAGER=0. Files: explorer explorer.c, shell32 shlexec.c, shlfolder.c (shell32.dll,
+explorer.exe, x86_64 + i386).
+
+### `...c92-dxdg.mypatch` (2026-12-22) — dxdiagn: DirectX 12 and the host driver's real date and version; win32u: DriverDate in the registry is the Linux driver's date (dxdiag-modern, GitHub neutron-wine#22) — lab par1 — IN 11.10-268 (r268, LOCAL test build)
+Reported in that issue. dxdiagn returned "DirectX 9.0c" and a driver date of 1/1/2016 everywhere, and win32u wrote
+the current day as the display class key's DriverDate (so WMI's and SetupAPI's date changed every day). dxdiagn now returns what
+Windows 11 returned to a read-only probe (12 / 0 / " " / "" / "DirectX 12", DDI 12, "32.00.0016.1088" version form, driver date in
+local time) and reads version, date, chip and DAC type from the class key; new szDriverModel from D3DKMT ("WDDM 3.1"). The date in
+the registry is the modification time of the loaded Vulkan driver library (by file name, any folder), per GPU; for placeholder times
+(OSTree, Nix) the file's creation time; unknown driver or no Vulkan: the current day as before. NVIDIA's kernel module date is not
+used (open module = the day it was compiled for the kernel). Also "Intergrated RAMDAC" -> "Integrated". Kill switches
+NEUTRON_DXDIAG_MODERN=0 (dxdiagn), NEUTRON_GPU_DRIVER_DATE=0 (registry). dxdiagn tests both arches: 18 failures on 267 with the new
+lines, 0 with the patch. Not run: RADV, ANV, NVK, AMDVLK. Files: dxdiagn/{provider.c,Makefile.in,tests}, win32u/{d3dkmt.c,sysparams.c,win32u_private.h}.
+
+### `...c93-pgfl.mypatch` (2026-12-22) — wine.inf: PagingFiles is REG_MULTI_SZ "?:\pagefile.sys" (pagingfiles-default, GitHub neutron-wine#24) — lab par1 — IN 11.10-268 (r268, LOCAL test build)
+Reported in that issue. Was REG_SZ "C:\pagefile.sys 27 77", the default of old Windows versions. Every prefix update
+rewrites the line (no FLG_ADDREG_NOCLOBBER, as before), so existing prefixes get the new value and an own edit is lost at the next
+runtime update. Nothing in Wine reads the value. No kill switch. File: loader/wine.inf.in.
+
+### `...c95-fdsk.mypatch` (2026-12-22) — shell32, explorer: open documents without a Windows program in the desktop's own program (files-to-desktop) — lab reveal2 — IN 11.10-268 (r268, LOCAL test build)
+Where ShellExecuteEx() would show "There is no Windows program configured to open this type of file", and for pictures that still
+belong to Wine's own Internet Explorer (.png, .jpg, .gif from mshtml.inf: an empty window and the box "DDE failure."), explorer.exe
+/neutron-open hands the file to xdg-open. Programs, scripts and launchers are refused by name and by content; types of installed
+Windows programs and callers with SEE_MASK_FLAG_NO_UI are unchanged. Pictures no longer go through DDE. Applies after c91. Kill
+switch NEUTRON_FILES_TO_DESKTOP=0. Files: shell32 shlexec.c, explorer explorer.c (shell32.dll, explorer.exe, x86_64 + i386).

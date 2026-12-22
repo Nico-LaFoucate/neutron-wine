@@ -5,7 +5,8 @@
 #   external/build-external.sh <wine-tree>
 #
 # Sources: sources.conf (upstream URL + pinned commit per project) + patches/<project>/*.patch,
-# plus our ucrtbase shim in ucrtshim/ and our AMD encoder runtime in amfrt64/. Installs into <wine-tree>:
+# plus our ucrtbase shim in ucrtshim/, our AMD encoder runtime in amfrt64/ and the Windows Media encoders in wmenc/
+# (from one pinned FFmpeg tarball that nothing here downloads: external/wmenc/tarball.sh). Installs into <wine-tree>:
 #   lib/wine/dxvk/{x86_64,i386}-windows/{d3d8,d3d9,d3d10core,d3d11,dxgi}.dll
 #   lib/wine/vkd3d-proton/{x86_64,i386}-windows/{d3d12,d3d12core}.dll
 #   lib/wine/nvapi/x86_64-windows/{nvapi64,nvofapi64}.dll   lib/wine/nvapi/i386-windows/nvapi.dll
@@ -13,6 +14,7 @@
 #   lib/wine/neutron/x86_64-windows/ucrtbase.dll
 #   lib/wine/neutron/x86_64-unix/amfrt64.dll   (ELF winelib: AMD AMF on Mesa Vulkan Video)
 #   lib/wine/neutron/x86_64-unix/libmfx64-gen.dll   (ELF winelib: Intel Quick Sync / oneVPL on VA-API)
+#   lib/wine/neutron/{x86_64,i386}-unix/libneutron-wmenc.so   (Windows Media encoders wmvcore loads: FFmpeg, LGPL)
 #   share/neutron/natives.json   what `neutron prefix provision` stages: file, prefix dir,
 #                                DLL override, project, commit, sha256
 #   licenses/<project>/          each project's license files, submodules included
@@ -48,9 +50,13 @@ while read -r name url commit patches; do
     URL[$name]="$url"; COMMIT[$name]="$commit"; PATCHES[$name]="$patches"; NAMES+=("$name")
 done < "$HERE/sources.conf"
 
+# The Windows Media encoders are built from a tarball that must already be here. Checked first, also when the
+# outputs are reused: build/source-archive.sh ships it (LGPL).
+FFMPEG_TARBALL="$(bash "$HERE/wmenc/tarball.sh")" || die "no FFmpeg source for external/wmenc (see above)"
+
 # Rebuild only when something that feeds the build changed.
 KEY="$( { cat "$HERE/sources.conf" "$REPO/build/WINE_BASE"
-          find "$HERE/patches" "$HERE/ucrtshim" "$HERE/amfrt64" "$HERE/libmfx64-gen" -type f -print0 | sort -z | xargs -0 sha256sum
+          find "$HERE/patches" "$HERE/ucrtshim" "$HERE/amfrt64" "$HERE/libmfx64-gen" "$HERE/wmenc" -path "$HERE/wmenc/dl" -prune -o -type f -print0 | sort -z | xargs -0 sha256sum
           sha256sum "$0"; } | sha256sum | cut -c1-16 )"
 OUT="$WORK/out-$KEY"
 B="$WORK/build"
@@ -160,6 +166,12 @@ else
     ninja -C "$B/libmfx64-gen" > "$B/libmfx64-gen.build.log" 2>&1 \
         || { tail -30 "$B/libmfx64-gen.build.log" >&2; die "libmfx64-gen: build failed (log: $B/libmfx64-gen.build.log)"; }
     take libmfx64-gen libmfx64-gen.dll.so "$L/neutron/x86_64-unix"
+
+    # wmenc (ours + FFmpeg's wmv1/wmv2/wmav2 encoders, LGPL): what wmvcore encodes Windows Media with. Its own gates
+    # check the configuration (LGPL, only these encoders), the exports and that it needs nothing but the C library.
+    # Not a prefix DLL, so it is not in natives.json.
+    echo "  building libneutron-wmenc (x86_64, i386)"
+    bash "$HERE/wmenc/build.sh" "$B/wmenc" "$OUT" || die "wmenc: build failed"
 
     # Licenses: every LICENSE/COPYING/NOTICE file in each source tree, submodules included.
     declare -A PROJ=( [dxvk]=dxvk [dxvk-dxgi]=dxvk [dxvk-stock]=dxvk [vkd3d-proton]=vkd3d-proton [vkd3d-x86]=vkd3d-proton
@@ -352,6 +364,10 @@ print(f"build-external: gates passed, {len(files)} DLLs")
 PY
     touch "$OUT/.complete"
 fi
+
+# The FFmpeg source travels with the other external sources (build/source-archive.sh packs $WORK/src).
+rm -rf "$WORK/src/ffmpeg"; mkdir -p "$WORK/src/ffmpeg"
+cp "$FFMPEG_TARBALL" "$HERE/wmenc/ffmpeg.conf" "$WORK/src/ffmpeg/"
 
 # --- install into the Wine tree -----------------------------------------------
 rm -rf "$TREE"/lib/wine/{dxvk,vkd3d-proton,nvapi,nvidia-libs,neutron} "$TREE/share/neutron"

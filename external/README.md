@@ -85,6 +85,13 @@ downloads from Microsoft and installs as `ucrtbase_orig.dll`. On top of that it 
 `__CxxFrameHandler4` and lets `_wstat64` accept `\\?\` paths, which Premiere's hardware-export
 muxer needs. `ucrtbase-10.0.10586.15.exports` is the list of export names it forwards.
 
+The Windows Media encoders (`wmenc/`) are `libneutron-wmenc.so`: a small library with six calls (`wmenc.h`) around FFmpeg's
+`wmv1`, `wmv2` and `wmav2` encoders, for 64-bit and 32-bit programs. Our `wmvcore.dll` loads it to write Windows Media Video 7
+and 8 and Windows Media Audio 9.2. FFmpeg is configured LGPL-only and linked in statically with its symbols hidden, so the
+FFmpeg of the machine is neither needed nor used. The source is one pinned release tarball (`wmenc/ffmpeg.conf`); the build
+never downloads it. Put it in `external/wmenc/dl/` or set `NEUTRON_FFMPEG_TARBALL`; without it the build stops and says so.
+Kill switch at run time: `NEUTRON_WM_ENCODERS=0`.
+
 ## Building
 
 ```sh
