@@ -3075,3 +3075,18 @@ belong to Wine's own Internet Explorer (.png, .jpg, .gif from mshtml.inf: an emp
 /neutron-open hands the file to xdg-open. Programs, scripts and launchers are refused by name and by content; types of installed
 Windows programs and callers with SEE_MASK_FLAG_NO_UI are unchanged. Pictures no longer go through DDE. Applies after c91. Kill
 switch NEUTRON_FILES_TO_DESKTOP=0. Files: shell32 shlexec.c, explorer explorer.c (shell32.dll, explorer.exe, x86_64 + i386).
+
+### `...c98-cxun.mypatch` (2026-12-22) — msvcrt, ucrtbase, vcruntime140_1: C++ unwind records as in Microsoft's runtime (cxx-ms-unwind) — lab lrc1 — IN 11.10-268 (r268, LOCAL test build)
+Destructors of a function compiled with /EHs were skipped, and a mutex held there stayed locked, whenever the exception was
+caught through another handler than the function's own: Microsoft's vcruntime140.dll (v3) next to Wine's vcruntime140_1.dll (v4),
+which is the pair Neutron's prefixes run, and also Wine's own v3 and v4 handlers in both directions. Same code in upstream Wine.
+Each Wine handler knew only its own unwind record; Microsoft's (14.29 to 14.51, v3 and v4) mark it with 15 parameters and
+0x19930520 in slot 8. Now both Wine handlers write and accept that mark; the v4 continuation addresses move from slots 8/9 to 12/9.
+Test build/tests/cxx-unwind: 108 chains x 4 table variants, n=2, equal to Microsoft's DLLs: 268 272 of 864, patched 864 of 864
+(Microsoft v3 + Wine v4, and Wine + Wine), switch at 0 272 of 864. The v4 tables are translated by hand from clang's v3 tables.
+With Neutron's ucrtbase shim and Microsoft's ucrtbase behind it as well: 136, 432 and 136 of 432 (n=2).
+Wine v3 + Microsoft v4 (not a pair Neutron uses): 832 of 864, a rethrow inside a catch block crashes as before the patch.
+Wine tests msvcrt, ucrtbase, msvcr70 to msvcr120, msvcrtd, both arches, n=2: 0 failures before and after. No live proof in an Adobe app yet.
+Kill switch NEUTRON_CXX_MS_UNWIND=0 (read when each module is loaded). Files: msvcrt/{cppexcept.h,except.c,handler4.c,main.c,msvcrt.h}.
+Modules, x86_64 only: crtdll, msvcrt, msvcrtd, msvcr70, msvcr71, msvcr80, msvcr90, msvcr100, msvcr110, msvcr120, ucrtbase,
+vcruntime140_1. i386 modules are unchanged (compared section by section).
