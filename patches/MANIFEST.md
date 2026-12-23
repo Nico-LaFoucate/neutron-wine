@@ -3090,3 +3090,19 @@ Wine tests msvcrt, ucrtbase, msvcr70 to msvcr120, msvcrtd, both arches, n=2: 0 f
 Kill switch NEUTRON_CXX_MS_UNWIND=0 (read when each module is loaded). Files: msvcrt/{cppexcept.h,except.c,handler4.c,main.c,msvcrt.h}.
 Modules, x86_64 only: crtdll, msvcrt, msvcrtd, msvcr70, msvcr71, msvcr80, msvcr90, msvcr100, msvcr110, msvcr120, ucrtbase,
 vcruntime140_1. i386 modules are unchanged (compared section by section).
+
+### `...c99-ldrr.mypatch` (2026-12-22) — ntdll: exceptions find their handler while another thread loads or unloads a DLL (ldr-lookup-retry) — lab lrc1 — IN 11.10-268 (r268, LOCAL test build)
+Exception dispatch searches the loader's module tree without a lock; a DLL load or unload rebalances the tree, and a search at
+that moment missed a module that is there. The frame was then taken for one without unwind data, the handler was lost and the
+process ended: "Unhandled exception", or "call_seh_handlers invalid frame" + "unable to dispatch exception". The writers now
+count their changes, and a search that found nothing is repeated if the tree changed. The reader takes no lock.
+Test build/tests/ldr-lookup (plain Windows calls, no Adobe): 256 died in 12 of 12 runs of 5 s, 268 in 6 of 6; patched 0 of 32,
+0 missed lookups in 169 million walks; without DLL loading 0 misses in either. Switch at 0: 5 of 6 died. No live proof in an Adobe app yet.
+Found from a Lightroom Classic 2026 crash with the same two log lines; that this was its cause is likely, not proven.
+Kill switch NEUTRON_LDR_LOOKUP_RETRY=0 (read at process start). File: ntdll/loader.c. Modules: ntdll, x86_64 and i386.
+
+### `...d00-sehd.mypatch` (2026-12-22) — ntdll: log the exception when its frames leave the stack (seh-diag) — lab lrc1 — IN 11.10-268 (r268, LOCAL test build)
+At "invalid frame" in call_seh_handlers, once per process: exception code, address and parameters as module + offset, registers,
+and a second walk over the frames; it says when only the first walk had missed a module. Applies after c99-ldrr. Handled
+exceptions log nothing. Test: build/tests/ldr-lookup, mode b.
+Kill switch NEUTRON_SEH_DIAG=0 (read at process start). Files: ntdll/{loader.c,ntdll_misc.h,signal_x86_64.c}. Module: ntdll x86_64.

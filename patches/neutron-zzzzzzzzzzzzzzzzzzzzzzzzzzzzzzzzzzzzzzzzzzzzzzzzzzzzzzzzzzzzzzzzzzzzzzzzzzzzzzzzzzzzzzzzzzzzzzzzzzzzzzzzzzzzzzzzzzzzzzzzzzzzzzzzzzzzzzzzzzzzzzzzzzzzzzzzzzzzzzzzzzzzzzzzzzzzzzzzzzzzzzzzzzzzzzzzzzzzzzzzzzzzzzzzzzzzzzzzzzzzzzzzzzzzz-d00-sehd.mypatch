@@ -1,0 +1,124 @@
+ntdll: log the exception when its frames leave the stack (seh-diag)
+
+Applies after c99-ldrr (it uses neutron_switch_off()).
+
+"invalid frame ..." followed by "unable to dispatch exception" ends the process without the exception's code, address or
+callers. At that message, log them: code, flags, address and first four parameters as module + offset (for a C++
+exception, parameter 2 is the throw data, which names the type), all registers, and a second walk over the frames with
+module + offset, rsp and rbp. If the second walk stays on the stack, the first one missed a module, and it says so.
+
+Only on that path, and once per process: nothing for exceptions that are handled. No allocation, no loader or PEB lock,
+no handler is called, no strings of the program are read except the file names of its modules.
+
+Kill switch NEUTRON_SEH_DIAG=0: only the two old lines. Read once at process start.
+Test: build/tests/ldr-lookup, mode b.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4713,6 +4713,9 @@
+         init_user_process_params();
+         load_global_options();
+         if (neutron_switch_off( L"NEUTRON_LDR_LOOKUP_RETRY" )) base_address_index_retry = FALSE;
++#ifdef __x86_64__
++        if (neutron_switch_off( L"NEUTRON_SEH_DIAG" )) seh_diag = FALSE;
++#endif
+         version_init();
+         open_known_dll_ntdir();
+ 
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -60,6 +60,7 @@
+ extern void DECLSPEC_NORETURN raise_status( NTSTATUS status, EXCEPTION_RECORD *rec );
+ extern LONG WINAPI call_unhandled_exception_filter( PEXCEPTION_POINTERS eptr );
+ extern void WINAPI process_breakpoint(void);
++extern BOOL seh_diag;
+ 
+ static inline BOOL is_valid_frame( ULONG_PTR frame )
+ {
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -226,6 +226,76 @@
+ #endif
+ 
+ 
++BOOL seh_diag = TRUE;
++
++static void log_code_address( const char *what, ULONG64 addr, const CONTEXT *context )
++{
++    LDR_DATA_TABLE_ENTRY *module;
++    const char *name = "no module";
++    ULONG64 offset = addr;
++
++    if (!LdrFindEntryForAddress( (void *)addr, &module ))
++    {
++        name = debugstr_w( module->BaseDllName.Buffer );
++        offset = addr - (ULONG64)module->DllBase;
++    }
++    if (context) ERR( "%s %s+%I64x rsp %I64x rbp %I64x\n", what, name, offset, context->Rsp, context->Rbp );
++    else ERR( "%s %s+%I64x (%I64x)\n", what, name, offset, addr );
++}
++
++/***********************************************************************
++ *           log_invalid_frame
++ *
++ * NEUTRON: the walk over the frames of an exception left the stack, and the process ends without a word about the
++ * exception. Log the exception, the registers and a second walk. It makes no allocation, takes no loader or PEB lock,
++ * calls no handler, and reads only what the first walk has read. One thread per process, once.
++ */
++static void log_invalid_frame( const EXCEPTION_RECORD *rec, const CONTEXT *orig_context, ULONG64 bad_frame )
++{
++    static LONG done;
++    UNWIND_HISTORY_TABLE table;
++    DISPATCHER_CONTEXT dispatch;
++    CONTEXT context;
++    unsigned int i;
++    char what[32];
++
++    if (!seh_diag || InterlockedExchange( &done, 1 )) return;
++
++    ERR( "neutron-seh: exception %lx flags %lx\n", rec->ExceptionCode, rec->ExceptionFlags );
++    log_code_address( "neutron-seh: raised at", (ULONG64)rec->ExceptionAddress, NULL );
++    for (i = 0; i < min( rec->NumberParameters, 4 ); i++)
++        log_code_address( "neutron-seh: parameter", rec->ExceptionInformation[i], NULL );
++    ERR( "neutron-seh: rax %I64x rbx %I64x rcx %I64x rdx %I64x rsi %I64x rdi %I64x\n",
++         orig_context->Rax, orig_context->Rbx, orig_context->Rcx, orig_context->Rdx, orig_context->Rsi, orig_context->Rdi );
++    ERR( "neutron-seh: r8 %I64x r9 %I64x r10 %I64x r11 %I64x r12 %I64x r13 %I64x r14 %I64x r15 %I64x\n",
++         orig_context->R8, orig_context->R9, orig_context->R10, orig_context->R11,
++         orig_context->R12, orig_context->R13, orig_context->R14, orig_context->R15 );
++
++    context = *orig_context;
++    context.ContextFlags &= ~0x40;
++    memset( &table, 0, sizeof(table) );
++    dispatch.TargetIp      = 0;
++    dispatch.ContextRecord = &context;
++    dispatch.HistoryTable  = &table;
++    for (i = 0; i < 64; i++)
++    {
++        sprintf( what, "neutron-seh: frame %u", i );
++        log_code_address( what, context.Rip, &context );
++        if (virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context )) break;
++        if (!dispatch.FunctionEntry) ERR( "neutron-seh: no unwind data for frame %u\n", i );
++        if (!is_valid_frame( dispatch.EstablisherFrame ))
++        {
++            ERR( "neutron-seh: frame %u is not on the stack: %I64x, first walk %I64x\n",
++                 i, dispatch.EstablisherFrame, bad_frame );
++            return;
++        }
++        /* the end of the stack: the next step would read above it */
++        if (!context.Rip || context.Rsp + sizeof(ULONG64) >= (ULONG64)NtCurrentTeb()->Tib.StackBase) break;
++    }
++    ERR( "neutron-seh: the second walk stayed on the stack (%u frames): the first one missed a module\n", i );
++}
++
++
+ /**********************************************************************
+  *           call_seh_handlers
+  *
+@@ -261,6 +331,7 @@
+             ERR( "invalid frame %p (%p-%p)\n", (void *)dispatch.EstablisherFrame,
+                  NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
+             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
++            log_invalid_frame( rec, orig_context, dispatch.EstablisherFrame );
+             break;
+         }
+ 

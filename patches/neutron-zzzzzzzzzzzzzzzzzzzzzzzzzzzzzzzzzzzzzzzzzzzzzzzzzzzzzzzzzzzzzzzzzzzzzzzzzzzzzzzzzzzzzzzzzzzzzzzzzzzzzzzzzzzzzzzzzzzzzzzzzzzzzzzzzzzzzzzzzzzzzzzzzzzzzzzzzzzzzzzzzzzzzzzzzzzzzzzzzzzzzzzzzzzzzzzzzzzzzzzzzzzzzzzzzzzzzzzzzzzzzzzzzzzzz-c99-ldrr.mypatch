@@ -1,0 +1,134 @@
+ntdll: exceptions find their handler while another thread loads or unloads a DLL (ldr-lookup-retry)
+
+Exception dispatch looks up the module of every frame (RtlLookupFunctionEntry -> LdrFindEntryForAddress) without the
+loader lock, as it must: a thread that throws cannot wait for a DllMain. The lookup searches a red-black tree, and the
+tree is rebalanced when a DLL is loaded or unloaded. A search during a rotation can miss a module that is there.
+
+The frame is then taken for a function without unwind data: one stack slot is popped instead of the whole frame, and the
+registers it saved are not restored. The handler is lost and the process ends:
+
+ - "Unhandled exception", although the program has a handler, or
+ - "call_seh_handlers invalid frame ..." and "Exception frame is not in stack limits => unable to dispatch exception",
+   when a caller uses rbp as its frame register and rbp still holds a value of the function that was missed.
+
+The writers, which hold the loader lock, now make a count odd before a change and even after it. A search that found the
+module is right in any case. A search that found nothing is repeated if the tree changed meanwhile. The reader takes no
+lock. It gives up after 100000 tries (as before this patch), in case the thread that changes the tree is suspended.
+
+Measured with build/tests/ldr-lookup: runtimes 256 and 268 died in 18 of 18 runs of 5 seconds, with this patch 0 of 32;
+missed lookups 0 in 169 million walks. Without DLL loading neither has a miss.
+
+Kill switch NEUTRON_LDR_LOOKUP_RETRY=0: one search, as before. Read once at process start.
+Test: build/tests/ldr-lookup.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -187,6 +187,19 @@
+ 
+ static RTL_RB_TREE base_address_index_tree;
+ 
++/* NEUTRON: exception dispatch looks up the module of every frame in base_address_index_tree without the loader lock
++ * (a thread that throws must not wait for a DllMain). The tree is rebalanced when a DLL is loaded or unloaded, and a
++ * search that runs meanwhile can miss a module that is there: the frame is then taken for a function without unwind
++ * data and the exception never reaches its handler. The writers, which hold the loader lock, make the count odd while
++ * they change the tree; a search that found nothing counts only if the tree did not change meanwhile. */
++static LONG base_address_index_seq;
++static BOOL base_address_index_retry = TRUE;
++
++static void base_address_index_change(void)
++{
++    InterlockedIncrement( &base_address_index_seq );
++}
++
+ static RTL_BITMAP tls_bitmap;
+ static RTL_BITMAP tls_expansion_bitmap;
+ 
+@@ -1674,8 +1687,10 @@
+     InsertTailList(&NtCurrentTeb()->Peb->LdrData->InMemoryOrderModuleList,
+                    &wm->ldr.InMemoryOrderLinks);
+     InsertTailList(&hash_table[hash_basename( &wm->ldr.BaseDllName )], &wm->ldr.HashLinks);
++    base_address_index_change();
+     if (rtl_rb_tree_put( &base_address_index_tree, wm->ldr.DllBase, &wm->ldr.BaseAddressIndexNode, base_address_compare ))
+         ERR( "rtl_rb_tree_put failed.\n" );
++    base_address_index_change();
+     /* wait until init is called for inserting into InInitializationOrderModuleList */
+ 
+     if (!(nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT))
+@@ -2007,14 +2022,25 @@
+ /******************************************************************
+  *              LdrFindEntryForAddress (NTDLL.@)
+  *
+- * The loader_section must be locked while calling this function
++ * The loader_section must be locked while calling this function, except for the address of code that is running.
+  */
+ NTSTATUS WINAPI LdrFindEntryForAddress( const void *addr, PLDR_DATA_TABLE_ENTRY *pmod )
+ {
+     RTL_BALANCED_NODE *node;
++    unsigned int tries = 0;
++    LONG seq;
+ 
+-    if (!(node = rtl_rb_tree_get( &base_address_index_tree, addr, module_address_search_compare )))
+-        return STATUS_NO_MORE_ENTRIES;
++    for (;;)
++    {
++        seq = ReadAcquire( &base_address_index_seq );
++        if ((node = rtl_rb_tree_get( &base_address_index_tree, addr, module_address_search_compare ))) break;
++        MemoryBarrier();
++        if (!(seq & 1) && ReadNoFence( &base_address_index_seq ) == seq) return STATUS_NO_MORE_ENTRIES;
++        /* a change takes well under a microsecond; give up if the thread that makes it is suspended */
++        if (!base_address_index_retry || ++tries > 100000) return STATUS_NO_MORE_ENTRIES;
++        if (tries % 64) YieldProcessor();
++        else NtYieldExecution();
++    }
+     *pmod = CONTAINING_RECORD(node, LDR_DATA_TABLE_ENTRY, BaseAddressIndexNode);
+     return STATUS_SUCCESS;
+ }
+@@ -2471,7 +2497,9 @@
+             RemoveEntryList(&wm->ldr.InLoadOrderLinks);
+             RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
+             RemoveEntryList(&wm->ldr.HashLinks);
++            base_address_index_change();
+             RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
++            base_address_index_change();
+ 
+             /* FIXME: there are several more dangling references
+              * left. Including dlls loaded by this dll before the
+@@ -4204,7 +4232,9 @@
+     RemoveEntryList(&wm->ldr.InLoadOrderLinks);
+     RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
+     RemoveEntryList(&wm->ldr.HashLinks);
++    base_address_index_change();
+     RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
++    base_address_index_change();
+     if (wm->ldr.InInitializationOrderLinks.Flink)
+         RemoveEntryList(&wm->ldr.InInitializationOrderLinks);
+ 
+@@ -4617,6 +4647,20 @@
+ #endif
+ }
+ 
++/* NEUTRON: is a default-on switch set to 0? Only for process start, where taking the PEB lock is safe. */
++static BOOL neutron_switch_off( const WCHAR *name )
++{
++    UNICODE_STRING str, value;
++    WCHAR buf[4];
++
++    RtlInitUnicodeString( &str, name );
++    value.Buffer = buf;
++    value.Length = 0;
++    value.MaximumLength = sizeof(buf);
++    return !RtlQueryEnvironmentVariable_U( NULL, &str, &value ) && value.Length && buf[0] == '0';
++}
++
++
+ /******************************************************************
+  *		loader_init
+  *
+@@ -4668,6 +4712,7 @@
+ 
+         init_user_process_params();
+         load_global_options();
++        if (neutron_switch_off( L"NEUTRON_LDR_LOOKUP_RETRY" )) base_address_index_retry = FALSE;
+         version_init();
+         open_known_dll_ntdir();
+ 
