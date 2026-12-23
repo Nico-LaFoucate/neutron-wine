@@ -3106,3 +3106,12 @@ At "invalid frame" in call_seh_handlers, once per process: exception code, addre
 and a second walk over the frames; it says when only the first walk had missed a module. Applies after c99-ldrr. Handled
 exceptions log nothing. Test: build/tests/ldr-lookup, mode b.
 Kill switch NEUTRON_SEH_DIAG=0 (read at process start). Files: ntdll/{loader.c,ntdll_misc.h,signal_x86_64.c}. Module: ntdll x86_64.
+
+### `...d01-mmid.mypatch` (2026-12-23) — winmm: DRV_QUERYFUNCTIONINSTANCEIDSIZE stores a ULONG (mme-id-size) — lab aud83 — IN 11.10-269 (r269, LOCAL test build)
+Premiere Pro 2020 stayed on its splash screen (Neutron#83): its loop over the sound devices keeps the 32-bit size and the loop
+counter next to each other, and Wine's 8-byte store set the counter back to 0 in every round. Endless with two or more devices;
+winepulse adds a default device, so one real device is enough. Old Wine code (2011), not one of our patches. 64-bit programs only.
+Test build/tests/mme-id-size (own program, null devices): 256 and 268 never ended in 18 of 18 runs each, patched 0 of 18, switch at 0: 18 of 18.
+MEASURED on Windows with the same program: 4 bytes for every device, 64-bit and 32-bit, and the loop ends.
+Not proven: Premiere 2020 itself, which was not available.
+Kill switch NEUTRON_WINMM_ID_SIZE=0. File: winmm/waveform.c. Modules: winmm, x86_64 and i386 (i386 unchanged in behavior).
