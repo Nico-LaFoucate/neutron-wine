@@ -1,0 +1,150 @@
+winepulse: the app's sound clock keeps up when the sound server answers slowly (pulse-catchup)
+
+One pass of pulse_timer_loop() lasts its delay, never less than half a period, plus the round trip of the timing query, and moved
+the app's clock by exactly one period (10 ms). With a round trip over about 5 ms, for example on a busy or throttled CPU, every
+pass was late and the clock ran slow for good. After an underflow the app also kept seeing a full buffer while the server's queue was
+empty, so the stream underran again and again. Premiere's playhead follows that clock: it ran ahead and jumped back about 200 ms
+every second or two, with short gaps in the sound (GitHub Neutron#82).
+
+Now a late pass advances by the periods the server has really played, the padding is corrected after an underflow, and data is
+handed over when the server asks for it. Shared mode only.
+
+Premiere Pro 2026, one 60 s sequence, the same module with the switch off / on, speed against real time:
+5 ms added round trip 0.83 and 0.92 / 1.000 and 1.000; 8 ms 0.55 / 1.000; busy CPU, nothing added 0.65, 1.00, 0.79 / 1.00, 0.99,
+1.00; nothing added, idle 1.000 / 1.000. Backward jumps 5 to 31 / 0.
+Lab only, on a private sound server without hardware. That the reporter's computer answers this slowly is inferred.
+
+Kill switch NEUTRON_PULSE_CATCHUP=0: one period per pass and no correction, as before.
+
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -86,6 +86,7 @@
+     BYTE *local_buffer, *tmp_buffer, *peek_buffer;
+     void *locked_ptr;
+     BOOL please_quit, just_started, just_underran;
++    BOOL resync;  /* an underflow happened, held_bytes not yet corrected for it */
+     pa_usec_t mmdev_period_usec;
+ 
+     INT64 clock_lastpos, clock_written;
+@@ -409,6 +410,7 @@
+     struct pulse_stream *stream = userdata;
+     WARN("%p: Underflow\n", userdata);
+     stream->just_underran = TRUE;
++    stream->resync = TRUE;
+ }
+ 
+ static void pulse_started_callback(pa_stream *s, void *userdata)
+@@ -1152,6 +1154,37 @@
+     return S_OK;
+ }
+ 
++static void pulse_write(struct pulse_stream *stream);
++
++/* Shared-mode clock catch-up (neutron 2026-12-23, #82). A pass of the timer loop lasts its delay, never less than half
++ * a period, plus the timing query's round trip to the server. With a 10 ms period and a round trip over 5 ms (a busy or
++ * throttled CPU) every pass is late, and one period per pass makes the app's clock run slow for good: the app sends less
++ * sound than the server plays, the stream underruns again and again, and Premiere's playhead jumps back to that clock.
++ * Advance by the periods the server really played instead, and after an underflow, which proves that the server has
++ * played all it was given, drop those bytes from the app's padding: otherwise the app goes on seeing a full buffer and the
++ * server's queue stays empty. NEUTRON_PULSE_CATCHUP=0: one period per pass and no correction, as before. */
++static BOOL pulse_catchup_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv("NEUTRON_PULSE_CATCHUP");
++        enabled = !(env && *env == '0');
++    }
++    return enabled;
++}
++
++/* The server asks for data: hand over what the app has queued now, not at the next timer pass. Runs on the main loop
++ * thread with the pulse lock held. */
++static void pulse_request_callback(pa_stream *s, size_t bytes, void *userdata)
++{
++    struct pulse_stream *stream = userdata;
++
++    if (stream->started && stream->pa_held_bytes && !stream->just_underran)
++        pulse_write(stream);
++}
++
+ static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pulse_name, UINT32 period_bytes)
+ {
+     pa_stream_flags_t flags = PA_STREAM_START_CORKED | PA_STREAM_START_UNMUTED | PA_STREAM_ADJUST_LATENCY;
+@@ -1202,6 +1235,8 @@
+     if (stream->dataflow == eRender) {
+         pa_stream_set_underflow_callback(stream->stream, pulse_underflow_callback, stream);
+         pa_stream_set_started_callback(stream->stream, pulse_started_callback, stream);
++        if (pulse_catchup_enabled() && stream->share == AUDCLNT_SHAREMODE_SHARED)
++            pa_stream_set_write_callback(stream->stream, pulse_request_callback, stream);
+     }
+     return S_OK;
+ }
+@@ -1855,6 +1890,23 @@
+     delay->QuadPart = -max(stream->excl_next - qpc_100ns(), 0);
+ }
+ 
++/* After an underflow: bytes of the app's padding that the server has already played. Call with fresh timing info. */
++static UINT32 pulse_underflow_resync(struct pulse_stream *stream)
++{
++    const pa_timing_info *ti;
++    INT64 queued, left;
++
++    if (!stream->resync || !pulse_catchup_enabled()) return 0;
++    ti = pa_stream_get_timing_info(stream->stream);
++    if (!ti || ti->write_index_corrupt || ti->read_index_corrupt) return 0;
++    stream->resync = FALSE;
++    queued = max(ti->write_index - ti->read_index, 0);
++    left = stream->pa_held_bytes + queued - queued % pa_frame_size(&stream->ss);
++    if (left >= stream->held_bytes) return 0;
++    TRACE("%p underflow: padding %u -> %u bytes\n", stream, (UINT32)stream->held_bytes, (UINT32)left);
++    return stream->held_bytes - left;
++}
++
+ static void pulse_timer_loop(void *args)
+ {
+     struct pulse_stream *stream = args;
+@@ -1871,6 +1923,7 @@
+     while (!stream->please_quit)
+     {
+         pa_usec_t now, adv_usec = 0;
++        UINT32 periods = 1;
+         int err;
+ 
+         NtDelayExecution(FALSE, &delay);
+@@ -1911,10 +1964,18 @@
+                 }
+                 else
+                 {
+-                    INT32 adjust = last_time + stream->mmdev_period_usec - now;
++                    INT32 adjust;
+ 
+                     adv_usec = now - last_time;
+ 
++                    /* more than a whole period late: the server has played those periods too */
++                    while (pulse_catchup_enabled() && now > last_time + 2 * stream->mmdev_period_usec)
++                    {
++                        last_time += stream->mmdev_period_usec;
++                        periods++;
++                    }
++                    adjust = last_time + stream->mmdev_period_usec - now;
++
+                     if(adjust > ((INT32)(stream->mmdev_period_usec / 2)))
+                         adjust = stream->mmdev_period_usec / 2;
+                     else if(adjust < -((INT32)(stream->mmdev_period_usec / 2)))
+@@ -1927,10 +1988,12 @@
+ 
+                 if (stream->dataflow == eRender)
+                 {
++                    UINT32 played = pulse_underflow_resync(stream);
++
+                     pulse_write(stream);
+ 
+-                    /* regardless of what PA does, advance one period */
+-                    adv_bytes = min(stream->period_bytes, stream->held_bytes);
++                    /* regardless of what PA does, advance one period (more only when this pass is late) */
++                    adv_bytes = min(max((UINT64)periods * stream->period_bytes, played), stream->held_bytes);
+                     stream->lcl_offs_bytes += adv_bytes;
+                     stream->lcl_offs_bytes %= stream->real_bufsize_bytes;
+                     stream->held_bytes -= adv_bytes;

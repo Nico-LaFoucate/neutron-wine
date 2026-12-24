@@ -3119,7 +3119,7 @@ MEASURED on Windows with the same program: 4 bytes for every device, 64-bit and 
 Not proven: Premiere 2020 itself, which was not available.
 Kill switch NEUTRON_WINMM_ID_SIZE=0. File: winmm/waveform.c. Modules: winmm, x86_64 and i386 (i386 unchanged in behavior).
 
-### `...d02-clgl.mypatch` (2026-12-23) — opencl: cl_khr_gl_sharing over host memory copies (cl-gl-sharing) — lab i81c — NOT IN A RUNTIME YET
+### `...d02-clgl.mypatch` (2026-12-23) — opencl: cl_khr_gl_sharing over host memory copies (cl-gl-sharing) — lab i81c — runtime 271
 DaVinci Resolve on an OpenCL GPU stopped at "Loading Fairlight Engine" (Neutron#81): its contexts carry CL_GL_CONTEXT_KHR + CL_WGL_HDC_KHR,
 Wine passed the Windows handles to the host, which refuses them. New file pe_gl.c, modelled on pe_d3d11.c: acquire and release copy
 through a host buffer, a thread of ours holds a GL context that shares with the application's. No native sharing: NVIDIA's OpenCL refuses
@@ -3127,17 +3127,17 @@ EGL contexts from native programs too. The extension is not listed (a Windows dr
 Tested on NVIDIA only; not on Intel or AMD, and not from a 32-bit program.
 Kill switch NEUTRON_DISABLE_CL_GL_SHARING=1. Files: opencl/{pe_gl.c,pe_wrappers.c,pe_d3d11.c,opencl_private.h,Makefile.in,make_opencl}. Module: opencl.dll, x86_64 and i386.
 
-### `...d03-clev.mypatch` (2026-12-23) — opencl: clSetEventCallback (cl-gl-sharing) — lab i81c — NOT IN A RUNTIME YET
+### `...d03-clev.mypatch` (2026-12-23) — opencl: clSetEventCallback (cl-gl-sharing) — lab i81c — runtime 271
 It was a stub that returned CL_INVALID_OPERATION: Resolve's GPU thread ended at its first asynchronous read back, no picture. Now through the
 queue and thread of the context messages. Applies after d02-clgl (pe_wrappers.c, make_opencl).
 Kill switch NEUTRON_CL_EVENT_CALLBACK=0. Files: opencl/{unix_wrappers.c,unixlib.h,pe_wrappers.c,pe_thunks.c,make_opencl}. Modules: opencl.dll AND opencl.so (ship both), x86_64 and i386.
 
-### `...d04-glsh.mypatch` (2026-12-23) — opengl32: sync objects are shared between contexts that share objects (cl-gl-sharing) — lab i81c — NOT IN A RUNTIME YET
+### `...d04-glsh.mypatch` (2026-12-23) — opengl32: sync objects are shared between contexts that share objects (cl-gl-sharing) — lab i81c — runtime 271
 A fence was valid only in the context that made it. Resolve asks for its fences in another one, never got an answer and never used a
 texture again: 9.2 GB for one 1080p clip and "Your GPU memory is full", with CUDA on 270 as well. With the patch 1.1 GB (CUDA) and 1.3 GB (OpenCL), steady.
 Kill switch NEUTRON_GL_SHARE_SYNCS=0. Files: opengl32/{wgl.c,thunks.c,make_opengl}. Module: opengl32.dll, x86_64 and i386.
 
-### `...d05-crsh.mypatch` (2026-12-23) — kernelbase, ntdll: a crashed process ends, whatever locks its threads hold (crash-exit) — lab crash — branch crash-exit, NOT in a release
+### `...d05-crsh.mypatch` (2026-12-23) — kernelbase, ntdll: a crashed process ends, whatever locks its threads hold (crash-exit) — lab crash — branch crash-exit, runtime 271
 A program that crashed inside the heap stayed on the screen, frozen, forever (Neutron#82): no debugger was ever started. The crashed
 thread started winedbg with HeapAlloc() and CreateProcessW(). With a damaged heap that crashed again and the thread waited for an
 event only it could set; with the heap, loader or PEB lock held by another thread it waited for that thread. The debugger is now
@@ -3153,3 +3153,10 @@ AeDebug\Auto = 0 (not the default) still shows its question box from the crashed
 Not measured on Windows. No live proof in an Adobe app yet.
 Kill switch NEUTRON_CRASH_EXIT=0 (read at the crash, and by the debugger). Files: kernelbase/debug.c, ntdll/{loader.c,ntdll_misc.h,process.c}.
 Modules: kernelbase, ntdll, x86_64 and i386.
+
+### `...d06-plag.mypatch` (2026-12-24) — winepulse: the sound clock keeps up with a slow sound server (pulse-catchup) — lab i82p — runtime 271
+pulse_timer_loop() moved the app's clock one period per pass, although a pass takes longer than a period once the server's round trip exceeds
+about 5 ms. The clock then ran slow for good; Premiere's playhead jumped back about 200 ms again and again (Neutron#82). Late passes now advance by the
+periods really played, the padding is corrected after an underflow, and data goes out when the server asks. Shared mode only.
+Premiere, same module off / on: +5 ms 0.83 and 0.92x / 1.000x twice, +8 ms 0.55x / 1.000x. Lab only, no sound hardware.
+Kill switch NEUTRON_PULSE_CATCHUP=0. File: winepulse.drv/pulse.c. Module: winepulse.so, x86_64 and i386.
