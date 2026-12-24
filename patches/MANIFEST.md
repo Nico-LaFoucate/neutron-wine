@@ -3136,3 +3136,20 @@ Kill switch NEUTRON_CL_EVENT_CALLBACK=0. Files: opencl/{unix_wrappers.c,unixlib.
 A fence was valid only in the context that made it. Resolve asks for its fences in another one, never got an answer and never used a
 texture again: 9.2 GB for one 1080p clip and "Your GPU memory is full", with CUDA on 270 as well. With the patch 1.1 GB (CUDA) and 1.3 GB (OpenCL), steady.
 Kill switch NEUTRON_GL_SHARE_SYNCS=0. Files: opengl32/{wgl.c,thunks.c,make_opengl}. Module: opengl32.dll, x86_64 and i386.
+
+### `...d05-crsh.mypatch` (2026-12-23) — kernelbase, ntdll: a crashed process ends, whatever locks its threads hold (crash-exit) — lab crash — branch crash-exit, NOT in a release
+A program that crashed inside the heap stayed on the screen, frozen, forever (Neutron#82): no debugger was ever started. The crashed
+thread started winedbg with HeapAlloc() and CreateProcessW(). With a damaged heap that crashed again and the thread waited for an
+event only it could set; with the heap, loader or PEB lock held by another thread it waited for that thread. The debugger is now
+started without the heap and without a lock of the process, and the debugger's break-in thread skips the DLL notifications, for which it
+needed the heap and the loader lock (winedbg gave up after 10 s without a backtrace). No time limit added. A program's own
+unhandled exception filter and debugged programs are unchanged. winedbg's crash dialog is unchanged too: with a display, the process ends
+when the dialog is closed. Applies after c99-ldrr and d00-sehd.
+Test build/tests/crash-exit (own console programs), hung runs on 270 / patched, n=5 each: damaged heap 5/0, heap lock elsewhere 5/0
+and 5/0, loader lock elsewhere 5/0 and 5/0, PEB lock elsewhere 5/0, five threads + heap lock 5/0. Heap or loader lock held by the
+crashed thread itself: 10 s without a backtrace, now under 0.3 s with one. 13 other cases: the same before and after.
+Still through CreateProcessW(): an AeDebug debugger given by a relative path, or by a name that is not in a system directory.
+AeDebug\Auto = 0 (not the default) still shows its question box from the crashed process.
+Not measured on Windows. No live proof in an Adobe app yet.
+Kill switch NEUTRON_CRASH_EXIT=0 (read at the crash, and by the debugger). Files: kernelbase/debug.c, ntdll/{loader.c,ntdll_misc.h,process.c}.
+Modules: kernelbase, ntdll, x86_64 and i386.
