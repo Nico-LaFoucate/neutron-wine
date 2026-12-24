@@ -3172,3 +3172,14 @@ Not covered, the same on 271: FIFO presents to a hidden window block forever wit
 refresh rate while hidden stays still after it is shown until Mesa's target times are reached. No graphics card driver or real application tested yet.
 Test build/tests/client-park (vkt.c Vulkan and glt.c OpenGL Windows programs, ct.c native client).
 Kill switch NEUTRON_CLIENT_PARK=0. Files: winewayland.drv/{wayland_surface.c,waylanddrv.h}. Module: winewayland.so, x86_64 and i386.
+
+### `...d11-hpace.mypatch` (2026-12-24) — win32u: vsynced Vulkan presents to a hidden window run at the display's speed (hidden-pace) — lab r272g — runtime 272
+A window that kept presenting FIFO while hidden stood still after it was shown on GNOME (Mesa's target times had run ahead of the clock); Direct3D 11
+programs with Present(1) hung. While a window is hidden, or inside a hidden or minimized one, the host now gets MAILBOX or IMMEDIATE per present
+(VK_EXT_swapchain_maintenance1, turned on by us when the program did not), and vkAcquireNextImage* hands out images at the refresh rate, at most 60 per second.
+Back to FIFO with the first present after the window is shown. Pacing alone was not enough: 4 of 10 runs of shown / hidden / shown still stood still.
+Nested desktops, software Vulkan, 271 / patched: GNOME 48.7 and 51 lost or still / right picture, first new frame on screen after 9 to 41 ms;
+KWin hidden 22 to 29 per second / 58 to 61, sixth new image after 77 to 149 ms / 33 to 52 ms. No graphics card driver or real application tested yet.
+Not covered: hidden after being shown without fifo-v1 (sway) still blocks; minimizing on GNOME still ends a FIFO program; OpenGL.
+Test build/tests/client-park (vkt.c Vulkan, dxt.c Direct3D 11; both run on Windows; selfstack.c prints the stack of a hanging glt).
+Kill switch NEUTRON_HIDDEN_PACE=0. File: win32u/vulkan.c. Module: win32u.so, x86_64 and i386.

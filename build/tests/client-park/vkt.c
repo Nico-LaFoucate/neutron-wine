@@ -12,6 +12,12 @@
    minimize  minimize / restore while presenting
    destroy   the window is destroyed while a second thread presents
    exit      the process exits while a second thread presents, window hidden
+   hold      shown 1 s, hidden for SECONDS (or VKT_HIDDEN), shown again
+   covered   a second window as large as the screen lies over it for SECONDS, then goes away
+   multi     three hidden windows, their swap chains presented in one call, then shown
+   poll      hidden, acquire with timeout 0 and with 3 ms: counts the answers
+   VKT_NEWCHAIN=1 makes the swap chain again right after the window is shown (late, child).
+   first picture = from ShowWindow until so many new frames were acquired that one of them has been on screen and was replaced.
    Colors: hidden phase red, shown phase green, end picture blue. */
 #include <windows.h>
 #include <stdio.h>
@@ -28,7 +34,7 @@ FN(D)
 static VkInstance inst; static VkPhysicalDevice pd; static VkDevice d; static VkQueue qu; static VkSurfaceKHR s; static VkSwapchainKHR ch;
 static VkImage im[8]; static uint32_t nim; static VkFence f; static VkCommandBuffer cb; static VkPresentModeKHR pm; static HWND w; static const char *mode;
 static VkExtent2D ext; static float col[4]={1,0,0,1}; static volatile LONG stop, frames, dead; static LARGE_INTEGER qf;
-static int pace;
+static int pace; static double tshow; static int nshow;
 static double now(void){LARGE_INTEGER t;QueryPerformanceCounter(&t);return t.QuadPart*1000.0/qf.QuadPart;}
 static void pump(void){MSG m;while(PeekMessageA(&m,0,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageA(&m);}}
 static void color(float r,float g,float b){col[0]=r;col[1]=g;col[2]=b;}
@@ -53,17 +59,37 @@ static int frame(double *ma,double *mp,int *e){
  b.oldLayout=b.newLayout; b.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask=0; vkCmdPipelineBarrier(cb,0x1000,0x2000,0,0,0,0,0,1,&b); vkEndCommandBuffer(cb);
  VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount=1; si.pCommandBuffers=&cb; vkQueueSubmit(qu,1,&si,0); vkQueueWaitIdle(qu);
  VkPresentInfoKHR p={VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; p.swapchainCount=1; p.pSwapchains=&ch; p.pImageIndices=&k; t=now(); r=vkQueuePresentKHR(qu,&p); a=now()-t; if(a>*mp)*mp=a;
- if(r<0){*e=r;return -1;} InterlockedIncrement(&frames); if(pace) Sleep(pace); return 1;}
+ if(r<0){*e=r;return -1;} InterlockedIncrement(&frames); if(tshow&&++nshow==(int)nim+2){ printf("%s first picture %.0f ms after ShowWindow\n",mode,now()-tshow); fflush(stdout); tshow=0; } if(pace) Sleep(pace); return 1;}
 static int phase(const char *name,double ms,int *err){
  double t0=now(),ma=0,mp=0; int n=0,to=0,re=0,e=0; while(now()-t0<ms){ pump(); int r=frame(&ma,&mp,&e); if(r>0)n++; else if(!r)to++; else { if(e!=VK_ERROR_OUT_OF_DATE_KHR||re++>400||mkchain()<0) break; e=0; } }
  double sec=(now()-t0)/1000; printf("%s %s %s: %d frames %.2f s = %.1f/s, longest acquire %.0f present %.0f ms, %d timeouts, %d new chains, error %d\n",mode,pm==VK_PRESENT_MODE_FIFO_KHR?"fifo":"mailbox",name,n,sec,n/sec,ma,mp,to,re,e); fflush(stdout); if(err)*err=e; return n;}
+/* three windows, one present call; ends the process */
+static void multi(HINSTANCE hi,double S){
+ HWND hw[3]; VkSurfaceKHR su[3]; VkSwapchainKHR sc[3]; VkImage mi[3][8]; 
+ for(int i=0;i<3;i++){ hw[i]=CreateWindowA("vkt","vkt m",WS_OVERLAPPEDWINDOW,60+i*420,520,400,300,0,0,hi,0); VkWin32SurfaceCreateInfoKHR ci={VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR}; ci.hinstance=hi; ci.hwnd=hw[i]; vkCreateWin32SurfaceKHR(inst,&ci,0,&su[i]);
+  VkBool32 sup; vkGetPhysicalDeviceSurfaceSupportKHR(pd,0,su[i],&sup); s=su[i]; ch=0; mkchain(); sc[i]=ch; memcpy(mi[i],im,sizeof(im)); }
+ for(int ph=0;ph<2;ph++){ int n=0,to=0; double t0; if(ph){ for(int i=0;i<3;i++) ShowWindow(hw[i],SW_SHOW); color(0,1,0); } t0=now();
+  while(now()-t0<S){ uint32_t k[3]; pump(); for(int i=0;i<3;i++){ VkResult r; while((r=vkAcquireNextImageKHR(d,sc[i],500000000ull,0,f,&k[i]))==VK_TIMEOUT||r==VK_NOT_READY) if(++to>20){puts("multi stuck");ExitProcess(1);} if(r<0){printf("multi acquire %d\n",r);ExitProcess(1);} vkWaitForFences(d,1,&f,1,~0ull); vkResetFences(d,1,&f); }
+   VkCommandBufferBeginInfo bi={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb,&bi); VkClearColorValue cv; memcpy(&cv,col,16);
+   for(int i=0;i<3;i++){ VkImageMemoryBarrier b={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.image=mi[i][k[i]]; b.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; b.subresourceRange.aspectMask=1; b.subresourceRange.levelCount=1; b.subresourceRange.layerCount=1;
+    vkCmdPipelineBarrier(cb,1,0x1000,0,0,0,0,0,1,&b); vkCmdClearColorImage(cb,b.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&cv,1,&b.subresourceRange); b.oldLayout=b.newLayout; b.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask=0; vkCmdPipelineBarrier(cb,0x1000,0x2000,0,0,0,0,0,1,&b); }
+   vkEndCommandBuffer(cb); VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount=1; si.pCommandBuffers=&cb; vkQueueSubmit(qu,1,&si,0); vkQueueWaitIdle(qu);
+   VkPresentInfoKHR p={VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; p.swapchainCount=3; p.pSwapchains=sc; p.pImageIndices=k; VkResult r=vkQueuePresentKHR(qu,&p); if(r<0){printf("multi present %d\n",r);ExitProcess(1);} n++; }
+  printf("multi %s: %d frames = %.1f/s, %d timeouts\n",ph?"shown":"hidden",n,n*1000/(now()-t0),to); fflush(stdout); }
+ printf("multi PICTURE NOW\n"); fflush(stdout); double t0=now(); while(now()-t0<1500){pump();Sleep(20);} printf("multi END ok\n"); fflush(stdout); ExitProcess(0); }
+static void poll(double S){ for(int ph=0;ph<2;ph++){ int ok=0,nr=0,ot=0; double t0=now(),longest=0; while(now()-t0<S){ uint32_t k; double t=now(); pump(); VkResult r=vkAcquireNextImageKHR(d,ch,ph?3000000ull:0,0,f,&k); t=now()-t; if(t>longest)longest=t;
+   if(r==(ph?VK_TIMEOUT:VK_NOT_READY)){nr++; if(!ph)Sleep(1); continue;} if(r<0||r==VK_TIMEOUT||r==VK_NOT_READY){ot++;continue;} vkWaitForFences(d,1,&f,1,~0ull); vkResetFences(d,1,&f);
+   VkPresentInfoKHR p={VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; p.swapchainCount=1; p.pSwapchains=&ch; p.pImageIndices=&k; 
+   VkCommandBufferBeginInfo bi={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb,&bi); VkImageMemoryBarrier b={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.image=im[k]; b.subresourceRange.aspectMask=1; b.subresourceRange.levelCount=1; b.subresourceRange.layerCount=1; vkCmdPipelineBarrier(cb,1,0x2000,0,0,0,0,0,1,&b); vkEndCommandBuffer(cb);
+   VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount=1; si.pCommandBuffers=&cb; vkQueueSubmit(qu,1,&si,0); vkQueueWaitIdle(qu); if(vkQueuePresentKHR(qu,&p)<0) ot++; else ok++; }
+  printf("poll timeout %d ms: %.1f frames/s, %d times not ready, %d other answers, longest acquire %.1f ms\n",ph?3:0,ok*1000/S,nr,ot,longest); fflush(stdout);} }
 static DWORD WINAPI thr(void *a){ double ma=0,mp=0; int e=0,to=0,errs=0; while(!stop){ int r=frame(&ma,&mp,&e); if(!r)to++; if(r<0){ errs++; if(e==VK_ERROR_OUT_OF_DATE_KHR){ if(mkchain()<0) break; } else break; } }
  printf("%s thread: %ld frames, longest acquire %.0f present %.0f ms, %d timeouts, %d errors, last %d\n",mode,frames,ma,mp,to,errs,e); fflush(stdout); dead=1; return 0;}
 int main(int c,char **v){
  mode=v[1]; pm=c>2&&!strcmp(v[2],"mailbox")?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR; double S=(c>3?atof(v[3]):3)*1000; QueryPerformanceFrequency(&qf); if(getenv("VKT_PACE")) pace=atoi(getenv("VKT_PACE")); /* an application that draws at its own rate */
 #define M(x) (!strcmp(mode,x))
  WNDCLASSA wc={0}; wc.lpfnWndProc=DefWindowProcA; wc.hInstance=GetModuleHandleA(0); wc.lpszClassName="vkt"; wc.hbrBackground=(HBRUSH)GetStockObject(LTGRAY_BRUSH); RegisterClassA(&wc);
- BOOL hid=M("hidden")||M("late")||M("child")||M("still")||M("exit"), kid=M("child")||M("reparent");
+ BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit"), kid=M("child")||M("reparent");
  HWND top=CreateWindowA("vkt","vkt one",WS_OVERLAPPEDWINDOW|(hid?0:WS_VISIBLE),60,60,500,400,0,0,wc.hInstance,0), top2=0, top3=0; w=top;
  if(M("reparent")){ top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); top3=CreateWindowA("vkt","vkt three",WS_OVERLAPPEDWINDOW,700,560,500,400,0,0,wc.hInstance,0);}
  if(kid) w=CreateWindowA("vkt","c",WS_CHILD|WS_VISIBLE,40,40,300,200,top,0,wc.hInstance,0);
@@ -82,11 +108,15 @@ int main(int c,char **v){
  VkCommandBufferAllocateInfo ca={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ca.commandPool=cp; ca.commandBufferCount=1; vkAllocateCommandBuffers(d,&ca,&cb);
  printf("%s on %s, %u images\n",mode,pp.deviceName,nim); fflush(stdout); int bad=0,e;
 #define P(nm,ms) do{phase(nm,ms,&e); if(e)bad=1;}while(0)
+ if(M("multi")) multi(wc.hInstance,S/2);
+ if(M("poll")){ poll(S/2); printf("poll END ok\n"); fflush(stdout); ExitProcess(0); }
  if(M("hidden")||M("shown")){ if(M("shown"))color(0,1,0); P(mode,S); }
- else if(M("late")||M("child")){ P("hidden",S/2); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown",S/2); }
+ else if(M("late")||M("child")){ P("hidden",getenv("VKT_HIDDEN")?atof(getenv("VKT_HIDDEN"))*1000:S/2); tshow=now(); ShowWindow(top,SW_SHOW); if(getenv("VKT_NEWCHAIN")) mkchain(); color(0,1,0); P("shown",S/2); }
  else if(M("still")){ double a=0,b=0; for(int i=0;i<3;i++) if(frame(&a,&b,&e)<0) bad=1; Sleep(300); ShowWindow(top,SW_SHOW); }
- else if(M("toggle")){ for(int i=0;i<10&&!bad;i++){ ShowWindow(top,SW_HIDE); color(1,0,0); P("hidden",150); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown",150);} }
+ else if(M("toggle")){ for(int i=0;i<10&&!bad;i++){ ShowWindow(top,SW_HIDE); color(1,0,0); P("hidden",getenv("VKT_PHASE")?atof(getenv("VKT_PHASE")):150); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown",150);} }
  else if(M("reparent")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ SetParent(w,top2); P("in two",250); SetParent(w,top3); P("in hidden three",250); SetParent(w,top); P("in one",250);} }
+ else if(M("hold")){ color(0,1,0); P("shown first",1000); ShowWindow(top,SW_HIDE); color(1,0,0); P("hidden",getenv("VKT_HIDDEN")?atof(getenv("VKT_HIDDEN"))*1000:S); tshow=now(); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown again",1000); }
+ else if(M("covered")){ color(0,1,0); P("in view",700); HWND o=CreateWindowA("vkt","cover",WS_POPUP|WS_VISIBLE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),0,0,wc.hInstance,0); SetForegroundWindow(o); P("settling",500); P("covered",S); DestroyWindow(o); SetForegroundWindow(top); P("in view again",1000); }
  else if(M("resize")){ color(0,1,0); for(int i=0;i<30&&!bad;i++){ SetWindowPos(top,0,0,0,400+(i%10)*30,300+(i%7)*30,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE); P("resize",100);} }
  else if(M("minimize")){ color(0,1,0); for(int i=0;i<4&&!bad;i++){ ShowWindow(top,SW_MINIMIZE); P("minimized",400); ShowWindow(top,SW_RESTORE); P("restored",400);} }
  else { HANDLE t=CreateThread(0,0,thr,0,0,0); color(0,1,0);
