@@ -3178,7 +3178,7 @@ engine's clock and wraps at 32 bits. What the sound server and the hardware stil
 Test program, 271 / new: up to 114 ms / 14 ms ahead, 20 of 82 checks failed / 0. Silent private sound server only, no real app.
 Kill switch NEUTRON_WINMM_PLAYED_POSITION=0. File: winmm/waveform.c. Module: winmm.dll.
 
-### `...d12-glat.mypatch` (2026-12-24) — opengl32: keep the whole attribute list of a context — lab pr25disp — not built yet
+### `...d14-glat.mypatch` (2026-12-24) — opengl32: keep the whole attribute list of a context — lab pr25disp — not built yet
 The saved list ended at the first 0, also a value, so a context made again after wglShareLists lost its compatibility profile and glBegin drew nothing (black
 Premiere monitors on Adobe's OpenGL display without CUDA). Now it is copied in name and value pairs. Small program and Premiere 2025: missing 2 of 2, there 2 of 2.
 64-bit only; no AMD or Intel card. Mesa without it: MESA_GL_VERSION_OVERRIDE=4.6COMPAT. No kill switch. File: opengl32/unix_wgl.c. Module: opengl32.so.
