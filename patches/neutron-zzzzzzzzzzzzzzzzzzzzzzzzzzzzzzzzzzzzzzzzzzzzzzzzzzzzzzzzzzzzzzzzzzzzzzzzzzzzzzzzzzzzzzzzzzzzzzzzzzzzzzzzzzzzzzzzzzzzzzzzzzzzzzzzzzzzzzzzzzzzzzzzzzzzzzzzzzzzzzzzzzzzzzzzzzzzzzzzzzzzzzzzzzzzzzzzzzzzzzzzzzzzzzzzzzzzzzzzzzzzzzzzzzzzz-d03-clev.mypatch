@@ -1,0 +1,200 @@
+opencl: clSetEventCallback (it always failed with CL_INVALID_OPERATION)
+
+With its OpenCL contexts created, DaVinci Resolve still showed no picture (GitHub Neutron#81): it sets a callback on the event
+of each asynchronous read back, takes the error for a failure of the GPU, and its GPU thread ends ("Unhandled board manager
+exception").
+
+clSetEventCallback was a stub. The host may call back from a thread that is not a Wine thread, so its callback only puts
+the message in the queue that the context messages (NEUTRON_CL_NOTIFY) already use, and the PE thread of opencl.dll calls the
+application's function. The event keeps a reference of ours until that function has returned.
+
+All callbacks come from one thread, one after the other. The status is the one the host gives: for a user event set to an
+error, NVIDIA's Linux driver passes 0, to a native program too.
+
+clSetMemObjectDestructorCallback, clCompileProgram and clLinkProgram are still stubs.
+
+Kill switch NEUTRON_CL_EVENT_CALLBACK=0: CL_INVALID_OPERATION, as before.
+
+--- a/dlls/opencl/make_opencl
++++ b/dlls/opencl/make_opencl
+@@ -366,6 +366,9 @@
+             "clEnqueueReleaseGLObjects" => 1,
+             "clGetGLObjectInfo" => 1,
+             "clGetGLTextureInfo" => 1,
++
++            # NEUTRON (Neutron#81): starts the thread that calls the application's functions
++            "clSetEventCallback" => 1,
+         );
+     my $name = shift;
+ 
+@@ -697,6 +700,8 @@
+     uint32_t cb;
+     UINT64 pfn;
+     UINT64 user_data;
++    UINT64 event;
++    int32_t event_status;
+ };
+ 
+ EOF
+--- a/dlls/opencl/pe_thunks.c
++++ b/dlls/opencl/pe_thunks.c
+@@ -732,16 +732,6 @@
+     return __retval;
+ }
+ 
+-cl_int WINAPI clSetEventCallback( cl_event event, cl_int command_exec_callback_type, void (WINAPI* pfn_notify)(cl_event event, cl_int event_command_status, void *user_data), void* user_data )
+-{
+-    cl_int __retval;
+-    struct clSetEventCallback_params params = { event, command_exec_callback_type, pfn_notify, user_data };
+-    TRACE( "(%p, %d, %p, %p)\n", event, command_exec_callback_type, pfn_notify, user_data );
+-    __retval = OPENCL_CALL( clSetEventCallback, &params );
+-    TRACE( "returning %d\n", __retval );
+-    return __retval;
+-}
+-
+ cl_int WINAPI clSetKernelArg( cl_kernel kernel, cl_uint arg_index, size_t arg_size, const void* arg_value )
+ {
+     cl_int __retval;
+--- a/dlls/opencl/pe_wrappers.c
++++ b/dlls/opencl/pe_wrappers.c
+@@ -913,6 +913,16 @@
+             continue;
+         }
+         if (status) break;
++        if (params.event)
++        {
++            void (WINAPI *event_pfn)(cl_event, cl_int, void *) = (void *)(UINT_PTR)params.pfn;
++            struct clReleaseEvent_params release = { (cl_event)(UINT_PTR)params.event };
++
++            TRACE( "event %p status %d: calling %p\n", release.event, (int)params.event_status, event_pfn );
++            event_pfn( release.event, params.event_status, (void *)(UINT_PTR)params.user_data );
++            OPENCL_CALL( clReleaseEvent, &release );
++            continue;
++        }
+         pfn = (void *)(UINT_PTR)params.pfn;
+         WARN( "driver message for callback %p (user data %p): %s\n", pfn, (void *)(UINT_PTR)params.user_data,
+               debugstr_a( buffer ) );
+@@ -939,11 +949,26 @@
+     return TRUE;
+ }
+ 
++static INIT_ONCE notify_once = INIT_ONCE_STATIC_INIT;
++
+ static void init_notify( void *pfn_notify )
+ {
+-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    if (pfn_notify && notify_enabled()) InitOnceExecuteOnce( &notify_once, start_notify_thread, NULL, NULL );
++}
++
++/* the same thread also calls the event callbacks, see wrap_clSetEventCallback */
++cl_int WINAPI clSetEventCallback( cl_event event, cl_int type,
++                                  void (WINAPI *pfn_notify)(cl_event event, cl_int event_command_status, void *user_data),
++                                  void *user_data )
++{
++    struct clSetEventCallback_params params = { event, type, pfn_notify, user_data };
++    cl_int ret;
+ 
+-    if (pfn_notify && notify_enabled()) InitOnceExecuteOnce( &once, start_notify_thread, NULL, NULL );
++    TRACE( "(%p, %d, %p, %p)\n", event, type, pfn_notify, user_data );
++    InitOnceExecuteOnce( &notify_once, start_notify_thread, NULL, NULL );
++    ret = OPENCL_CALL( clSetEventCallback, &params );
++    TRACE( "returning %d\n", ret );
++    return ret;
+ }
+ 
+ 
+--- a/dlls/opencl/unixlib.h
++++ b/dlls/opencl/unixlib.h
+@@ -816,6 +816,8 @@
+     uint32_t cb;
+     UINT64 pfn;
+     UINT64 user_data;
++    UINT64 event;
++    int32_t event_status;
+ };
+ 
+ enum opencl_funcs
+--- a/dlls/opencl/unix_wrappers.c
++++ b/dlls/opencl/unix_wrappers.c
+@@ -62,6 +62,8 @@
+     UINT64 user_data;
+     uint32_t errinfo_len;
+     uint32_t cb;
++    cl_event event;      /* set for an event callback, which has no text */
++    cl_int event_status;
+     char data[1];
+ };
+ 
+@@ -98,6 +100,8 @@
+     msg->user_data = target->user_data;
+     msg->errinfo_len = len;
+     msg->cb = cb;
++    msg->event = NULL;
++    msg->event_status = 0;
+     if (len) memcpy( msg->data, errinfo, len );
+     msg->data[len] = 0;
+     if (cb) memcpy( msg->data + len + 1, private_info, cb );
+@@ -149,6 +153,8 @@
+     params->cb = msg->cb;
+     params->pfn = msg->pfn;
+     params->user_data = msg->user_data;
++    params->event = (UINT_PTR)msg->event;
++    params->event_status = msg->event_status;
+     free( msg );
+     return STATUS_SUCCESS;
+ }
+@@ -182,10 +188,52 @@
+     return CL_INVALID_OPERATION;
+ }
+ 
++/* NEUTRON (GitHub Neutron#81): clSetEventCallback was a stub that returned CL_INVALID_OPERATION. DaVinci Resolve sets
++ * a CL_COMPLETE callback after each asynchronous read back of a frame, takes the error for a failure of the GPU and
++ * ends its GPU thread, so no picture is ever shown. The host may call back from a thread of its own, so the call goes
++ * through the same queue and PE thread as the context messages above. The message is allocated here: the host
++ * callback has nothing left that can fail, an application waiting for the call always gets it. The event has a
++ * reference of ours until the application's function has returned, as the handle it is given must be valid there.
++ * NEUTRON_CL_EVENT_CALLBACK=0 restores the stub. */
++static void CL_CALLBACK host_event_notify( cl_event event, cl_int status, void *user_data )
++{
++    struct notify_msg *msg = user_data;
++
++    msg->event_status = status;
++    pthread_mutex_lock( &notify_mutex );
++    list_add_tail( &notify_msgs, &msg->entry );
++    pthread_cond_signal( &notify_cond );
++    pthread_mutex_unlock( &notify_mutex );
++}
++
+ NTSTATUS wrap_clSetEventCallback( void *args )
+ {
+-    FIXME( "not yet implemented\n" );
+-    return CL_INVALID_OPERATION;
++    struct clSetEventCallback_params *params = args;
++    const char *env = getenv( "NEUTRON_CL_EVENT_CALLBACK" );
++    struct notify_msg *msg;
++    cl_int ret;
++
++    if (env && env[0] == '0')
++    {
++        FIXME( "turned off by NEUTRON_CL_EVENT_CALLBACK=0\n" );
++        return CL_INVALID_OPERATION;
++    }
++    if (!params->pfn_notify) return CL_INVALID_VALUE;
++    if (!(msg = calloc( 1, sizeof(*msg) ))) return CL_OUT_OF_HOST_MEMORY;
++    msg->pfn = (UINT_PTR)params->pfn_notify;
++    msg->user_data = (UINT_PTR)params->user_data;
++    msg->event = params->event;
++    if ((ret = clRetainEvent( params->event )))
++    {
++        free( msg );
++        return ret;
++    }
++    if ((ret = clSetEventCallback( params->event, params->command_exec_callback_type, host_event_notify, msg )))
++    {
++        clReleaseEvent( params->event );
++        free( msg );
++    }
++    return ret;
+ }
+ 
+ NTSTATUS wrap_clSetMemObjectDestructorCallback( void *args )

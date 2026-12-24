@@ -1,0 +1,360 @@
+opengl32: sync objects are shared between contexts that share objects
+
+DaVinci Resolve filled the GPU's memory while it played: one 8 second 1920x1080 clip took 9.2 GB on a 12 GB card within half a
+minute, then "Your GPU memory is full" (found while working on GitHub Neutron#81; with CUDA as well as with OpenCL).
+
+Resolve makes a fence for each displayed frame in its window thread. Its GPU thread, with another context that shares
+objects, asks with glGetSynciv whether the fence is signaled before it uses the frame's texture again. OpenGL shares sync
+objects between such contexts. Wine kept the handles in a table of the context that made them, so in the other one the handle
+was invalid: GL_INVALID_VALUE and no result. No texture was ever used again, each frame got a new one.
+
+The table now belongs to the contexts that share (wglShareLists, wglCreateContextAttribsARB) and lives as long as any of
+them. It holds 8192 objects; it was 1024 for each context. glDeleteSync(0) no longer sets an error, as specified.
+
+Kill switch NEUTRON_GL_SHARE_SYNCS=0: a table for each context, as before.
+
+--- a/dlls/opengl32/make_opengl
++++ b/dlls/opengl32/make_opengl
+@@ -237,6 +237,7 @@
+      "wglCreateContextAttribsARB" => 1,
+      "wglCreatePbufferARB" => 1,
+      "wglDeleteContext" => 1,
++     "wglShareLists" => 1,
+      "wglDestroyPbufferARB" => 1,
+      "wglGetPixelFormat" => 1,
+      "wglGetPixelFormatAttribfvARB" => 1,
+--- a/dlls/opengl32/thunks.c
++++ b/dlls/opengl32/thunks.c
+@@ -36,17 +36,6 @@
+     return args.ret;
+ }
+ 
+-BOOL WINAPI wglShareLists( HGLRC hrcSrvShare, HGLRC hrcSrvSource )
+-{
+-    struct wglShareLists_params args = { .teb = NtCurrentTeb() };
+-    NTSTATUS status;
+-    TRACE( "hrcSrvShare %p, hrcSrvSource %p\n", hrcSrvShare, hrcSrvSource );
+-    if (!get_context_from_handle( hrcSrvShare, &args.hrcSrvShare )) return 0;
+-    if (!get_context_from_handle( hrcSrvSource, &args.hrcSrvSource )) return 0;
+-    if ((status = UNIX_CALL( wglShareLists, &args ))) WARN( "wglShareLists returned %#lx\n", status );
+-    return args.ret;
+-}
+-
+ void WINAPI glAccum( GLenum op, GLfloat value )
+ {
+     struct glAccum_params args = { .teb = NtCurrentTeb(), .op = op, .value = value };
+--- a/dlls/opengl32/wgl.c
++++ b/dlls/opengl32/wgl.c
+@@ -302,12 +302,52 @@
+     return args.ret;
+ }
+ 
++/* NEUTRON (GitHub Neutron#81): each context had its own table of GL sync handles, but sync objects belong to a share
++ * group like textures and buffers do (OpenGL 4.6 core specification, chapter 5). A fence made with one context was an
++ * invalid handle (GL_INVALID_VALUE, no result) in every other context that shares with it. DaVinci Resolve makes a
++ * fence for each displayed frame in its window thread and asks for its state in its GPU thread, before it uses the
++ * frame's texture again: no fence was ever signaled, so each frame got a new texture, until the GPU had no memory
++ * left. The table is now one for the contexts that share, and lives as long as any of them. The objects are not freed
++ * one by one: a thread may still be using the one another thread deletes.
++ * NEUTRON_GL_SHARE_SYNCS=0 gives each context its own table again. */
++struct sync_group
++{
++    LONG refcount;                /* contexts; under wgl_cs like the rest */
++    struct
++    {
++        UINT handle;
++        UINT next_free;           /* index + 1 */
++        struct __GLsync sync;
++    } entries[8192];
++    UINT next_free;
++    UINT count;
++};
++
+ struct context
+ {
+     struct opengl_client_context base;
+-    struct handle_table syncs;
++    struct sync_group *syncs;
+ };
+ 
++static BOOL share_syncs(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_GL_SHARE_SYNCS" );
++        enabled = !(env && *env == '0');
++        if (!enabled) WARN( "NEUTRON_GL_SHARE_SYNCS=0: sync objects are not shared between contexts\n" );
++    }
++    return enabled;
++}
++
++/* called with wgl_cs held */
++static void release_sync_group( struct sync_group *group )
++{
++    if (group && !--group->refcount) free( group );
++}
++
+ static struct context *context_from_opengl_client_context( struct opengl_client_context *base )
+ {
+     return CONTAINING_RECORD( base, struct context, base );
+@@ -355,14 +395,8 @@
+ {
+     struct context *context = context_from_opengl_client_context( ptr->context );
+ 
+-    for (int i = 0; i < context->syncs.count; i++)
+-    {
+-        struct handle_entry *entry = context->syncs.handles + i;
+-        if (LOWORD(entry->handle) == 0xffff) continue;
+-        free( entry->user_data );
+-    }
+-
+     EnterCriticalSection( &wgl_cs );
++    release_sync_group( context->syncs );
+     free_handle( &contexts, ptr );
+     LeaveCriticalSection( &wgl_cs );
+     free( context );
+@@ -417,6 +451,30 @@
+     return wglCreateContextAttribsARB( hdc, NULL, attribs );
+ }
+ 
++/* the table of a context is made with its first sync object, or when it starts sharing. Called with wgl_cs held */
++static struct sync_group *get_sync_group( struct context *context )
++{
++    if (!context->syncs && (context->syncs = calloc( 1, sizeof(*context->syncs) ))) context->syncs->refcount = 1;
++    return context->syncs;
++}
++
++/* source now shares its objects with share */
++static void join_sync_group( HGLRC share, HGLRC source )
++{
++    struct context *from = context_from_handle( share ), *to = context_from_handle( source );
++    struct sync_group *group;
++
++    if (!from || !to || from == to || !share_syncs()) return;
++    EnterCriticalSection( &wgl_cs );
++    if ((group = get_sync_group( from )) && group != to->syncs)
++    {
++        group->refcount++;
++        release_sync_group( to->syncs );
++        to->syncs = group;
++    }
++    LeaveCriticalSection( &wgl_cs );
++}
++
+ HGLRC WINAPI wglCreateContextAttribsARB( HDC hdc, HGLRC share, const int *attribs )
+ {
+     struct wglCreateContextAttribsARB_params args = { .teb = NtCurrentTeb(), .hDC = hdc, .attribList = attribs };
+@@ -436,11 +494,29 @@
+     if ((status = UNIX_CALL( wglCreateContextAttribsARB, &args ))) WARN( "wglCreateContextAttribsARB returned %#lx\n", status );
+     assert( args.ret == &ptr->context->obj || !args.ret );
+ 
+-    if (!status && args.ret) return UlongToHandle( ptr->handle );
++    if (!status && args.ret)
++    {
++        if (share) join_sync_group( share, UlongToHandle( ptr->handle ) );
++        return UlongToHandle( ptr->handle );
++    }
+     free_client_context( ptr );
+     return NULL;
+ }
+ 
++BOOL WINAPI wglShareLists( HGLRC share, HGLRC source )
++{
++    struct wglShareLists_params args = { .teb = NtCurrentTeb() };
++    NTSTATUS status;
++
++    TRACE( "share %p, source %p\n", share, source );
++
++    if (!get_context_from_handle( share, &args.hrcSrvShare )) return FALSE;
++    if (!get_context_from_handle( source, &args.hrcSrvSource )) return FALSE;
++    if ((status = UNIX_CALL( wglShareLists, &args ))) WARN( "wglShareLists returned %#lx\n", status );
++    if (!status && args.ret) join_sync_group( share, source );
++    return args.ret;
++}
++
+ BOOL WINAPI wglDeleteContext( HGLRC handle )
+ {
+     TEB *teb = NtCurrentTeb();
+@@ -2425,12 +2501,16 @@
+ 
+ static GLsync sync_from_handle( GLsync handle )
+ {
+-    struct handle_entry *ptr;
++    UINT index = LOWORD( handle ) - 1;
+     struct context *ctx;
++    GLsync sync = NULL;
+ 
+     if (!(ctx = context_from_handle( NtCurrentTeb()->glCurrentRC ))) return NULL;
+-    if (!(ptr = get_handle_ptr( &ctx->syncs, handle ))) return NULL;
+-    return ptr->user_data;
++    EnterCriticalSection( &wgl_cs );
++    if (ctx->syncs && index < ctx->syncs->count && ULongToHandle( ctx->syncs->entries[index].handle ) == handle)
++        sync = &ctx->syncs->entries[index].sync;
++    LeaveCriticalSection( &wgl_cs );
++    return sync;
+ }
+ 
+ BOOL get_sync_from_handle( GLsync handle, GLsync *obj )
+@@ -2439,47 +2519,65 @@
+     return *obj || !handle;
+ }
+ 
+-static struct handle_entry *alloc_client_sync( struct context *ctx )
++static GLsync alloc_client_sync( struct context *ctx, GLsync *sync )
+ {
+-    struct handle_entry *ptr;
+-    GLsync sync;
++    struct sync_group *group;
++    UINT index, handle = 0;
++    WORD generation;
+ 
+-    if (!(sync = calloc( 1, sizeof(*sync) ))) return NULL;
+-    if (!(ptr = alloc_handle( &ctx->syncs, sync )))
++    EnterCriticalSection( &wgl_cs );
++    if ((group = get_sync_group( ctx )))
+     {
+-        free( sync );
+-        return NULL;
++        if ((index = group->next_free)) group->next_free = group->entries[--index].next_free;
++        else if (group->count < ARRAY_SIZE(group->entries)) index = group->count++;
++        else group = NULL;
+     }
++    if (group)
++    {
++        if (!(generation = HIWORD( group->entries[index].handle ) + 1)) generation++;
++        handle = group->entries[index].handle = MAKELONG( index + 1, generation );
++        *sync = &group->entries[index].sync;
++    }
++    LeaveCriticalSection( &wgl_cs );
+ 
+-    return ptr;
++    if (!handle) RtlSetLastWin32Error( ERROR_NOT_ENOUGH_MEMORY );
++    return UlongToHandle( handle );
+ }
+ 
+-static void free_client_sync( struct context *ctx, struct handle_entry *ptr )
++static void free_client_sync( struct context *ctx, GLsync handle )
+ {
+-    GLsync sync = ptr->user_data;
+-    free_handle( &ctx->syncs, ptr );
+-    free( sync );
++    UINT index = LOWORD( handle ) - 1;
++    struct sync_group *group;
++
++    EnterCriticalSection( &wgl_cs );
++    if ((group = ctx->syncs) && index < group->count && ULongToHandle( group->entries[index].handle ) == handle)
++    {
++        group->entries[index].handle |= 0xffff;
++        group->entries[index].next_free = group->next_free;
++        group->next_free = index + 1;
++    }
++    LeaveCriticalSection( &wgl_cs );
+ }
+ 
+ GLsync WINAPI glCreateSyncFromCLeventARB( struct _cl_context *context, struct _cl_event *event, GLbitfield flags )
+ {
+     TEB *teb = NtCurrentTeb();
+     struct glCreateSyncFromCLeventARB_params args = { .teb = teb, .context = context, .event = event, .flags = flags };
+-    struct handle_entry *ptr;
++    GLsync handle, sync;
+     struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "context %p, event %p, flags %d\n", context, event, flags );
+ 
+     if (!(ctx = context_from_handle( teb->glCurrentRC ))) return NULL;
+-    if (!(ptr = alloc_client_sync( ctx ))) return NULL;
+-    args.ret = ptr->user_data;
++    if (!(handle = alloc_client_sync( ctx, &sync ))) return NULL;
++    args.ret = sync;
+ 
+     if ((status = UNIX_CALL( glCreateSyncFromCLeventARB, &args ))) WARN( "glCreateSyncFromCLeventARB returned %#lx\n", status );
+-    assert( args.ret == ptr->user_data || !args.ret );
++    assert( args.ret == sync || !args.ret );
+ 
+-    if (!status && args.ret) return UlongToHandle( ptr->handle );
+-    free_client_sync( ctx, ptr );
++    if (!status && args.ret) return handle;
++    free_client_sync( ctx, handle );
+     return NULL;
+ }
+ 
+@@ -2487,39 +2585,38 @@
+ {
+     TEB *teb = NtCurrentTeb();
+     struct glDeleteSync_params args = { .teb = teb };
+-    struct handle_entry *ptr;
+     struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "sync %p\n", sync );
+ 
+     if (!(ctx = context_from_handle( teb->glCurrentRC ))) return;
+-    if (!(ptr = get_handle_ptr( &ctx->syncs, sync ))) return set_gl_error( GL_INVALID_VALUE );
+-    args.sync = ptr->user_data;
++    if (!sync) return;
++    if (!(args.sync = sync_from_handle( sync ))) return set_gl_error( GL_INVALID_VALUE );
+ 
+     if ((status = UNIX_CALL( glDeleteSync, &args ))) WARN( "glDeleteSync returned %#lx\n", status );
+-    if (!status) free_client_sync( ctx, ptr );
++    if (!status) free_client_sync( ctx, sync );
+ }
+ 
+ GLsync WINAPI glFenceSync( GLenum condition, GLbitfield flags )
+ {
+     TEB *teb = NtCurrentTeb();
+     struct glFenceSync_params args = { .teb = teb, .condition = condition, .flags = flags };
+-    struct handle_entry *ptr;
++    GLsync handle, sync;
+     struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "condition %d, flags %d\n", condition, flags );
+ 
+     if (!(ctx = context_from_handle( teb->glCurrentRC ))) return NULL;
+-    if (!(ptr = alloc_client_sync( ctx ))) return NULL;
+-    args.ret = ptr->user_data;
++    if (!(handle = alloc_client_sync( ctx, &sync ))) return NULL;
++    args.ret = sync;
+ 
+     if ((status = UNIX_CALL( glFenceSync, &args ))) WARN( "glFenceSync returned %#lx\n", status );
+-    assert( args.ret == ptr->user_data || !args.ret );
++    assert( args.ret == sync || !args.ret );
+ 
+-    if (!status && args.ret) return UlongToHandle( ptr->handle );
+-    free_client_sync( ctx, ptr );
++    if (!status && args.ret) return handle;
++    free_client_sync( ctx, handle );
+     return NULL;
+ }
+ 
+@@ -2527,21 +2624,21 @@
+ {
+     TEB *teb = NtCurrentTeb();
+     struct glImportSyncEXT_params args = { .teb = teb, .external_sync_type = external_sync_type, .external_sync = external_sync, .flags = flags };
+-    struct handle_entry *ptr;
++    GLsync handle, sync;
+     struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "external_sync_type %d, external_sync %Id, flags %d\n", external_sync_type, external_sync, flags );
+ 
+     if (!(ctx = context_from_handle( teb->glCurrentRC ))) return NULL;
+-    if (!(ptr = alloc_client_sync( ctx ))) return NULL;
+-    args.ret = ptr->user_data;
++    if (!(handle = alloc_client_sync( ctx, &sync ))) return NULL;
++    args.ret = sync;
+ 
+     if ((status = UNIX_CALL( glImportSyncEXT, &args ))) WARN( "glImportSyncEXT returned %#lx\n", status );
+-    assert( args.ret == ptr->user_data || !args.ret );
++    assert( args.ret == sync || !args.ret );
+ 
+-    if (!status && args.ret) return UlongToHandle( ptr->handle );
+-    free_client_sync( ctx, ptr );
++    if (!status && args.ret) return handle;
++    free_client_sync( ctx, handle );
+     return NULL;
+ }
+ 

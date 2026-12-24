@@ -3118,3 +3118,21 @@ Test build/tests/mme-id-size (own program, null devices): 256 and 268 never ende
 MEASURED on Windows with the same program: 4 bytes for every device, 64-bit and 32-bit, and the loop ends.
 Not proven: Premiere 2020 itself, which was not available.
 Kill switch NEUTRON_WINMM_ID_SIZE=0. File: winmm/waveform.c. Modules: winmm, x86_64 and i386 (i386 unchanged in behavior).
+
+### `...d02-clgl.mypatch` (2026-12-23) — opencl: cl_khr_gl_sharing over host memory copies (cl-gl-sharing) — lab i81c — NOT IN A RUNTIME YET
+DaVinci Resolve on an OpenCL GPU stopped at "Loading Fairlight Engine" (Neutron#81): its contexts carry CL_GL_CONTEXT_KHR + CL_WGL_HDC_KHR,
+Wine passed the Windows handles to the host, which refuses them. New file pe_gl.c, modelled on pe_d3d11.c: acquire and release copy
+through a host buffer, a thread of ours holds a GL context that shares with the application's. No native sharing: NVIDIA's OpenCL refuses
+EGL contexts from native programs too. The extension is not listed (a Windows driver lists it); NEUTRON_CL_LIST_GL_SHARING=1 lists it.
+Tested on NVIDIA only; not on Intel or AMD, and not from a 32-bit program.
+Kill switch NEUTRON_DISABLE_CL_GL_SHARING=1. Files: opencl/{pe_gl.c,pe_wrappers.c,pe_d3d11.c,opencl_private.h,Makefile.in,make_opencl}. Module: opencl.dll, x86_64 and i386.
+
+### `...d03-clev.mypatch` (2026-12-23) — opencl: clSetEventCallback (cl-gl-sharing) — lab i81c — NOT IN A RUNTIME YET
+It was a stub that returned CL_INVALID_OPERATION: Resolve's GPU thread ended at its first asynchronous read back, no picture. Now through the
+queue and thread of the context messages. Applies after d02-clgl (pe_wrappers.c, make_opencl).
+Kill switch NEUTRON_CL_EVENT_CALLBACK=0. Files: opencl/{unix_wrappers.c,unixlib.h,pe_wrappers.c,pe_thunks.c,make_opencl}. Modules: opencl.dll AND opencl.so (ship both), x86_64 and i386.
+
+### `...d04-glsh.mypatch` (2026-12-23) — opengl32: sync objects are shared between contexts that share objects (cl-gl-sharing) — lab i81c — NOT IN A RUNTIME YET
+A fence was valid only in the context that made it. Resolve asks for its fences in another one, never got an answer and never used a
+texture again: 9.2 GB for one 1080p clip and "Your GPU memory is full", with CUDA on 270 as well. With the patch 1.1 GB (CUDA) and 1.3 GB (OpenCL), steady.
+Kill switch NEUTRON_GL_SHARE_SYNCS=0. Files: opengl32/{wgl.c,thunks.c,make_opengl}. Module: opengl32.dll, x86_64 and i386.
