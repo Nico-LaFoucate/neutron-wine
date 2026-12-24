@@ -16,6 +16,11 @@
    covered   a second window as large as the screen lies over it for SECONDS, then goes away
    multi     three hidden windows, their swap chains presented in one call, then shown
    poll      hidden, acquire with timeout 0 and with 3 ms: counts the answers
+   mm        minimized / restored three times, by MM_BY=app (ShowWindow), hide (SW_HIDE / SW_SHOW) or desk (prints DESK min /
+             DESK restore and waits: the test script asks the compositor). MM_IDLE=1 no presents after the first picture,
+             MM_MAX=1 maximized, MM_KID=1 the picture is in a child window, MM_DLG=1 with an owned dialog (magenta) and an
+             owned borderless popup (yellow) open. MM_ROUNDS=N (default 3), MM_TWO=1 a second window without owner, MM_INPUT=1 the script clicks and types before
+             and after the rounds. Prints SHOT before / SHOT after and the Win32 rects at both.
    VKT_NEWCHAIN=1 makes the swap chain again right after the window is shown (late, child).
    first picture = from ShowWindow until so many new frames were acquired that one of them has been on screen and was replaced.
    Colors: hidden phase red, shown phase green, end picture blue. */
@@ -36,7 +41,7 @@ static VkImage im[8]; static uint32_t nim; static VkFence f; static VkCommandBuf
 static VkExtent2D ext; static float col[4]={1,0,0,1}; static volatile LONG stop, frames, dead; static LARGE_INTEGER qf;
 static int pace; static double tshow; static int nshow;
 static double now(void){LARGE_INTEGER t;QueryPerformanceCounter(&t);return t.QuadPart*1000.0/qf.QuadPart;}
-static void pump(void){MSG m;while(PeekMessageA(&m,0,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageA(&m);}}
+static void pump(void){MSG m;while(PeekMessageA(&m,0,0,0,PM_REMOVE)){if(getenv("MM_INPUT")){ if(m.message==WM_LBUTTONDOWN) printf("mm GOT click %d,%d\n",(short)LOWORD(m.lParam),(short)HIWORD(m.lParam)); if(m.message==WM_KEYDOWN) printf("mm GOT key %02x\n",(int)m.wParam); fflush(stdout); }TranslateMessage(&m);DispatchMessageA(&m);}}
 static void color(float r,float g,float b){col[0]=r;col[1]=g;col[2]=b;}
 static int mkchain(void){
  VkSurfaceCapabilitiesKHR cap; VkResult r=vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd,s,&cap); if(r<0) return r;
@@ -85,13 +90,34 @@ static void poll(double S){ for(int ph=0;ph<2;ph++){ int ok=0,nr=0,ot=0; double 
   printf("poll timeout %d ms: %.1f frames/s, %d times not ready, %d other answers, longest acquire %.1f ms\n",ph?3:0,ok*1000/S,nr,ot,longest); fflush(stdout);} }
 static DWORD WINAPI thr(void *a){ double ma=0,mp=0; int e=0,to=0,errs=0; while(!stop){ int r=frame(&ma,&mp,&e); if(!r)to++; if(r<0){ errs++; if(e==VK_ERROR_OUT_OF_DATE_KHR){ if(mkchain()<0) break; } else break; } }
  printf("%s thread: %ld frames, longest acquire %.0f present %.0f ms, %d timeouts, %d errors, last %d\n",mode,frames,ma,mp,to,errs,e); fflush(stdout); dead=1; return 0;}
+/* minimize and restore, see above */
+static HWND mmo[2];
+static void rects(const char *n,HWND t){ RECT a,b,c={0},e={0}; GetWindowRect(t,&a); GetClientRect(w,&b); if(mmo[0]){GetWindowRect(mmo[0],&c);GetWindowRect(mmo[1],&e);}
+ printf("mm RECT %s window %ld,%ld %ldx%ld picture %ldx%ld iconic %d zoomed %d visible %d dialog %ld,%ld %ldx%ld popup %ld,%ld\n",n,a.left,a.top,a.right-a.left,a.bottom-a.top,b.right,b.bottom,IsIconic(t),IsZoomed(t),IsWindowVisible(t),c.left-a.left,c.top-a.top,c.right-c.left,c.bottom-c.top,e.left-a.left,e.top-a.top); fflush(stdout);}
+static LRESULT CALLBACK oproc(HWND h,UINT m,WPARAM a,LPARAM b){ if(m==WM_ERASEBKGND){ RECT r; GetClientRect(h,&r); HBRUSH br=CreateSolidBrush(h==mmo[1]||(GetWindowLongA(h,GWL_STYLE)&WS_CAPTION)!=WS_CAPTION?RGB(255,255,0):RGB(255,0,255)); FillRect((HDC)a,&r,br); DeleteObject(br); return 1;} return DefWindowProcA(h,m,a,b);}
+static int mmwait(int idle,double ms){ int e=0; double a=0,b=0,t0=now(); if(!idle){ phase("frames",ms,&e); return e; } while(now()-t0<ms){pump();Sleep(10);} return 0; }
+static int mm(HWND top,HINSTANCE hi){ const char *by=getenv("MM_BY"); int idle=!!getenv("MM_IDLE"),bad=0; double a=0,b=0; int e=0;
+ if(getenv("MM_DLG")){ WNDCLASSA wc={0}; wc.lpfnWndProc=oproc; wc.hInstance=hi; wc.lpszClassName="vkto"; RegisterClassA(&wc); RECT r; GetWindowRect(top,&r);
+  mmo[0]=CreateWindowA("vkto","vkt dialog",WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_VISIBLE,r.left+120,r.top+120,200,140,top,0,hi,0); mmo[1]=CreateWindowA("vkto","",WS_POPUP|WS_VISIBLE,r.left+30,r.top+300,120,40,top,0,hi,0); }
+ if(getenv("MM_TWO")) CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,1300,560,400,300,0,0,hi,0);
+ color(0,1,0); bad|=mmwait(0,800); mkchain(); for(int i=0;i<5;i++) if(frame(&a,&b,&e)<0) mkchain(); bad|=mmwait(idle,300);
+ rects("before",top); printf("mm SHOT before\n"); fflush(stdout); bad|=mmwait(idle,2000);
+ if(getenv("MM_INPUT")){ printf("mm DESK input\n"); fflush(stdout); bad|=mmwait(idle,1800); }
+ for(int i=0;i<(getenv("MM_ROUNDS")?atoi(getenv("MM_ROUNDS")):3)&&!bad;i++){
+  if(getenv("MM_ROUNDS")) rects("round",top);
+  if(!strcmp(by,"desk")){ printf("mm DESK min\n"); fflush(stdout); bad|=mmwait(idle,1300); if(!i) rects("minimized by the desktop",top); printf("mm DESK restore\n"); fflush(stdout); bad|=mmwait(idle,1300); }
+  else { BOOL h=!strcmp(by,"hide"); ShowWindow(top,h?SW_HIDE:SW_MINIMIZE); bad|=mmwait(idle,400); ShowWindow(top,h?SW_SHOW:SW_RESTORE); bad|=mmwait(idle,600); } }
+ if(getenv("MM_INPUT")){ printf("mm DESK input\n"); fflush(stdout); bad|=mmwait(idle,1800); }
+ bad|=mmwait(idle,600); rects("after",top); printf("mm SHOT after\n"); fflush(stdout); bad|=mmwait(idle,getenv("VKT_HOLD")?atof(getenv("VKT_HOLD")):2000);
+ printf("mm END %s\n",bad?"WITH ERRORS":"ok"); fflush(stdout); ExitProcess(!!bad); }
 int main(int c,char **v){
  mode=v[1]; pm=c>2&&!strcmp(v[2],"mailbox")?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR; double S=(c>3?atof(v[3]):3)*1000; QueryPerformanceFrequency(&qf); if(getenv("VKT_PACE")) pace=atoi(getenv("VKT_PACE")); /* an application that draws at its own rate */
 #define M(x) (!strcmp(mode,x))
  WNDCLASSA wc={0}; wc.lpfnWndProc=DefWindowProcA; wc.hInstance=GetModuleHandleA(0); wc.lpszClassName="vkt"; wc.hbrBackground=(HBRUSH)GetStockObject(LTGRAY_BRUSH); RegisterClassA(&wc);
- BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit"), kid=M("child")||M("reparent");
+ BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit"), kid=M("child")||M("reparent")||(M("mm")&&getenv("MM_KID"));
  HWND top=CreateWindowA("vkt","vkt one",WS_OVERLAPPEDWINDOW|(hid?0:WS_VISIBLE),60,60,500,400,0,0,wc.hInstance,0), top2=0, top3=0; w=top;
  if(M("reparent")){ top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); top3=CreateWindowA("vkt","vkt three",WS_OVERLAPPEDWINDOW,700,560,500,400,0,0,wc.hInstance,0);}
+ if(M("mm")&&getenv("MM_MAX")) ShowWindow(top,SW_MAXIMIZE);
  if(kid) w=CreateWindowA("vkt","c",WS_CHILD|WS_VISIBLE,40,40,300,200,top,0,wc.hInstance,0);
  for(int i=0;i<15;i++){pump();Sleep(20);}
  HMODULE h=LoadLibraryA("vulkan-1.dll"); PFN_vkGetInstanceProcAddr g=(PFN_vkGetInstanceProcAddr)GetProcAddress(h,"vkGetInstanceProcAddr");
@@ -108,6 +134,7 @@ int main(int c,char **v){
  VkCommandBufferAllocateInfo ca={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ca.commandPool=cp; ca.commandBufferCount=1; vkAllocateCommandBuffers(d,&ca,&cb);
  printf("%s on %s, %u images\n",mode,pp.deviceName,nim); fflush(stdout); int bad=0,e;
 #define P(nm,ms) do{phase(nm,ms,&e); if(e)bad=1;}while(0)
+  if(M("mm")) return mm(top,wc.hInstance);
  if(M("multi")) multi(wc.hInstance,S/2);
  if(M("poll")){ poll(S/2); printf("poll END ok\n"); fflush(stdout); ExitProcess(0); }
  if(M("hidden")||M("shown")){ if(M("shown"))color(0,1,0); P(mode,S); }

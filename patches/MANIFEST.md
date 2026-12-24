@@ -3180,6 +3180,16 @@ programs with Present(1) hung. While a window is hidden, or inside a hidden or m
 Back to FIFO with the first present after the window is shown. Pacing alone was not enough: 4 of 10 runs of shown / hidden / shown still stood still.
 Nested desktops, software Vulkan, 271 / patched: GNOME 48.7 and 51 lost or still / right picture, first new frame on screen after 9 to 41 ms;
 KWin hidden 22 to 29 per second / 58 to 61, sixth new image after 77 to 149 ms / 33 to 52 ms. No graphics card driver or real application tested yet.
-Not covered: hidden after being shown without fifo-v1 (sway) still blocks; minimizing on GNOME still ends a FIFO program; OpenGL.
+Not covered: hidden after being shown without fifo-v1 (sway) still blocks; minimizing on GNOME ended a FIFO program until d12; OpenGL.
 Test build/tests/client-park (vkt.c Vulkan, dxt.c Direct3D 11; both run on Windows; selfstack.c prints the stack of a hanging glt).
 Kill switch NEUTRON_HIDDEN_PACE=0. File: win32u/vulkan.c. Module: win32u.so, x86_64 and i386.
+
+### `...d12-fresh.mypatch` (2026-12-24) — winewayland: a window with a GPU picture that is shown again gets a new wl_surface (fresh-surface) — lab r272g — runtime 272
+A FIFO program that minimized and restored its window, or hid and showed it, was ended on GNOME 48.7 and 51 ("wl_surface already has a buffer
+committed"; 256 and 271 too). The commit that takes the buffer away waited in Mutter's queue behind commits that carry the GPU subsurface, and
+get_xdg_surface came before it was active. xdg-shell forbids that and no event tells when it is active, so a wl_surface that ever had a subsurface is
+replaced before the next role; client surfaces and owned subsurfaces move over. Same for every compositor; windows without a subsurface unchanged.
+Three rounds of minimize / hide and show, rectangles and picture compared, 90 runs each: KWin 90, GNOME 48.7 and 51 89 each (two single misses,
+see the patch), no protocol error. sway: a hidden FIFO program still hangs, the same 11 of 30 cases as in 271. No graphics card or real application tested.
+Test build/tests/client-park (vkt.c mode mm; hideext.c hides Vulkan extensions, for d11).
+Kill switch NEUTRON_FRESH_SURFACE=0. Files: waylanddrv.h, wayland_surface.c, window.c. Module: winewayland.so, x86_64 and i386.

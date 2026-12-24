@@ -3,6 +3,8 @@
    child     visible child of a hidden parent, then the parent is shown
    toggle    shown, hidden, shown
    minimize  shown, minimized, restored
+   DXT_PACE=1 sleeps 16 ms after a present that was reported occluded: without it the loop queues about 100000 clears while minimized,
+   and the first present after the restore takes 30 s on software rendering.
    DXT_LATENCY=N sets the maximum frame latency.
    Prints presents per second, the longest Present call, the status Present returned last. Colors: not visible red, visible green. */
 #define COBJMACROS
@@ -19,7 +21,7 @@ static void phase(const char *name,double ms,BOOL vis){
  float red[4]={1,0,0,1},green[4]={0,1,0,1}; double t0=now(),mp=0,f5=0; int n=0; HRESULT hr=0;
  while(now()-t0<ms){ pump(); ID3D11Texture2D *t; ID3D11RenderTargetView *v; if(FAILED(hr=IDXGISwapChain1_GetBuffer(sc,0,&IID_ID3D11Texture2D,(void**)&t))) break;
   ID3D11Device_CreateRenderTargetView(dv,(ID3D11Resource*)t,0,&v); ID3D11DeviceContext_ClearRenderTargetView(cx,v,vis?green:red); ID3D11RenderTargetView_Release(v); ID3D11Texture2D_Release(t);
-  double a=now(); hr=IDXGISwapChain1_Present(sc,iv,0); a=now()-a; if(a>mp)mp=a; if(FAILED(hr)) break; if(++n==6)f5=now()-t0; }
+  double a=now(); hr=IDXGISwapChain1_Present(sc,iv,0); a=now()-a; if(a>mp)mp=a; if(FAILED(hr)) break; if(hr==(HRESULT)0x087a0001&&getenv("DXT_PACE")) Sleep(16); if(++n==6)f5=now()-t0; }
  printf("%s %s %u %s: %.1f/s, sixth present done after %.0f ms, longest %.0f ms, status %08lx\n",mode,flip?"flip":"blt",iv,name,n*1000/(now()-t0),f5,mp,(unsigned long)hr); fflush(stdout);}
 int main(int c,char **v){
  if(c<4){puts("dxt late|child|toggle|minimize blt|flip INTERVAL [SECONDS]");return 2;}
