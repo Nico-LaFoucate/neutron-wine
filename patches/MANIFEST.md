@@ -3178,6 +3178,45 @@ engine's clock and wraps at 32 bits. What the sound server and the hardware stil
 Test program, 271 / new: up to 114 ms / 14 ms ahead, 20 of 82 checks failed / 0. Silent private sound server only, no real app.
 Kill switch NEUTRON_WINMM_PLAYED_POSITION=0. File: winmm/waveform.c. Module: winmm.dll.
 
+### `...d10-cpark.mypatch` (2026-12-24) — winewayland: a client surface outside a window is parked, never without a Wayland role (client-park) — lab r272g — runtime 272
+A Vulkan FIFO present to a window that was not shown yet crashed the whole GNOME 48 session: the client surface had no role, and Mesa (24.3 and later)
+gives such a present a target time (commit-timing-v1). Hidden or moved to another parent while presenting, the program was ended on
+GNOME 48 and 51 ("Commit already has timestamp"). A client surface outside a toplevel is now a desync subsurface of one never shown
+wl_surface per process (neutron_park_subsurface; wl_subsurface stays NULL, so "is it in a window" answers as before).
+Nested desktops, software Vulkan, 271 / patched / switch off: GNOME 48.7 session lost 9 of 9 / 0 of 9 / 9 of 9; hide and show, reparent on 48.7
+and 51: program ended every time / never / every time. KWin, sway: same rates and pictures as 271.
+Not covered, the same on 271: FIFO presents to a hidden window block forever without fifo-v1 (sway); on GNOME a window that presented faster than the
+refresh rate while hidden stays still after it is shown until Mesa's target times are reached. No graphics card driver or real application tested yet.
+Test build/tests/client-park (vkt.c Vulkan and glt.c OpenGL Windows programs, ct.c native client).
+Kill switch NEUTRON_CLIENT_PARK=0. Files: winewayland.drv/{wayland_surface.c,waylanddrv.h}. Module: winewayland.so, x86_64 and i386.
+
+### `...d11-hpace.mypatch` (2026-12-24) — win32u: vsynced Vulkan presents to a hidden window run at the display's speed (hidden-pace) — lab r272g — runtime 272
+A window that kept presenting FIFO while hidden stood still after it was shown on GNOME (Mesa's target times had run ahead of the clock); Direct3D 11
+programs with Present(1) hung. While a window is hidden, or inside a hidden or minimized one, the host now gets MAILBOX or IMMEDIATE per present
+(VK_EXT_swapchain_maintenance1, turned on by us when the program did not), and vkAcquireNextImage* hands out images at the refresh rate, at most 60 per second.
+Back to FIFO with the first present after the window is shown. Pacing alone was not enough: 4 of 10 runs of shown / hidden / shown still stood still.
+Nested desktops, software Vulkan, 271 / patched: GNOME 48.7 and 51 lost or still / right picture, first new frame on screen after 9 to 41 ms;
+KWin hidden 22 to 29 per second / 58 to 61, sixth new image after 77 to 149 ms / 33 to 52 ms. No graphics card driver or real application tested yet.
+Not covered: hidden after being shown without fifo-v1 (sway) still blocks; minimizing on GNOME ended a FIFO program until d12; OpenGL.
+Test build/tests/client-park (vkt.c Vulkan, dxt.c Direct3D 11; both run on Windows; selfstack.c prints the stack of a hanging glt).
+Kill switch NEUTRON_HIDDEN_PACE=0. File: win32u/vulkan.c. Module: win32u.so, x86_64 and i386.
+
+### `...d12-fresh.mypatch` (2026-12-24) — winewayland: a window with a GPU picture that is shown again gets a new wl_surface (fresh-surface) — lab r272g — runtime 272
+A FIFO program that minimized and restored its window, or hid and showed it, was ended on GNOME 48.7 and 51 ("wl_surface already has a buffer
+committed"; 256 and 271 too). The commit that takes the buffer away waited in Mutter's queue behind commits that carry the GPU subsurface, and
+get_xdg_surface came before it was active. xdg-shell forbids that and no event tells when it is active, so a wl_surface that ever had a subsurface is
+replaced before the next role; client surfaces and owned subsurfaces move over. Same for every compositor; windows without a subsurface unchanged.
+Three rounds of minimize / hide and show, rectangles and picture compared, 90 runs each: KWin 90, GNOME 48.7 and 51 89 each (two single misses,
+see the patch), no protocol error. sway: a hidden FIFO program still hangs, the same 11 of 30 cases as in 271. No graphics card or real application tested.
+Test build/tests/client-park (vkt.c mode mm; hideext.c hides Vulkan extensions, for d11).
+Kill switch NEUTRON_FRESH_SURFACE=0. Files: waylanddrv.h, wayland_surface.c, window.c. Module: winewayland.so, x86_64 and i386.
+
+### `...d13-unmin.mypatch` (2026-12-24) — winewayland: a program that restores its own window gets it back when the desktop turns the activation down (unminimize-check) — lab r272g — runtime 272
+Off KDE a program's own restore asks for an activation. Mutter turns it down when no window of the program has the focus, so after one click or key
+the window stayed away (271 too). Two roundtrips after activate the driver looks: still minimized, then the window is mapped again, as without a token.
+The desktop then places it itself. GNOME 48.7 and 51: 2 of 2 each back; activation accepted: nothing mapped again, 2 of 2 each. Follow-up to c81 (2).
+Kill switch NEUTRON_UNMINIMIZE_CHECK=0. Needs d12. File: window.c. Module: winewayland.so, x86_64 and i386.
+
 ### `...d14-glat.mypatch` (2026-12-24) — opengl32: keep the whole attribute list of a context — lab pr25disp — not built yet
 The saved list ended at the first 0, also a value, so a context made again after wglShareLists lost its compatibility profile and glBegin drew nothing (black
 Premiere monitors on Adobe's OpenGL display without CUDA). Now it is copied in name and value pairs. Small program and Premiere 2025: missing 2 of 2, there 2 of 2.
