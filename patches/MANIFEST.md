@@ -3193,3 +3193,9 @@ Three rounds of minimize / hide and show, rectangles and picture compared, 90 ru
 see the patch), no protocol error. sway: a hidden FIFO program still hangs, the same 11 of 30 cases as in 271. No graphics card or real application tested.
 Test build/tests/client-park (vkt.c mode mm; hideext.c hides Vulkan extensions, for d11).
 Kill switch NEUTRON_FRESH_SURFACE=0. Files: waylanddrv.h, wayland_surface.c, window.c. Module: winewayland.so, x86_64 and i386.
+
+### `...d13-unmin.mypatch` (2026-12-24) — winewayland: a program that restores its own window gets it back when the desktop turns the activation down (unminimize-check) — lab r272g — runtime 272
+Off KDE a program's own restore asks for an activation. Mutter turns it down when no window of the program has the focus, so after one click or key
+the window stayed away (271 too). Two roundtrips after activate the driver looks: still minimized, then the window is mapped again, as without a token.
+The desktop then places it itself. GNOME 48.7 and 51: 2 of 2 each back; activation accepted: nothing mapped again, 2 of 2 each. Follow-up to c81 (2).
+Kill switch NEUTRON_UNMINIMIZE_CHECK=0. Needs d12. File: window.c. Module: winewayland.so, x86_64 and i386.
