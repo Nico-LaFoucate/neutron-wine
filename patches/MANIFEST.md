@@ -3160,3 +3160,15 @@ about 5 ms. The clock then ran slow for good; Premiere's playhead jumped back ab
 periods really played, the padding is corrected after an underflow, and data goes out when the server asks. Shared mode only.
 Premiere, same module off / on: +5 ms 0.83 and 0.92x / 1.000x twice, +8 ms 0.55x / 1.000x. Lab only, no sound hardware.
 Kill switch NEUTRON_PULSE_CATCHUP=0. File: winepulse.drv/pulse.c. Module: winepulse.so, x86_64 and i386.
+
+### `...d10-cpark.mypatch` (2026-12-24) — winewayland: a client surface outside a window is parked, never without a Wayland role (client-park) — lab r272g — runtime 272
+A Vulkan FIFO present to a window that was not shown yet crashed the whole GNOME 48 session: the client surface had no role, and Mesa (24.3 and later)
+gives such a present a target time (commit-timing-v1). Hidden or moved to another parent while presenting, the program was ended on
+GNOME 48 and 51 ("Commit already has timestamp"). A client surface outside a toplevel is now a desync subsurface of one never shown
+wl_surface per process (neutron_park_subsurface; wl_subsurface stays NULL, so "is it in a window" answers as before).
+Nested desktops, software Vulkan, 271 / patched / switch off: GNOME 48.7 session lost 9 of 9 / 0 of 9 / 9 of 9; hide and show, reparent on 48.7
+and 51: program ended every time / never / every time. KWin, sway: same rates and pictures as 271.
+Not covered, the same on 271: FIFO presents to a hidden window block forever without fifo-v1 (sway); on GNOME a window that presented faster than the
+refresh rate while hidden stays still after it is shown until Mesa's target times are reached. No graphics card driver or real application tested yet.
+Test build/tests/client-park (vkt.c Vulkan and glt.c OpenGL Windows programs, ct.c native client).
+Kill switch NEUTRON_CLIENT_PARK=0. Files: winewayland.drv/{wayland_surface.c,waylanddrv.h}. Module: winewayland.so, x86_64 and i386.
