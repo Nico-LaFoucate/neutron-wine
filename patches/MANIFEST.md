@@ -3160,3 +3160,20 @@ about 5 ms. The clock then ran slow for good; Premiere's playhead jumped back ab
 periods really played, the padding is corrected after an underflow, and data goes out when the server asks. Shared mode only.
 Premiere, same module off / on: +5 ms 0.83 and 0.92x / 1.000x twice, +8 ms 0.55x / 1.000x. Lab only, no sound hardware.
 Kill switch NEUTRON_PULSE_CATCHUP=0. File: winepulse.drv/pulse.c. Module: winepulse.so, x86_64 and i386.
+
+### `...d07-gwtx.mypatch` (2026-12-24) — user32, win32u: GetWindowTextA of a window that does not exist returns no text — lab r272fix — local build only
+For window 0 or an invalid handle the call converted its unfilled heap buffer and returned what the memory held before as the window's text. Now it returns
+an empty string and 0. GetWindowTextA/W and InternalGetWindowText set ERROR_INVALID_WINDOW_HANDLE, as the length functions did.
+Test program, 271 / new: 16 of 48 checks failed / 0, 64-bit and 32-bit. No kill switch. Files: user32/win.c, win32u/window.c. Modules: user32.dll, win32u.so.
+
+### `...d08-cust.mypatch` (2026-12-24) — comdlg32: IFileDialogCustomize::SetControlState changes the control on the screen too — lab r272fix — local build only
+The state was set as a window style only, so a disabled button went on looking enabled and a hidden control stayed visible. Now EnableWindow and ShowWindow, also
+for radio buttons, menus and visual groups; the controls are laid out again when one is shown or hidden; the focus leaves a disabled control.
+Test program, dark and light: 18 of 44 checks failed / 0. The new layout, the group and the focus are inferred, not measured on Windows. No kill switch.
+File: comdlg32/itemdlg.c. Module: comdlg32.dll.
+
+### `...d09-wpos.mypatch` (2026-12-24) — winmm: waveOutGetPosition gives what has been played — lab r272fix — local build only
+The position counted the frames handed to the audio engine, up to 100 ms more than had been played, and the count in bytes stopped at 2^31. Now it follows the
+engine's clock and wraps at 32 bits. What the sound server and the hardware still hold is not taken off.
+Test program, 271 / new: up to 114 ms / 14 ms ahead, 20 of 82 checks failed / 0. Silent private sound server only, no real app.
+Kill switch NEUTRON_WINMM_PLAYED_POSITION=0. File: winmm/waveform.c. Module: winmm.dll.
