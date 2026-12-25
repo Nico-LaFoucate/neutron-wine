@@ -3268,3 +3268,11 @@ Known and older, not covered: glt.c hidemove can hang in SwapBuffers on GNOME (2
 the same thread still has to answer.
 Tests build/tests/client-park (vkt.c hiderev, hidetwice, hideown, twopan, fourpan, hidethr; glt.c hidemove; heal.c). Kill switch NEUTRON_HIDDEN_MOVE=0.
 Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
+
+### `...d19-dpost.mypatch` (2026-12-25) — server: a message is not queued for a window that has just been destroyed (dead-post) — for runtime 273
+PostMessage from another thread could queue a message for a window destroyed a moment before. One of Wine's own messages then hung the thread that
+owned the window: PeekMessage(PM_NOREMOVE) found it and could never remove it. Premiere Pro 2026 stopped taking clicks this way after being minimized
+during playback (272 once in 126, 273 once in 52; read from the live process). Same code upstream, not a Neutron change. The server now refuses the
+message with ERROR_INVALID_WINDOW_HANDLE, as on Windows.
+Test build/tests/dead-post/deadpost.c: hung 2 of 2 / 0 of 2 with the change. No switch.
+Files: server/queue.c. Modules: wineserver.
