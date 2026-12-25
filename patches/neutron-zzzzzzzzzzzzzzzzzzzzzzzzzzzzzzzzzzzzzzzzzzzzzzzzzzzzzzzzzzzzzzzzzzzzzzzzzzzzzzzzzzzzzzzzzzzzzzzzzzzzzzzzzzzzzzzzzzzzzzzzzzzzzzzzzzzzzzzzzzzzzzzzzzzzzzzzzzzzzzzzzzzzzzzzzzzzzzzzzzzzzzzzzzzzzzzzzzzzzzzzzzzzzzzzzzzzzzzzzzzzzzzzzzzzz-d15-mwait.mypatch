@@ -1,0 +1,550 @@
+winewayland: a GPU panel that moves to another window waits until the old one was drawn without it (move-wait)
+
+A program that moves a GPU panel from one window into another (a floating panel docked again, a video window that goes full screen) could
+end the whole GNOME session, at the move or when a window was closed later. 272 does it, and 256. On GNOME the moved panel could also be
+drawn in the window it had left.
+
+The panel is a subsurface. On a move the driver destroyed the wl_subsurface under the old toplevel and made one under the new toplevel at
+once. Mutter (48.7 and 51; the same with a small program that is not Wine) builds a window's surface tree when that window's state is
+applied, and can put the surface into the new tree before it built the old one without it. The old window then keeps a pointer to the
+surface's actor and uses it after it was freed. A wl_display roundtrip between the two steps does not help; a frame callback of the old
+window does. The fault is Mutter's; the driver no longer triggers it.
+
+Now a client surface that comes from another toplevel stays parked (client-park), the old toplevel is committed with a frame callback, and
+the surface goes into the new one when that arrives. Hidden or destroyed old windows get no callback: then the next frame of the new
+window counts. Longest wait 150 ms (NEUTRON_MOVE_WAIT_MS), for windows that are not drawn at all. Nobody blocks: the window thread returns
+at once and the event thread puts the surface in; no driver lock is held while it waits. A second move, a hide, a resize or the end of the
+surface during the wait change or cancel it. While it waits, vsynced presents are paced as for a hidden window (hidden-pace); without that
+Mesa's target times ran ahead and the picture stood still in the new window.
+Only on Mutter (gtk_shell1): KWin did not show the fault, and the wait would cost a frame there for nothing. The rest of the code is the
+same everywhere.
+
+struct client_surface in include/wine/gdi_driver.h got a field at its end: build all drivers and win32u together.
+
+How tested: nested desktops, software Vulkan (Mesa 25.0.7), 1920x1080, build/tests/client-park vkt.c, FIFO; one build, with the wait / with
+NEUTRON_MOVE_WAIT=0. "Freed" = runs with use after free messages in GNOME's log.
+ GNOME 51    swap       60 runs: freed 0, lost 0      / 60 runs: freed 53, lost 7
+             reparent   60 runs: freed 0, lost 0      / 60 runs: freed 51, lost 10
+             undock     60 runs: freed 0, lost 0      / 30 runs: freed 30, lost 0     (window animations on)
+             hideold    60 runs: freed 0, lost 0      / 30 runs: freed 30, lost 1     (window animations on)
+ GNOME 48.7  reparent   60 runs: freed 0, lost 0      / 30 runs: freed 30, lost 0
+             undock     60 runs: freed 0, lost 0      / 30 runs: freed 30, lost 0     (window animations on)
+             swap       60 runs: freed 0, lost 0      / 60 runs: freed 60, lost 0     (without: the build before the last change)
+272 itself on 51, 15 runs each: swap freed 14, lost 1; reparent freed 12, lost 3.
+GNOME 51 swap with MAILBOX: 20 runs, freed 0, lost 0.
+Other moves (via, bounce, movehide, movesize, movethr, movekill, moveidle) and a panel's window minimized or hidden: freed 0, 2 or 3 runs each.
+Where the panel is drawn after the move, both GNOMEs together: the new window 8 of 8 / the old window 8 of 8.
+The panel is missing for one frame per move (33 ms from picture to picture at 60 Hz), one to three when the old window is hidden or
+destroyed at once; none without the wait, where the picture is still in the old window.
+19 kinds of vkt.c, 2 runs each FIFO, on KWin, GNOME 48.7 and 51, moves on GNOME also MAILBOX: no protocol error, right picture, but for one
+kind that is wrong on KWin with 256, 271 and 272 too and not touched here: a window that is hidden BEFORE its panel moves out (hideold) leaves
+the panel invisible until the panel's new window is hidden or minimized and shown again.
+OpenGL (glt.c swap) moves right on GNOME 48.7, 64-bit and once with the 32-bit modules; Vulkan was not run with the 32-bit modules.
+sway, 1 run each: FIFO programs hang in the same 13 of 19 kinds as with 272 (no fifo-v1 there); the other 6 right.
+Not tested: a graphics card driver, any real application, Hyprland, niri. Not covered: a Wine window that is itself a subsurface (an owned
+window) and moves to another toplevel.
+Kill switch NEUTRON_MOVE_WAIT=0; =1 waits on every compositor.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -127,6 +127,9 @@
+     WM_WAYLAND_SURFACE_FLUSH,
+     /* NEUTRON popup-before-parent: a popup whose parent lost its xdg role decides its role again (window.c) */
+     WM_WAYLAND_POPUP_REEVAL,
++    /* NEUTRON move-wait: a client surface went into its new toplevel on the event thread; the window thread puts it in
++     * the Win32 order (posted, see wayland_surface.c neutron_move_finish) */
++    WM_WAYLAND_RESTACK,
+ };
+ 
+ /* NEUTRON frame-fit: why WM_WAYLAND_FRAME_FIT was posted (wparam) */
+@@ -422,6 +425,20 @@
+     /* NEUTRON client-park: the subsurface of the never-shown parking surface it is while wl_subsurface is NULL
+      * (never both; see neutron_client_park) */
+     struct wl_subsurface *neutron_park_subsurface;
++    /* NEUTRON move-wait (see neutron_move_wait): the toplevel it left last and has not been in another one since; the
++     * toplevel and the place it waits for. Guarded by win_data_mutex. */
++    struct wl_surface *neutron_left_surface;
++    HWND neutron_left_hwnd, neutron_move_to;
++    DWORD neutron_left_ms;
++    RECT neutron_move_rect, neutron_move_clip;
++    BOOL neutron_move_has_clip;
++    /* the wait itself, guarded by neutron_move_mutex: linked while neutron_move_id is not 0 */
++    struct wl_list neutron_move_link;
++    struct wl_callback *neutron_move_cb, *neutron_move_to_cb;
++    UINT neutron_move_id;
++    HWND neutron_move_hwnd;
++    DWORD neutron_move_ms;
++    BOOL neutron_move_done;
+     struct wp_viewport *wp_viewport;
+     /* NEUTRON GPU-D2D-UI: dcomp-bridge-managed windows keep their subsurface MAPPED
+      * (so the swapchain's Wayland WSI stays healthy — frame callbacks + buffer
+@@ -876,6 +893,7 @@
+ struct wayland_client_surface *wayland_client_surface_create(HWND hwnd);
+ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel);
+ BOOL wayland_client_surface_is_attached(struct client_surface *client);
++int neutron_dispatch_events(void);   /* NEUTRON move-wait */
+ /* NEUTRON round-36 temporal suppression: record GDI damage flushed into a
+  * toplevel's window surface (coords = toplevel window-rect space). */
+ void neutron_gdi_damage_record(HWND toplevel, const RECT *rect);
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -157,8 +157,7 @@
+ 
+ static NTSTATUS waylanddrv_unix_read_events(void *arg)
+ {
+-    while (wl_display_dispatch_queue(process_wayland.wl_display,
+-                                     process_wayland.wl_event_queue) != -1)
++    while (neutron_dispatch_events() != -1)   /* NEUTRON move-wait: wl_display_dispatch_queue with a time limit */
+         continue;
+     /* This function only returns on a fatal error, e.g., if our connection
+      * to the Wayland server is lost. */
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -7613,6 +7613,9 @@
+             NtUserSetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                                SWP_NOACTIVATE | SWP_FRAMECHANGED);
+         return 0;
++    case WM_WAYLAND_RESTACK:   /* NEUTRON move-wait */
++        wayland_restack_owned_now(NtUserGetAncestor(hwnd, GA_ROOT));
++        return 0;
+     case WM_WAYLAND_SURFACE_FLUSH:
+     {
+         /* NEUTRON surface-pace: publish the flush deferred to this frame; if nothing was committed (no damage left,
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -25,8 +25,10 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <math.h>
++#include <poll.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -5190,12 +5192,303 @@
+     client->neutron_park_subsurface = NULL;
+ }
+ 
++/* NEUTRON move-wait: a client surface goes from one toplevel into another only after the old one was drawn without it.
++ *
++ * Mutter (48.7 and 51 tested, and the same with a program that is not Wine) builds a window's surface tree when the
++ * window's state is applied. A subsurface destroyed under window A and made again under window B at once can be put into
++ * B's tree before A's tree is built without it. A then keeps a pointer to the surface's actor, and when the surface or a
++ * window goes away GNOME uses freed memory: often only messages in its log, now and then the whole session is gone. A
++ * wl_display roundtrip between the two steps is not enough (a commit can wait in Mutter's queue); a frame callback of
++ * the old window is, as it comes after the new state was drawn.
++ * So a client surface that comes from another toplevel stays parked (neutron_client_park), the old toplevel is
++ * committed with a frame callback, and the surface goes into the new toplevel when that is done. An old toplevel that is
++ * hidden or destroyed (a floating panel that is docked again) gets no callback: then the next frame of the new one
++ * counts, which is asked for as well. A window that is not drawn (covered, minimized) gets none either:
++ * NEUTRON_MOVE_WAIT_MS (150) is the longest wait.
++ * Nobody blocks: the caller returns with the surface parked, as for a hidden window, so presents go on, and the event
++ * thread does the rest from the place the last caller stored (neutron_move_finish), or a present after the time does.
++ * Only on Mutter: elsewhere the wait would cost a frame without the picture for nothing. NEUTRON_MOVE_WAIT=0 never
++ * waits, =1 waits on every compositor.
++ *
++ * Locks: win_data_mutex, then neutron_move_mutex, which is only held for the list. A client surface is destroyed without
++ * win_data_mutex, so the event thread touches one only while it is on the list (neutron_move_mutex held) or while it is
++ * its window's current one (win_data_mutex held). */
++static pthread_mutex_t neutron_move_mutex = PTHREAD_MUTEX_INITIALIZER;
++static void wayland_client_surface_attach_rect(struct wayland_client_surface *client, HWND toplevel,
++                                               const RECT *rect, const RECT *clip);
++static struct wl_list neutron_move_list = { &neutron_move_list, &neutron_move_list };
++
++static BOOL neutron_move_wait_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_MOVE_WAIT", process_wayland.neutron_mutter) && neutron_park_parent();
++    return on;
++}
++
++static DWORD neutron_move_wait_ms(void)
++{
++    static int ms = -1;
++    if (ms < 0)
++    {
++        const char *e = getenv("NEUTRON_MOVE_WAIT_MS");
++        int val = (e && *e) ? atoi(e) : 150;
++        ms = val < 0 ? 150 : val;
++    }
++    return ms;
++}
++
++/* take it off the list; neutron_move_mutex held */
++static void neutron_move_unlink(struct wayland_client_surface *client)
++{
++    wl_list_remove(&client->neutron_move_link);
++    if (client->neutron_move_cb) wl_callback_destroy(client->neutron_move_cb);
++    if (client->neutron_move_to_cb) wl_callback_destroy(client->neutron_move_to_cb);
++    client->neutron_move_cb = client->neutron_move_to_cb = NULL;
++    client->neutron_move_id = 0;
++}
++
++static void neutron_move_cancel(struct wayland_client_surface *client)
++{
++    pthread_mutex_lock(&neutron_move_mutex);
++    if (client->neutron_move_id) neutron_move_unlink(client);
++    client->neutron_move_done = FALSE;
++    pthread_mutex_unlock(&neutron_move_mutex);
++}
++
++/* out of its toplevel; win_data_mutex held */
++static void neutron_client_leave(struct wayland_client_surface *client)
++{
++    if (client->wl_subsurface)
++    {
++        wl_subsurface_destroy(client->wl_subsurface);
++        client->wl_subsurface = NULL;
++        client->neutron_left_surface = client->toplevel_wl_surface;
++        client->neutron_left_hwnd = client->toplevel;
++        client->neutron_left_ms = NtGetTickCount();
++    }
++    client->toplevel = 0;
++    client->toplevel_wl_surface = NULL;
++}
++
++/* the toplevel it left, if that is still shown; win_data_mutex held */
++static struct wayland_surface *neutron_move_left(struct wayland_client_surface *client)
++{
++    struct wayland_win_data *data = wayland_win_data_get_nolock(client->neutron_left_hwnd);
++    struct wayland_surface *left = data ? data->wayland_surface : NULL;
++
++    if (!left || left->wl_surface != client->neutron_left_surface) return NULL;
++    switch (left->role)   /* it stays set when the role object goes (wayland_surface_clear_role) */
++    {
++    case WAYLAND_SURFACE_ROLE_TOPLEVEL:
++    case WAYLAND_SURFACE_ROLE_POPUP: return left->xdg_surface ? left : NULL;
++    case WAYLAND_SURFACE_ROLE_SUBSURFACE: return left->wl_subsurface ? left : NULL;
++    case WAYLAND_SURFACE_ROLE_LAYER: return left->layer_surface ? left : NULL;
++    default: return NULL;
++    }
++}
++
++static void neutron_move_frame_done(void *data, struct wl_callback *callback, uint32_t time);
++static const struct wl_callback_listener neutron_move_frame_listener = { neutron_move_frame_done };
++
++/* ask for the next frame of `surface`; the caller commits it. neutron_move_mutex held */
++static struct wl_callback *neutron_move_frame(struct wayland_client_surface *client, struct wayland_surface *surface)
++{
++    struct wl_callback *cb = wl_surface_frame(surface->wl_surface);
++    if (cb) wl_callback_add_listener(cb, &neutron_move_frame_listener, client->neutron_move_hwnd);
++    return cb;
++}
++
++/* a wait may be over: by a callback, or (cb NULL) by its number when the time is up. Event thread. */
++static void neutron_move_finish(HWND hwnd, struct wl_callback *cb, UINT id)
++{
++    struct wayland_win_data *data = wayland_win_data_get(hwnd), *to;
++    struct wayland_client_surface *c, *client = NULL;
++    struct wayland_surface *commit = NULL;
++    BOOL moved = FALSE, gone = FALSE;
++    DWORD ms = 0;
++
++    pthread_mutex_lock(&neutron_move_mutex);
++    wl_list_for_each(c, &neutron_move_list, neutron_move_link)
++    {
++        if (cb ? c->neutron_move_cb != cb && c->neutron_move_to_cb != cb : c->neutron_move_id != id) continue;
++        if (cb && c->neutron_move_to_cb == cb && data)
++        {
++            if (neutron_move_left(c))   /* its own callback decides; look again at the next frame of the new one */
++            {
++                wl_callback_destroy(cb);
++                c->neutron_move_to_cb = NULL;
++                if (data->client_surface == c && c->neutron_move_to &&
++                    (to = wayland_win_data_get_nolock(c->neutron_move_to)) && (commit = to->wayland_surface))
++                    c->neutron_move_to_cb = neutron_move_frame(c, commit);
++                break;
++            }
++            gone = TRUE;
++        }
++        ms = NtGetTickCount() - c->neutron_move_ms;
++        neutron_move_unlink(c);   /* destroys cb; if it is not on the list, who took it off did */
++        c->neutron_move_done = TRUE;
++        if (data && data->client_surface == c) client = c;
++        break;
++    }
++    pthread_mutex_unlock(&neutron_move_mutex);
++    if (!data) return;
++    if (commit) neutron_surface_commit(commit);
++
++    /* not the window's current one yet: its next present puts it in */
++    if (client && client->neutron_move_to)
++    {
++        static unsigned int nlog;
++        RECT rect = client->neutron_move_rect, clip = client->neutron_move_clip;
++
++        if (nlog++ < 32)
++            ERR("neutron-move: hwnd=%p into toplevel %p after %u ms (%s)\n", hwnd, client->neutron_move_to,
++                (unsigned)ms, !cb ? "time is up" : gone ? "the old one is gone" : "the old one was drawn without it");
++        wayland_client_surface_attach_rect(client, client->neutron_move_to, &rect,
++                                           client->neutron_move_has_clip ? &clip : NULL);
++        moved = client->wl_subsurface != NULL;
++    }
++    wayland_win_data_release(data);
++    if (moved || commit) wl_display_flush(process_wayland.wl_display);
++    if (moved) NtUserPostMessage(hwnd, WM_WAYLAND_RESTACK, 0, 0);
++}
++
++static void neutron_move_frame_done(void *data, struct wl_callback *callback, uint32_t time)
++{
++    neutron_move_finish(data, callback, 0);
++}
++
++static void neutron_move_wake_done(void *data, struct wl_callback *callback, uint32_t serial)
++{
++    wl_callback_destroy(callback);
++}
++
++static const struct wl_callback_listener neutron_move_wake_listener = { neutron_move_wake_done };
++
++/* TRUE: `client`, not in a toplevel now, has to stay parked; it goes to rect/clip in `toplevel` when the wait is over.
++ * win_data_mutex held, no user-lock calls. */
++static BOOL neutron_move_wait(struct wayland_client_surface *client, HWND toplevel, struct wayland_surface *surface,
++                              const RECT *rect, const RECT *clip)
++{
++    static UINT last_id;
++    struct wayland_surface *left = NULL;
++    struct wl_display *wrapper;
++    struct wl_callback *wake;
++    DWORD now = NtGetTickCount();
++    BOOL wait = FALSE, begun = FALSE;
++
++    if (!client->neutron_left_surface) return FALSE;
++    if (client->neutron_left_hwnd == toplevel || !neutron_move_wait_on())   /* back into the same window */
++    {
++        neutron_move_cancel(client);
++        goto done;
++    }
++
++    pthread_mutex_lock(&neutron_move_mutex);
++    if (client->neutron_move_done) client->neutron_move_done = FALSE;
++    else if (client->neutron_move_id)
++    {
++        if (!(wait = now - client->neutron_move_ms < neutron_move_wait_ms())) neutron_move_unlink(client);
++    }
++    else
++    {
++        left = neutron_move_left(client);
++        client->neutron_move_ms = left ? now : client->neutron_left_ms;
++        if ((wait = begun = now - client->neutron_move_ms < neutron_move_wait_ms()))
++        {
++            if (!++last_id) last_id++;
++            client->neutron_move_id = last_id;
++            client->neutron_move_hwnd = client->client.hwnd;
++            wl_list_insert(&neutron_move_list, &client->neutron_move_link);
++            if (left) client->neutron_move_cb = neutron_move_frame(client, left);
++            client->neutron_move_to_cb = neutron_move_frame(client, surface);
++        }
++    }
++    pthread_mutex_unlock(&neutron_move_mutex);
++
++    if (wait)
++    {
++        neutron_client_park(client);
++        /* win32u paces vsynced presents and takes the target times off them, as while a window is hidden: left alone
++         * they ran ahead unthrottled, and the picture then stood still in the new window for as long as they were ahead */
++        InterlockedExchange(&client->client.neutron_unseen, TRUE);
++        client->neutron_move_to = toplevel;
++        client->neutron_move_rect = *rect;
++        if ((client->neutron_move_has_clip = !!clip)) client->neutron_move_clip = *clip;
++        if (begun)
++        {
++            if (left) neutron_surface_commit(left);
++            neutron_surface_commit(surface);
++            /* an answer on the event queue: the event thread looks at the time limits (neutron_dispatch_events) */
++            if ((wrapper = wl_proxy_create_wrapper(process_wayland.wl_display)))
++            {
++                wl_proxy_set_queue((struct wl_proxy *)wrapper, process_wayland.wl_event_queue);
++                if ((wake = wl_display_sync(wrapper))) wl_callback_add_listener(wake, &neutron_move_wake_listener, NULL);
++                wl_proxy_wrapper_destroy(wrapper);
++            }
++            wl_display_flush(process_wayland.wl_display);
++        }
++        return TRUE;
++    }
++done:
++    client->neutron_left_surface = NULL;
++    client->neutron_left_hwnd = 0;
++    client->neutron_move_to = 0;
++    InterlockedExchange(&client->client.neutron_unseen, FALSE);
++    return FALSE;
++}
++
++/* wl_display_dispatch_queue for the event thread, back in time for the first wait that runs out. -1: connection lost. */
++int neutron_dispatch_events(void)
++{
++    struct wl_display *display = process_wayland.wl_display;
++    struct wl_event_queue *queue = process_wayland.wl_event_queue;
++    struct wayland_client_surface *c;
++    struct pollfd pfd;
++    int left, timeout, ret;
++    HWND hwnd;
++    UINT id;
++
++    for (;;)
++    {
++        timeout = -1;
++        id = 0;
++        hwnd = 0;
++        pthread_mutex_lock(&neutron_move_mutex);
++        wl_list_for_each(c, &neutron_move_list, neutron_move_link)
++        {
++            left = (int)(c->neutron_move_ms + neutron_move_wait_ms() - NtGetTickCount());
++            if (left < 0) left = 0;
++            if (timeout >= 0 && left >= timeout) continue;
++            timeout = left;
++            id = c->neutron_move_id;
++            hwnd = c->neutron_move_hwnd;
++        }
++        pthread_mutex_unlock(&neutron_move_mutex);
++        if (timeout) break;
++        neutron_move_finish(hwnd, NULL, id);
++    }
++    if (timeout < 0) return wl_display_dispatch_queue(display, queue);
++
++    if (wl_display_prepare_read_queue(display, queue) == -1) return wl_display_dispatch_queue_pending(display, queue);
++    pfd.fd = wl_display_get_fd(display);
++    pfd.events = POLLIN;
++    if (wl_display_flush(display) == -1 && errno == EAGAIN) pfd.events |= POLLOUT;
++    ret = poll(&pfd, 1, timeout);
++    if (ret > 0 && (pfd.revents & ~POLLOUT))
++    {
++        if (wl_display_read_events(display) == -1) return -1;
++    }
++    else wl_display_cancel_read(display);
++    return wl_display_dispatch_queue_pending(display, queue);
++}
++
+ static void wayland_client_surface_destroy(struct client_surface *client)
+ {
+     struct wayland_client_surface *surface = impl_from_client_surface(client);
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
++    neutron_move_cancel(surface);   /* NEUTRON move-wait */
+     if (surface->wp_viewport)
+         wp_viewport_destroy(surface->wp_viewport);
+     if (surface->wl_subsurface)
+@@ -6998,15 +7291,9 @@
+     if (!toplevel)
+     {
+         if (neutron_vpbuf()) neutron_client_unset_source(client);
+-        if (client->wl_subsurface)
+-        {
+-            wl_subsurface_destroy(client->wl_subsurface);
+-            client->wl_subsurface = NULL;
+-        }
++        neutron_client_leave(client);
+         neutron_client_park(client);
+-
+-        client->toplevel = 0;
+-        client->toplevel_wl_surface = NULL;
++        client->neutron_move_to = 0;   /* NEUTRON move-wait: hidden while it waits */
+         return;
+     }
+ 
+@@ -7023,6 +7310,21 @@
+             surface->wl_surface, client->toplevel_wl_surface,
+             client->toplevel_wl_surface != surface->wl_surface);
+ 
++    if (rect)
++    {
++        /* neutron lock-order fix: caller pre-computed the rect before taking
++         * win_data_mutex; do NOT re-enter user-lock functions here. */
++        client_rect = *rect;
++    }
++    else
++    {
++        NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
++        NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
++        /* window.c callers run where user-lock calls are safe (see the comment above this function) */
++        if (neutron_ancestor_clip(hwnd, toplevel, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI), &clip_rect))
++            clip = &clip_rect;
++    }
++
+     /* Reparent if the toplevel changed, or if the toplevel's wl_surface was
+      * recreated (e.g. a role change to/from an unmanaged popup/subsurface left
+      * the client subsurface parented to a now-destroyed wl_surface). */
+@@ -7030,10 +7332,8 @@
+     {
+         /* NEUTRON client-park: out of its old toplevel or the parking surface, straight into the new one */
+         if (neutron_vpbuf()) neutron_client_unset_source(client);
+-        if (client->wl_subsurface) wl_subsurface_destroy(client->wl_subsurface);
+-        client->wl_subsurface = NULL;
+-        client->toplevel = 0;
+-        client->toplevel_wl_surface = NULL;
++        neutron_client_leave(client);
++        if (neutron_move_wait(client, toplevel, surface, &client_rect, clip)) return;   /* NEUTRON move-wait */
+         neutron_client_unpark(client);
+ 
+         client->wl_subsurface =
+@@ -7064,21 +7364,6 @@
+                 hwnd, toplevel, (unsigned)NtGetTickCount());
+     }
+ 
+-    if (rect)
+-    {
+-        /* neutron lock-order fix: caller pre-computed the rect before taking
+-         * win_data_mutex; do NOT re-enter user-lock functions here. */
+-        client_rect = *rect;
+-    }
+-    else
+-    {
+-        NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+-        NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+-        /* window.c callers run where user-lock calls are safe (see the comment above this function) */
+-        if (neutron_ancestor_clip(hwnd, toplevel, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI), &clip_rect))
+-            clip = &clip_rect;
+-    }
+-
+     wayland_surface_reconfigure_client(surface, client, &client_rect, clip, FALSE);
+ 
+     /* NEUTRON resize-client-sync: during a resize drag the child's new place and size are part of the toplevel's
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -302,6 +302,13 @@
+     return on;
+ }
+ 
++/* NEUTRON move-wait: a driver can also keep the picture out of a visible window for a moment (neutron_unseen) */
++static BOOL neutron_pace_seen( struct swapchain *swapchain )
++{
++    struct surface *surface = swapchain->surface;
++    return !ReadNoFence( &surface->client->neutron_unseen ) && is_window_drawable( surface->hwnd, FALSE );
++}
++
+ static LONGLONG neutron_pace_now(void)
+ {
+     LARGE_INTEGER counter, freq;
+@@ -438,7 +445,7 @@
+         struct swapchain *swapchain = swapchain_from_handle( swapchains[i] );
+ 
+         if (app_info) neutron_pace_mode( swapchain, app_info->pPresentModes[i] );
+-        swapchain->pace_hidden = swapchain->pace_fifo && !is_window_drawable( swapchain->surface->hwnd, FALSE );
++        swapchain->pace_hidden = swapchain->pace_fifo && !neutron_pace_seen( swapchain );
+         modes[i] = swapchain->pace_hidden && swapchain->pace_switch ? swapchain->pace_free : swapchain->pace_app;
+         if (!swapchain->pace_listed) listed = FALSE;
+         if (modes[i] != swapchain->pace_host || swapchain->pace_unsure) change = TRUE;
+@@ -494,7 +501,7 @@
+     ready = swapchain->pace_due - NEUTRON_PACE_BURST * swapchain->pace_interval;
+     for (start = now = neutron_pace_now(); now < ready; now = neutron_pace_now())
+     {
+-        if (is_window_drawable( swapchain->surface->hwnd, FALSE ))
++        if (neutron_pace_seen( swapchain ))
+         {
+             swapchain->pace_due = 0;
+             break;
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -277,6 +277,9 @@
+      * itself must first set this 0 -> 1 with InterlockedCompareExchange, so it never lands in that sequence
+      * (a commit between set_acquire_point and attach is a fatal wp_linux_drm_syncobj error). */
+     LONG                               present_busy;
++    /* NEUTRON move-wait: set by a driver while it keeps the surface out of a window that is visible (it waits to go
++     * into another toplevel): nobody sees the presents, win32u treats them as those to a hidden window. */
++    LONG                               neutron_unseen;
+ };
+ 
+ W32KAPI void *client_surface_create( UINT size, const struct client_surface_funcs *funcs, HWND hwnd );

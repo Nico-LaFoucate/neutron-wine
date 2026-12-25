@@ -3225,3 +3225,16 @@ Kill switch NEUTRON_UNMINIMIZE_CHECK=0. Needs d12. File: window.c. Module: winew
 The saved list ended at the first 0, also a value, so a context made again after wglShareLists lost its compatibility profile and glBegin drew nothing (black
 Premiere monitors on Adobe's OpenGL display without CUDA). Now it is copied in name and value pairs. Small program and Premiere 2025: missing 2 of 2, there 2 of 2.
 64-bit only; no AMD or Intel card. Mesa without it: MESA_GL_VERSION_OVERRIDE=4.6COMPAT. No kill switch. File: opengl32/unix_wgl.c. Module: opengl32.so.
+
+### `...d15-mwait.mypatch` (2026-12-25) — winewayland: a GPU panel that moves to another window waits until the old one was drawn without it (move-wait) — lab mv273 — for runtime 273, not built into a release yet
+Moving a GPU panel between windows (dock, undock) could end the whole GNOME session (Mutter 48.7 and 51 use a freed actor when a subsurface goes from
+one toplevel to another at once; seen with 256 and 272), and the panel could be drawn in the window it had left. The client surface now stays parked until a
+frame callback of the old toplevel, or, when that is hidden or gone, of the new one; at most 150 ms (NEUTRON_MOVE_WAIT_MS). The event thread finishes the
+move, nobody blocks; presents are paced meanwhile. Only on Mutter.
+Nested desktops, software Vulkan, with / without the wait: GNOME 51 240 runs, 0 with use after free, 0 sessions lost / 180 runs, 164 and 18;
+GNOME 48.7 180 runs, 0 and 0 / 120 runs, 120 and 0. Panel missing 1 frame per move (1 to 3 when the old window goes at once).
+Not tested: graphics card, real applications, Hyprland, niri. Not covered: owned windows (subsurfaces themselves) that move to another toplevel.
+**struct client_surface (include/wine/gdi_driver.h) grew: needs a full build, every driver and win32u together.** Needs d10, d11.
+Known and older (256, 271, 272; not touched): on KWin a panel moved out of a window that was hidden first stays invisible until its new window is shown again.
+Tests build/tests/client-park (vkt.c modes swap to moveidle and hideback, glt.c swap). Kill switch NEUTRON_MOVE_WAIT=0.
+Files: winewayland.drv/{waylanddrv.h,waylanddrv_main.c,window.c,wayland_surface.c}, win32u/vulkan.c, include/wine/gdi_driver.h. Modules: winewayland.so, win32u.so, x86_64 and i386.
