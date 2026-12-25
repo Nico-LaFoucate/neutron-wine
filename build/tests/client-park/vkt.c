@@ -8,6 +8,26 @@
    toggle    hide / show 10 times while presenting on the same thread
    race      a second thread presents all the time, the main thread hides / shows every 7 ms
    reparent  a child moves between two visible toplevels, and to a hidden one
+   swap      a child moves between two visible toplevels only
+   via       as swap, but 250 ms in a hidden toplevel between the two
+   undock    a child moves into a new toplevel and back, and the new one is destroyed in the same moment
+   hideold   as undock, but the new one is hidden just before the child goes back, and destroyed later
+   hideback  one such move, and then, by VKT_AFTER: nothing (it goes on presenting), "size" (the child is resized),
+             "chain" (a new swapchain), "min" (its window is minimized and restored), "kid" (the child is hidden and
+             shown), "top" (its window is hidden and shown): does a lost picture come back by itself?
+   hiderev   the reverse: the main window is hidden and then its child moves into a shown floating window; must show blue there
+   hidetwice as hideold, but the child goes on at once through a hidden and another shown window
+   hideown   the child is in a window owned by window two; window two is hidden, then the child moves into window one
+   twopan    two children, each with its own swap chain, in one floating window; that is hidden, then they move one after the other
+   fourpan   four children with swap chains: two in a hidden window, one in a floating window that is hidden before it leaves, one
+             shown. One comes, one goes, one is destroyed, all present all the time: frames and longest pause of each
+   bounce    a child moves on (visible, hidden, visible toplevel) before anything is presented
+   movehide  a child is hidden right after the move, and shown again
+   movesize  a child gets another size right after the move
+   movethr   a second thread presents all the time, the main thread moves the child every 60 ms
+   hidethr   as movethr, but the window the child leaves is hidden first each time
+   movekill  a child with its own swap chain is destroyed right after the move, ten times
+   moveidle  a child moves once and nothing is presented after that: must show green in window two
    intoshown the child of a hidden window presents, then moves into a window that is already on screen
    kidlate   a hidden child of a shown window presents, then the child is shown
    kidtoggle a child of a shown window is hidden / shown while presenting
@@ -113,14 +133,31 @@ static int mm(HWND top,HINSTANCE hi){ const char *by=getenv("MM_BY"); int idle=!
  if(getenv("MM_INPUT")){ printf("mm DESK input\n"); fflush(stdout); bad|=mmwait(idle,1800); }
  bad|=mmwait(idle,600); rects("after",top); printf("mm SHOT after\n"); fflush(stdout); bad|=mmwait(idle,getenv("VKT_HOLD")?atof(getenv("VKT_HOLD")):2000);
  printf("mm END %s\n",bad?"WITH ERRORS":"ok"); fflush(stdout); ExitProcess(!!bad); }
+/* twopan, fourpan: several children with their own swap chains, one frame each in turn */
+static struct pan{HWND w;VkSurfaceKHR s;VkSwapchainKHR ch;VkImage im[8];uint32_t nim;int on;} pn[4];
+static void use(int i){ w=pn[i].w; s=pn[i].s; ch=pn[i].ch; nim=pn[i].nim; memcpy(im,pn[i].im,sizeof(im)); }
+static void keep(int i){ pn[i].ch=ch; pn[i].nim=nim; memcpy(pn[i].im,im,sizeof(im)); }
+static void mkpan(int i,HWND par,HINSTANCE hi){ pn[i].w=CreateWindowA("vkt","p",WS_CHILD|WS_VISIBLE,20+(i&1)*170,20+(i>>1)*120,140,90,par,0,hi,0); VkWin32SurfaceCreateInfoKHR ci={VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR}; ci.hinstance=hi; ci.hwnd=pn[i].w; vkCreateWin32SurfaceKHR(inst,&ci,0,&pn[i].s);
+ VkBool32 sup; vkGetPhysicalDeviceSurfaceSupportKHR(pd,0,pn[i].s,&sup); w=pn[i].w; s=pn[i].s; ch=0; mkchain(); keep(i); pn[i].on=1; }
+static int all(const char *n,double ms){ int k[4]={0},bad=0,e; double last[4],gap[4]={0},a=0,b=0,t0=now(); for(int i=0;i<4;i++) last[i]=t0;
+ while(now()-t0<ms){ pump(); for(int i=0;i<4;i++) if(pn[i].on){ use(i); e=0; int r=frame(&a,&b,&e); if(r<0&&e==VK_ERROR_OUT_OF_DATE_KHR){ mkchain(); keep(i); } else if(r<0) bad=1; if(r>0){ k[i]++; if(now()-last[i]>gap[i]) gap[i]=now()-last[i]; last[i]=now(); } } }
+ printf("%s %s:",mode,n); for(int i=0;i<4;i++) if(pn[i].on){ printf(" [%d] %d frames, pause %.0f ms",i,k[i],gap[i]); if(!k[i]) bad=1; } printf("%s\n",bad?" BAD":""); fflush(stdout); return bad; }
+static int pans(HWND top,HWND hidden,HINSTANCE hi){ int bad=0; HWND t=CreateWindowA("vkt","vkt float",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,hi,0); color(0,1,0);
+ if(!strcmp(mode,"twopan")){ mkpan(0,t,hi); mkpan(1,t,hi); bad|=all("both in the floating window",500); ShowWindow(t,SW_HIDE); SetParent(pn[0].w,top); bad|=all("one moved",400); SetParent(pn[1].w,top); bad|=all("both moved",400); }
+ else { mkpan(0,hidden,hi); mkpan(1,hidden,hi); mkpan(2,t,hi); mkpan(3,top,hi); bad|=all("start",600); ShowWindow(t,SW_HIDE); SetParent(pn[2].w,top); bad|=all("2 left the hidden float",400);
+  SetParent(pn[3].w,hidden); bad|=all("3 went into the hidden window",400); use(1); vkDeviceWaitIdle(d); vkDestroySwapchainKHR(d,ch,0); vkDestroySurfaceKHR(inst,s,0); pn[1].on=0; DestroyWindow(w); bad|=all("1 destroyed",400);
+  SetParent(pn[0].w,top); bad|=all("0 shown",400); SetParent(pn[3].w,top); bad|=all("3 back",400); }
+ color(0,0,1); bad|=all("end",250); printf("%s PICTURE NOW\n",mode); fflush(stdout); double t0=now(); while(now()-t0<1500){pump();Sleep(20);}
+ printf("%s %s END %s\n",mode,pm==VK_PRESENT_MODE_FIFO_KHR?"fifo":"mailbox",bad?"WITH ERRORS":"ok"); fflush(stdout); ExitProcess(bad); }
 int main(int c,char **v){
  mode=v[1]; pm=c>2&&!strcmp(v[2],"mailbox")?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR; double S=(c>3?atof(v[3]):3)*1000; QueryPerformanceFrequency(&qf); if(getenv("VKT_PACE")) pace=atoi(getenv("VKT_PACE")); /* an application that draws at its own rate */
 #define M(x) (!strcmp(mode,x))
  WNDCLASSA wc={0}; wc.lpfnWndProc=DefWindowProcA; wc.hInstance=GetModuleHandleA(0); wc.lpszClassName="vkt"; wc.hbrBackground=(HBRUSH)GetStockObject(LTGRAY_BRUSH); RegisterClassA(&wc);
- BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit")||M("intoshown"), kid=M("child")||M("intoshown")||M("kidlate")||M("kidtoggle")||M("reparent")||(M("mm")&&getenv("MM_KID"));
+ BOOL mv=M("swap")||M("via")||M("undock")||M("hideold")||M("hideback")||M("hiderev")||M("hidetwice")||M("hideown")||M("twopan")||M("fourpan")||M("bounce")||M("movehide")||M("movesize")||M("movethr")||M("hidethr")||M("movekill")||M("moveidle");
+ BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit")||M("intoshown"), kid=M("child")||M("intoshown")||M("kidlate")||M("kidtoggle")||M("reparent")||mv||(M("mm")&&getenv("MM_KID"));
  HWND top=CreateWindowA("vkt","vkt one",WS_OVERLAPPEDWINDOW|(hid?0:WS_VISIBLE),60,60,500,400,0,0,wc.hInstance,0), top2=0, top3=0; w=top;
  if(M("intoshown")) top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0);
- if(M("reparent")){ top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); top3=CreateWindowA("vkt","vkt three",WS_OVERLAPPEDWINDOW,700,560,500,400,0,0,wc.hInstance,0);}
+ if(M("reparent")||mv){ if(!M("undock")&&!M("hideold")&&!M("hideback")&&!M("hiderev")&&!M("twopan")&&!M("fourpan")) top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); top3=CreateWindowA("vkt","vkt three",WS_OVERLAPPEDWINDOW,700,560,500,400,0,0,wc.hInstance,0);}
  if(M("mm")&&getenv("MM_MAX")) ShowWindow(top,SW_MAXIMIZE);
  if(kid) w=CreateWindowA("vkt","c",WS_CHILD|(M("kidlate")?0:WS_VISIBLE),40,40,300,200,top,0,wc.hInstance,0);
  for(int i=0;i<15;i++){pump();Sleep(20);}
@@ -139,6 +176,7 @@ int main(int c,char **v){
  printf("%s on %s, %u images\n",mode,pp.deviceName,nim); fflush(stdout); int bad=0,e;
 #define P(nm,ms) do{phase(nm,ms,&e); if(e)bad=1;}while(0)
   if(M("mm")) return mm(top,wc.hInstance);
+ if(M("twopan")||M("fourpan")){ DestroyWindow(w); vkDeviceWaitIdle(d); vkDestroySwapchainKHR(d,ch,0); vkDestroySurfaceKHR(inst,s,0); return pans(top,top3,wc.hInstance); }
  if(M("multi")) multi(wc.hInstance,S/2);
  if(M("poll")){ poll(S/2); printf("poll END ok\n"); fflush(stdout); ExitProcess(0); }
  if(M("hidden")||M("shown")){ if(M("shown"))color(0,1,0); P(mode,S); }
@@ -146,6 +184,27 @@ int main(int c,char **v){
  else if(M("still")){ double a=0,b=0; for(int i=0;i<3;i++) if(frame(&a,&b,&e)<0) bad=1; Sleep(300); ShowWindow(top,SW_SHOW); }
  else if(M("toggle")){ for(int i=0;i<10&&!bad;i++){ ShowWindow(top,SW_HIDE); color(1,0,0); P("hidden",getenv("VKT_PHASE")?atof(getenv("VKT_PHASE")):150); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown",150);} }
  else if(M("reparent")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ SetParent(w,top2); P("in two",250); SetParent(w,top3); P("in hidden three",250); SetParent(w,top); P("in one",250);} }
+ else if(M("swap")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ SetParent(w,top2); P("in two",250); SetParent(w,top); P("in one",250);} }
+ else if(M("via")){ color(0,1,0); for(int i=0;i<4&&!bad;i++){ SetParent(w,top3); P("in hidden three",250); SetParent(w,top2); P("in two",250); SetParent(w,top3); P("in hidden three",250); SetParent(w,top); P("in one",250);} }
+ else if(M("undock")||M("hideold")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ HWND t=CreateWindowA("vkt","vkt float",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); P("in one",200); SetParent(w,t); P("in the new one",250); if(M("hideold")) ShowWindow(t,SW_HIDE); SetParent(w,top); if(M("undock")) DestroyWindow(t); P("back in one",250); if(IsWindow(t)) DestroyWindow(t);} }
+ else if(M("hideback")){ const char *a=getenv("VKT_AFTER"); if(!a) a=""; color(0,1,0); HWND t=CreateWindowA("vkt","vkt float",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); P("in one",300); SetParent(w,t); P("in the new one",400);
+  ShowWindow(t,SW_HIDE); SetParent(w,top); P("back in one",800);
+  if(!strcmp(a,"size")){ SetWindowPos(w,0,40,40,300,180,SWP_NOZORDER|SWP_NOACTIVATE); mkchain(); P("resized",400); SetWindowPos(w,0,40,40,300,200,SWP_NOZORDER|SWP_NOACTIVATE); mkchain(); }
+  if(!strcmp(a,"chain")) mkchain();
+  if(!strcmp(a,"min")){ ShowWindow(top,SW_MINIMIZE); P("minimized",800); ShowWindow(top,SW_RESTORE); }
+  if(!strcmp(a,"kid")){ ShowWindow(w,SW_HIDE); P("child hidden",400); ShowWindow(w,SW_SHOW); }
+  if(!strcmp(a,"top")){ ShowWindow(top,SW_HIDE); P("hidden",400); ShowWindow(top,SW_SHOW); }
+  P("afterwards",800); }
+ else if(M("hiderev")){ color(0,1,0); HWND t=CreateWindowA("vkt","vkt float",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); P("in one",300); ShowWindow(top,SW_HIDE); SetParent(w,t); P("in the floating one",500); }
+ else if(M("hidetwice")){ color(0,1,0); for(int i=0;i<3&&!bad;i++){ HWND t=CreateWindowA("vkt","vkt float",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); SetParent(w,t); P("in the new one",300); ShowWindow(t,SW_HIDE); SetParent(w,top3); if(i&1) P("in hidden three",150); SetParent(w,top2); if(i&2) P("in two",150); SetParent(w,top); P("back in one",300); DestroyWindow(t);} }
+ else if(M("hideown")){ color(0,1,0); HWND o=CreateWindowA("vkt","vkt owned",WS_POPUP|WS_VISIBLE,760,140,360,260,top2,0,wc.hInstance,0); P("in one",200); SetParent(w,o); P("in the owned one",400); ShowWindow(top2,SW_HIDE); SetParent(w,top); P("back in one",500); }
+ else if(M("bounce")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ SetParent(w,top2); SetParent(w,top3); SetParent(w,top2); P("in two",250); SetParent(w,top3); SetParent(w,top); P("in one",250); SetParent(w,top2); SetParent(w,top); P("back in one",100);} }
+ else if(M("movehide")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ HWND t=i&1?top:top2; SetParent(w,t); ShowWindow(w,SW_HIDE); P("hidden",i&2?250:30); ShowWindow(w,SW_SHOW); P("shown",250);} }
+ else if(M("movesize")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ HWND t=i&1?top:top2; SetParent(w,t); SetWindowPos(w,0,40,40,i&1?300:360,i&1?200:260,SWP_NOZORDER|SWP_NOACTIVATE); mkchain(); P("moved",250);} }
+ else if(M("movekill")){ color(0,1,0); VkSurfaceKHR s0=s; VkSwapchainKHR c0=ch; HWND w0=w; for(int i=0;i<10&&!bad;i++){ w=CreateWindowA("vkt","k",WS_CHILD|WS_VISIBLE,40,260,120,80,top,0,wc.hInstance,0); sc.hwnd=w; vkCreateWin32SurfaceKHR(inst,&sc,0,&s); vkGetPhysicalDeviceSurfaceSupportKHR(pd,0,s,&sup); ch=0; if(mkchain()<0) bad=1; P("own chain",150);
+   SetParent(w,top2); if(i&1){ int e2; double a=0,b=0; frame(&a,&b,&e2); } if(i&2) DestroyWindow(w); vkDeviceWaitIdle(d); vkDestroySwapchainKHR(d,ch,0); vkDestroySurfaceKHR(inst,s,0); if(!(i&2)) DestroyWindow(w); }
+  w=w0; s=s0; ch=c0; nim=8; vkGetSwapchainImagesKHR(d,ch,&nim,im); mkchain(); }
+ else if(M("moveidle")){ color(0,1,0); P("in one",400); SetParent(w,top2); }
  else if(M("intoshown")){ P("in hidden one",600); SetParent(w,top2); color(0,1,0); P("in shown two",1000); }
  else if(M("kidlate")){ P("child hidden",600); ShowWindow(w,SW_SHOW); color(0,1,0); P("child shown",1000); }
  else if(M("kidtoggle")){ for(int i=0;i<6&&!bad;i++){ ShowWindow(w,SW_HIDE); color(1,0,0); P("child hidden",250); ShowWindow(w,SW_SHOW); color(0,1,0); P("child shown",250);} }
@@ -154,9 +213,11 @@ int main(int c,char **v){
  else if(M("resize")){ color(0,1,0); for(int i=0;i<30&&!bad;i++){ SetWindowPos(top,0,0,0,400+(i%10)*30,300+(i%7)*30,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE); P("resize",100);} }
  else if(M("minimize")){ color(0,1,0); for(int i=0;i<4&&!bad;i++){ ShowWindow(top,SW_MINIMIZE); P("minimized",400); ShowWindow(top,SW_RESTORE); P("restored",400);} }
  else { HANDLE t=CreateThread(0,0,thr,0,0,0); color(0,1,0);
-  if(M("race")){ double t0=now(); int k=0; while(now()-t0<S&&!dead){ ShowWindow(top,k++&1?SW_SHOW:SW_HIDE); pump(); Sleep(7);} ShowWindow(top,SW_SHOW); pump(); printf("race: %d switches\n",k); }
+  if(M("movethr")){ double t0=now(); int k=0; while(now()-t0<S&&!dead){ SetParent(w,k++&1?top:top2); double t1=now(); while(now()-t1<60){pump();Sleep(2);} } SetParent(w,top); printf("movethr: %d moves\n",k); }
+  else if(M("hidethr")){ double t0=now(); int k=0; while(now()-t0<S&&!dead){ HWND a=k&1?top2:top, b=k&1?top:top2; k++; ShowWindow(a,SW_HIDE); SetParent(w,b); double t1=now(); while(now()-t1<60){pump();Sleep(2);} ShowWindow(a,SW_SHOWNA); while(now()-t1<100){pump();Sleep(2);} } SetParent(w,top); printf("hidethr: %d moves\n",k); }
+  else if(M("race")){ double t0=now(); int k=0; while(now()-t0<S&&!dead){ ShowWindow(top,k++&1?SW_SHOW:SW_HIDE); pump(); Sleep(7);} ShowWindow(top,SW_SHOW); pump(); printf("race: %d switches\n",k); }
   else if(M("destroy")){ for(int i=0;i<30;i++){pump();Sleep(20);} DestroyWindow(top); printf("destroy: %ld frames before\n",frames); LONG x=frames; for(int i=0;i<50;i++){pump();Sleep(20);} printf("destroy: %ld frames in the second after\n",frames-x); }
   else { for(int i=0;i<50;i++){pump();Sleep(20);} printf("exit: leaving after %ld frames\n",frames); fflush(stdout); ExitProcess(0); }
   stop=1; if(WaitForSingleObject(t,4000)) { puts("thread HUNG"); bad=1; } }
- if(IsWindow(top)&&!M("hidden")){ if(!M("still")){ color(0,0,1); double a=0,b=0; for(int i=0;i<12;i++){ pump(); if(frame(&a,&b,&e)<0) mkchain(); } } printf("%s PICTURE NOW\n",mode); fflush(stdout); double t0=now(); while(now()-t0<(getenv("VKT_HOLD")?atof(getenv("VKT_HOLD")):1500)){pump();Sleep(20);} }
+ if(IsWindow(top)&&!M("hidden")){ if(!M("still")&&!M("moveidle")){ color(0,0,1); double a=0,b=0; for(int i=0;i<12;i++){ pump(); if(frame(&a,&b,&e)<0) mkchain(); } } printf("%s PICTURE NOW\n",mode); fflush(stdout); double t0=now(); while(now()-t0<(getenv("VKT_HOLD")?atof(getenv("VKT_HOLD")):1500)){pump();Sleep(20);} }
  printf("%s %s END %s\n",mode,pm==VK_PRESENT_MODE_FIFO_KHR?"fifo":"mailbox",bad?"WITH ERRORS":"ok"); fflush(stdout); ExitProcess(bad);}
