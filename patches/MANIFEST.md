@@ -3235,6 +3235,20 @@ Nested desktops, software Vulkan, with / without the wait: GNOME 51 240 runs, 0 
 GNOME 48.7 180 runs, 0 and 0 / 120 runs, 120 and 0. Panel missing 1 frame per move (1 to 3 when the old window goes at once).
 Not tested: graphics card, real applications, Hyprland, niri. Not covered: owned windows (subsurfaces themselves) that move to another toplevel.
 **struct client_surface (include/wine/gdi_driver.h) grew: needs a full build, every driver and win32u together.** Needs d10, d11.
-Known and older (256, 271, 272; not touched): on KWin a panel moved out of a window that was hidden first stays invisible until its new window is shown again.
+Known and older (256, 271, 272; not touched): on KWin a panel moved out of a window that was hidden first stays invisible until its new window is shown again. Fixed by d18-hmove.
 Tests build/tests/client-park (vkt.c modes swap to moveidle and hideback, glt.c swap). Kill switch NEUTRON_MOVE_WAIT=0.
 Files: winewayland.drv/{waylanddrv.h,waylanddrv_main.c,window.c,wayland_surface.c}, win32u/vulkan.c, include/wine/gdi_driver.h. Modules: winewayland.so, win32u.so, x86_64 and i386.
+
+### `...d18-hmove.mypatch` (2026-12-25) — winewayland: a GPU panel that leaves a hidden window is drawn in the next one on KWin (hidden-move) — lab mv273 — for runtime 273, not built into a release yet
+On KDE a panel stayed empty when a program hid the floating window first and then put the panel into another window, until that window was minimized
+or hidden and shown again; OpenGL with vsync hung (256, 271, 272). KWin 6.8.4 looks whether a surface is shown only when its buffer or its parent's
+comes or goes, not when it gets another parent (measured with heal.c, source not read). A client surface that leaves a hidden toplevel now goes for a
+moment under a surface of its own that gets its pixel after it. The common parking surface is not touched. On every compositor; nothing new for a
+move between two windows on screen.
+Nested KWin, software Vulkan, with / without: six kinds FIFO 5 of 5 / 0 of 3 each, second thread 6 of 6 / 0 of 6, OpenGL 64 and 32 bit 4 of 4 / 0 of 4.
+With d15 on: 25 kinds x2 right on KWin, GNOME 48.7, GNOME 51; GNOME 51 120 runs, 0 with use after free, 0 sessions lost.
+Not tested: graphics card, real applications, Hyprland, niri. Needs d10, d15.
+Known and older, not covered: glt.c hidemove can hang in SwapBuffers on GNOME (24 runs: 272 15, d15 + d18 8): a panel in a new window whose first configure
+the same thread still has to answer.
+Tests build/tests/client-park (vkt.c hiderev, hidetwice, hideown, twopan, fourpan, hidethr; glt.c hidemove; heal.c). Kill switch NEUTRON_HIDDEN_MOVE=0.
+Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
