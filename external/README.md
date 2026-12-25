@@ -46,7 +46,9 @@ development. `test-vkenc.sh` tests the encoder on its own;
   DirectComposition bridge, exactly what the validated dxgi carried. `0002` (11.10-121) stores and
   returns the swap chain's background color instead of failing with E_NOTIMPL: Premiere 2026's
   DirectX display calls SetBackgroundColor every frame and never presents while it fails
-  (Neutron#21). `patches/dxvk` also changes dxgi (forwarding the bounded-wait handshake, tracing),
+  (Neutron#21). `0009` with DXVK's `0016` (11.10-273) hands the bridge a frame presented with dirty rects only
+  after it was completed from the previous one, so a WebView2 page no longer turns black or shows older content around
+  a small change (kill switch `NEUTRON_DXVK_COMPLETE_FRAME=0`). `patches/dxvk` also changes dxgi (forwarding the bounded-wait handshake, tracing),
   but those changes never ran in daily use, so dxgi is built without them and the build checks that.
 - **vkd3d-proton** (`patches/vkd3d-proton/`): the blit-to-window present path
   (`libs/vkd3d/blit_to_window.h`) and `NEUTRON_DISABLE_BTW`, which apps that draw better without

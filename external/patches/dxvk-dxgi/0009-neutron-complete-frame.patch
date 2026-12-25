@@ -1,0 +1,102 @@
+From: Neutron
+Subject: [PATCH] dxgi: the dcomp bridge gets the completed frame, and nothing for DXGI_PRESENT_TEST
+
+PresentBase hands the frame to Wine's dcomp bridge before it calls d3d11's Present. The bridge copies buffer 0 in that call (since
+11.10-238), and for a Present1 with dirty rects that buffer was not complete yet: WebView2 pages went black or showed an older picture
+around every small change. d3d11 now completes the buffer first (INeutronFrameComplete, see dxvk 0016). With an older d3d11.dll the
+interface is missing and nothing changes.
+
+DXGI_PRESENT_TEST presents nothing on Windows; the hook ran for it too and put a half-drawn back buffer into the window.
+
+Kill switch NEUTRON_DXVK_COMPLETE_FRAME=0. Logged once per process: "neutron-gateresolved: NEUTRON_DXVK_COMPLETE_FRAME".
+
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -66,6 +66,20 @@
+ 
+ 
+ /**
++ * \brief Neutron frame completion (private)
++ *
++ * Implemented by DXVK's D3D11 swap chain. DXGI completes the back buffer of a Present1 with dirty rects
++ * from the previous frame; whoever reads that buffer as "the frame being presented" must do so after
++ * this. DxgiSwapChain calls it before it hands the frame to Wine's dcomp bridge, which copies buffer 0.
++ */
++MIDL_INTERFACE("6f0c2d5e-93b1-4e7a-8a55-1d7b0e94c3a6")
++INeutronFrameComplete : public IUnknown {
++  virtual void STDMETHODCALLTYPE CompleteFrame(
++    const DXGI_PRESENT_PARAMETERS*  pPresentParameters) = 0;
++};
++
++
++/**
+  * \brief Private DXGI presenter
+  * 
+  * Presenter interface that allows the DXGI swap
+@@ -480,4 +494,5 @@
+ __CRT_UUID_DECL(IDXGIVkSwapChain1,         0x785326d4,0xb77b,0x4826,0xae,0x70,0x8d,0x08,0x30,0x8e,0xe6,0xd1);
+ __CRT_UUID_DECL(IDXGIVkSwapChain2,         0xaed91093,0xe02e,0x458c,0xbd,0xef,0xa9,0x7d,0xa1,0xa7,0xe6,0xd2);
+ __CRT_UUID_DECL(IDXGIVkSwapChainFactory,   0xe7d6c3ca,0x23a0,0x4e08,0x9f,0x2f,0xea,0x52,0x31,0xdf,0x66,0x33);
++__CRT_UUID_DECL(INeutronFrameComplete,     0x6f0c2d5e,0x93b1,0x4e7a,0x8a,0x55,0x1d,0x7b,0x0e,0x94,0xc3,0xa6);
+ #endif
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -7,6 +7,21 @@
+ #include <d3d12.h>
+ 
+ namespace dxvk {
++
++  /* NEUTRON complete-frame: the bridge hook in PresentBase copies buffer 0, the frame being presented. With
++   * Present1's dirty rects the app drew only those; the rest comes from the previous frame, and d3d11 copied it
++   * in after the hook. WebView2 pages showed the frame of two presents ago (or black) around every small change.
++   * The frame is now completed first. DXGI_PRESENT_TEST presents nothing, so it hands no frame to the bridge.
++   * Kill switch NEUTRON_DXVK_COMPLETE_FRAME=0 (hook first, as before; d3d11 reads it too). */
++  static bool NeutronCompleteFrame() {
++    static const bool s_enabled = [] {
++      bool e = env::getEnvVar("NEUTRON_DXVK_COMPLETE_FRAME") != "0";
++      Logger::info(str::format("neutron-gateresolved: NEUTRON_DXVK_COMPLETE_FRAME = ", e ? 1 : 0));
++      return e;
++    }();
++    return s_enabled;
++  }
++
+   
+   DxgiSwapChain::DxgiSwapChain(
+           DxgiFactory*                pFactory,
+@@ -33,6 +48,10 @@
+     m_presenter->QueryInterface(__uuidof(IDXGIVkSwapChain1), reinterpret_cast<void**>(&m_presenter1));
+     m_presenter->QueryInterface(__uuidof(IDXGIVkSwapChain2), reinterpret_cast<void**>(&m_presenter2));
+ 
++    // NEUTRON complete-frame: not there in a D3D12 presenter or an older d3d11.dll
++    if (NeutronCompleteFrame() && !m_is_d3d12)
++      m_presenter->QueryInterface(__uuidof(INeutronFrameComplete), reinterpret_cast<void**>(&m_frameComplete));
++
+     m_frameRateOption = m_factory->GetOptions()->maxFrameRate;
+ 
+     // Query monitor info form DXVK's DXGI factory, if available
+@@ -371,7 +390,14 @@
+        * have m_window == 0; the dcomp side falls back to the pending hwnd (the real
+        * target window the surface factory resolved) so the frame still blits to the
+        * correct window (e.g. Premiere's program monitor). */
+-      if (dcomp_reg)
++      const bool testOnly = NeutronCompleteFrame() && (PresentFlags & DXGI_PRESENT_TEST);
++
++      if (dcomp_reg && m_frameComplete != nullptr && !testOnly) {
++        std::lock_guard<dxvk::mutex> lockBuf(m_lockBuffer); /* not across the hook: it calls GetBuffer */
++        m_frameComplete->CompleteFrame(pPresentParameters);
++      }
++
++      if (dcomp_reg && !testOnly)
+         dcomp_reg(m_window, static_cast<IUnknown*>(static_cast<IDXGISwapChain*>(this)));
+     }
+     if (SyncInterval > 4)
+--- a/src/dxgi/dxgi_swapchain.h
++++ b/src/dxgi/dxgi_swapchain.h
+@@ -190,6 +190,7 @@
+     Com<IDXGIVkSwapChain>           m_presenter;
+     Com<IDXGIVkSwapChain1>          m_presenter1;
+     Com<IDXGIVkSwapChain2>          m_presenter2;
++    Com<INeutronFrameComplete>      m_frameComplete;
+     
+     HMONITOR                        m_monitor;
+     bool                            m_monitorHasOutput = true;
