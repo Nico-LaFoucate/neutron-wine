@@ -3183,11 +3183,15 @@ A Vulkan FIFO present to a window that was not shown yet crashed the whole GNOME
 gives such a present a target time (commit-timing-v1). Hidden or moved to another parent while presenting, the program was ended on
 GNOME 48 and 51 ("Commit already has timestamp"). A client surface outside a toplevel is now a desync subsurface of one never shown
 wl_surface per process (neutron_park_subsurface; wl_subsurface stays NULL, so "is it in a window" answers as before).
+That surface has a 1x1 transparent buffer. Without it KWin 6.8.4 lost a surface that got its first picture while parked and then moved into a shown
+window: not drawn, vkWaitForPresentKHR never returned, Illustrator 2026 hung making a document (cause inside KWin inferred, source not read).
 Nested desktops, software Vulkan, 271 / patched / switch off: GNOME 48.7 session lost 9 of 9 / 0 of 9 / 9 of 9; hide and show, reparent on 48.7
 and 51: program ended every time / never / every time. KWin, sway: same rates and pictures as 271.
 Not covered, the same on 271: FIFO presents to a hidden window block forever without fifo-v1 (sway); on GNOME a window that presented faster than the
-refresh rate while hidden stays still after it is shown until Mesa's target times are reached. No graphics card driver or real application tested yet.
-Test build/tests/client-park (vkt.c Vulkan and glt.c OpenGL Windows programs, ct.c native client).
+refresh rate while hidden stays still after it is shown until Mesa's target times are reached.
+With the buffer, NVIDIA: Illustrator 2026 new document 5 of 5 on KWin, present-wait across the move finished 3 of 3 on KWin, 3 of 3 on GNOME 48.7 and 51.
+Not tested: AMD, Intel, Illustrator on GNOME, other compositors, the i386 module.
+Test build/tests/client-park (vkt.c Vulkan and glt.c OpenGL Windows programs, ct.c and move.c native clients).
 Kill switch NEUTRON_CLIENT_PARK=0. Files: winewayland.drv/{wayland_surface.c,waylanddrv.h}. Module: winewayland.so, x86_64 and i386.
 
 ### `...d11-hpace.mypatch` (2026-12-24) — win32u: vsynced Vulkan presents to a hidden window run at the display's speed (hidden-pace) — lab r272g — runtime 272

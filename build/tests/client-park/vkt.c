@@ -8,6 +8,9 @@
    toggle    hide / show 10 times while presenting on the same thread
    race      a second thread presents all the time, the main thread hides / shows every 7 ms
    reparent  a child moves between two visible toplevels, and to a hidden one
+   intoshown the child of a hidden window presents, then moves into a window that is already on screen
+   kidlate   a hidden child of a shown window presents, then the child is shown
+   kidtoggle a child of a shown window is hidden / shown while presenting
    resize    the window is resized while presenting (swap chain made again when out of date)
    minimize  minimize / restore while presenting
    destroy   the window is destroyed while a second thread presents
@@ -114,11 +117,12 @@ int main(int c,char **v){
  mode=v[1]; pm=c>2&&!strcmp(v[2],"mailbox")?VK_PRESENT_MODE_MAILBOX_KHR:VK_PRESENT_MODE_FIFO_KHR; double S=(c>3?atof(v[3]):3)*1000; QueryPerformanceFrequency(&qf); if(getenv("VKT_PACE")) pace=atoi(getenv("VKT_PACE")); /* an application that draws at its own rate */
 #define M(x) (!strcmp(mode,x))
  WNDCLASSA wc={0}; wc.lpfnWndProc=DefWindowProcA; wc.hInstance=GetModuleHandleA(0); wc.lpszClassName="vkt"; wc.hbrBackground=(HBRUSH)GetStockObject(LTGRAY_BRUSH); RegisterClassA(&wc);
- BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit"), kid=M("child")||M("reparent")||(M("mm")&&getenv("MM_KID"));
+ BOOL hid=M("hidden")||M("multi")||M("poll")||M("late")||M("child")||M("still")||M("exit")||M("intoshown"), kid=M("child")||M("intoshown")||M("kidlate")||M("kidtoggle")||M("reparent")||(M("mm")&&getenv("MM_KID"));
  HWND top=CreateWindowA("vkt","vkt one",WS_OVERLAPPEDWINDOW|(hid?0:WS_VISIBLE),60,60,500,400,0,0,wc.hInstance,0), top2=0, top3=0; w=top;
+ if(M("intoshown")) top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0);
  if(M("reparent")){ top2=CreateWindowA("vkt","vkt two",WS_OVERLAPPEDWINDOW|WS_VISIBLE,700,60,500,400,0,0,wc.hInstance,0); top3=CreateWindowA("vkt","vkt three",WS_OVERLAPPEDWINDOW,700,560,500,400,0,0,wc.hInstance,0);}
  if(M("mm")&&getenv("MM_MAX")) ShowWindow(top,SW_MAXIMIZE);
- if(kid) w=CreateWindowA("vkt","c",WS_CHILD|WS_VISIBLE,40,40,300,200,top,0,wc.hInstance,0);
+ if(kid) w=CreateWindowA("vkt","c",WS_CHILD|(M("kidlate")?0:WS_VISIBLE),40,40,300,200,top,0,wc.hInstance,0);
  for(int i=0;i<15;i++){pump();Sleep(20);}
  HMODULE h=LoadLibraryA("vulkan-1.dll"); PFN_vkGetInstanceProcAddr g=(PFN_vkGetInstanceProcAddr)GetProcAddress(h,"vkGetInstanceProcAddr");
  vkCreateInstance=(PFN_vkCreateInstance)g(0,"vkCreateInstance"); const char*ie[]={"VK_KHR_surface","VK_KHR_win32_surface"}; VkInstanceCreateInfo ic={VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ic.enabledExtensionCount=2; ic.ppEnabledExtensionNames=ie;
@@ -142,6 +146,9 @@ int main(int c,char **v){
  else if(M("still")){ double a=0,b=0; for(int i=0;i<3;i++) if(frame(&a,&b,&e)<0) bad=1; Sleep(300); ShowWindow(top,SW_SHOW); }
  else if(M("toggle")){ for(int i=0;i<10&&!bad;i++){ ShowWindow(top,SW_HIDE); color(1,0,0); P("hidden",getenv("VKT_PHASE")?atof(getenv("VKT_PHASE")):150); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown",150);} }
  else if(M("reparent")){ color(0,1,0); for(int i=0;i<6&&!bad;i++){ SetParent(w,top2); P("in two",250); SetParent(w,top3); P("in hidden three",250); SetParent(w,top); P("in one",250);} }
+ else if(M("intoshown")){ P("in hidden one",600); SetParent(w,top2); color(0,1,0); P("in shown two",1000); }
+ else if(M("kidlate")){ P("child hidden",600); ShowWindow(w,SW_SHOW); color(0,1,0); P("child shown",1000); }
+ else if(M("kidtoggle")){ for(int i=0;i<6&&!bad;i++){ ShowWindow(w,SW_HIDE); color(1,0,0); P("child hidden",250); ShowWindow(w,SW_SHOW); color(0,1,0); P("child shown",250);} }
  else if(M("hold")){ color(0,1,0); P("shown first",1000); ShowWindow(top,SW_HIDE); color(1,0,0); P("hidden",getenv("VKT_HIDDEN")?atof(getenv("VKT_HIDDEN"))*1000:S); tshow=now(); ShowWindow(top,SW_SHOW); color(0,1,0); P("shown again",1000); }
  else if(M("covered")){ color(0,1,0); P("in view",700); HWND o=CreateWindowA("vkt","cover",WS_POPUP|WS_VISIBLE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),0,0,wc.hInstance,0); SetForegroundWindow(o); P("settling",500); P("covered",S); DestroyWindow(o); SetForegroundWindow(top); P("in view again",1000); }
  else if(M("resize")){ color(0,1,0); for(int i=0;i<30&&!bad;i++){ SetWindowPos(top,0,0,0,400+(i%10)*30,300+(i%7)*30,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE); P("resize",100);} }
