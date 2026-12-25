@@ -311,7 +311,8 @@ dxgi_never = [b"\xa1\xf6\xd0\xb5\x4e\x7c\x2a\x4d\x9b\x8e\x3f\x5a\x2c\x1d\x0e\x9f
 dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN",
                  b"NEUTRON_DXVK_VBLANK_EARLY",   # 0006 (11.10-188): =1 brings back 0005's single sleep
                  b"NEUTRON_DXVK_HIDE_NVIDIA",    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
-                 b"NEUTRON_DXVK_SINGLETON_RETRY"}  # 0008 (#78): =0 brings back upstream's count-before-construct
+                 b"NEUTRON_DXVK_SINGLETON_RETRY",  # 0008 (#78): =0 brings back upstream's count-before-construct
+                 b"NEUTRON_DXVK_COMPLETE_FRAME"}  # 0009: =0 calls the bridge before the frame is complete, as before
 home_needles = [home.encode() + b"/", (home + "/").encode("utf-16-le"),
                 home.replace("/", "\\").encode(), home.replace("/", "\\").encode("utf-16-le")]
 # DXVK's version is `git describe --dirty=+`; the hash abbreviation length varies by clone.
