@@ -3323,3 +3323,9 @@ Our lab, first version, no AMD card (stand-ins for OpenCL and HSA): right conten
 32-bit apps never use it (their d3d11 has no 0017). Not tested by us: a real AMD card.
 Switch NEUTRON_CL_D3D11_LINEAR_SHARE=1 (off when unset).
 Files: opencl/{make_opencl,pe_d3d11.c,unix_private.h,unix_thunks.c,unix_wrappers.c,unixlib.h}; dxvk src/d3d11, src/dxvk/dxvk_memory.cpp. Modules: opencl.dll, opencl.so, d3d11.dll (64-bit DXVK).
+
+### `...d24-d3dgl.mypatch` + `external/patches/dxvk-stock/0007-neutron-d3d9-create-no-throw.patch` (2026-12-26) — ntdll + d3d9/d3d8: Direct3D programs on a machine without Vulkan — for a later runtime, not built into a release yet
+A 32-bit Direct3D 9 program ended when it showed a layout, on a GPU without a Vulkan driver and without a 32-bit libvulkan.so.1. Cause: DXVK's
+Direct3DCreate9 let a C++ exception leave a C entry point. d24: with `NEUTRON_D3D_FALLBACK=1` (the CLI sets it for programs, never for the Adobe apps) a
+process without a Vulkan 1.3 device gets Wine's own d3d8, d3d9, d3d10core, d3d11 and dxgi (OpenGL). 0007: without a usable device Direct3DCreate9
+answers NULL (kill switch `NEUTRON_D3D9_CREATE_CATCH=0`). Needs the CLI commit "programs: Direct3D without Vulkan". Tested without a graphics card only.
