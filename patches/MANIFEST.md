@@ -3311,3 +3311,15 @@ one thread: at most 0.7 % above 273; with a limit of 4 up to 2.6 %. Contents, He
 Not tested: Premiere or another real application with this build.
 Tests build/tests/heap-long-list. Kill switch NEUTRON_HEAP_FREE_WALK=0 (another number = that limit).
 Files: ntdll/heap.c. Modules: ntdll.dll, x86_64 and i386.
+
+### `...d23-clshr.mypatch` + `external/patches/dxvk/0017-neutron-linear-share.patch` (2026-12-26) — opencl + d3d11: D3D11 objects reach ROCm without going through host memory (OFF by default) — for runtime 275, not built into a release yet
+Contributed by Willian Zanella (willzmkv), pull requests 32 and 31, unchanged except for the patch's file name. AMD only: DXVK copies the D3D11 resource
+on the GPU into a linear buffer in exportable Vulkan memory, ROCr maps that buffer, and an HSA copy moves it to or from the shared OpenCL object. A copy that
+fails, or is not done after 5 seconds, puts the object back on the copies through host memory. 0017 also takes the allocator's lock around DXVK's allocation
+pool in importBufferResource() and importImageResource(); that part is active for everyone.
+Contributor's measurements (RX 7700 XT / 7800 XT): acquire + release of a 4K RGBA8 texture 12.3 -> 2.9 ms; 84 forced failures all fell back with the right contents;
+Premiere Pro 2027 played one project for about 12 minutes without a problem, with the ROCm fix from ROCm/rocm-systems#19207 and iommu=pt.
+Our lab, first version, no AMD card (stand-ins for OpenCL and HSA): right contents in 12 of 12 kinds; without the lock 5 of 6 runs with 2,400 imports from 4 threads were wrong, with it 0 of 6.
+32-bit apps never use it (their d3d11 has no 0017). Not tested by us: a real AMD card.
+Switch NEUTRON_CL_D3D11_LINEAR_SHARE=1 (off when unset).
+Files: opencl/{make_opencl,pe_d3d11.c,unix_private.h,unix_thunks.c,unix_wrappers.c,unixlib.h}; dxvk src/d3d11, src/dxvk/dxvk_memory.cpp. Modules: opencl.dll, opencl.so, d3d11.dll (64-bit DXVK).
