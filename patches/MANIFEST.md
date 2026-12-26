@@ -3289,3 +3289,15 @@ difference. DoDragDrop from a panel that is hidden at its start and a popup that
 Not covered: a toplevel or a destroyed window under the button; a release inside GNOME's overview. Not tested: graphics card, real applications, Hyprland, niri, a pen.
 Tests build/tests/drag-release (dragrel.c, dragmore.c, hidegrab.c). Needs 187. Kill switch NEUTRON_PTR_HOLD_TO_RELEASE=0 (187's own switch NEUTRON_PTR_HIDDEN_GRAB=0 turns both off).
 Files: winewayland.drv/{waylanddrv.h,wayland_pointer.c,wayland_surface.c,window.c}. Modules: winewayland.so, x86_64 and i386.
+
+### `...d21-spawn.mypatch` (2026-12-25) — ntdll: a process is started without copying the caller's page tables (spawn-vfork) — lab wz274 — for runtime 274, not built into a release yet
+Contributed by Willian Zanella (willzmkv), pull request 28, with our changes. fork() copied the page tables of the whole program twice per start and
+stalled every thread that wrote to memory meanwhile; Premiere Pro 2027 starts CCLibrary.exe twice about every 26 s and playback stopped for half a
+second each time (his measurement). Both children now share the caller's memory until the loader runs, as in posix_spawn().
+Our changes: build_argv() releases its work buffer (it now runs in the caller, which lost 0.6 KB per start, 63 KB with a 30,000-character command line);
+the loader's environment is built in the caller, not on the child's 256 KB stack (with 70,000 Unix variables no program started, 3 of 3).
+Lab, no card, 273 / this: CreateProcess with 8 GB in use 276-375 / 2.4-3.7 ms, longest pause of another thread 94-128 / 0.1-0.7 ms; 2 GB 70-88 / 2.3-2.8 ms.
+800 checks of arguments, environment, directory, pipes, handle, exit code from 8 threads, 64-bit and 32-bit: 0 failed. Wine's process, console, heap,
+loader tests: no more failures than 273. Not covered: fork_and_exec(), __wine_unix_spawnvp(). Not tested: Premiere, a graphics driver in the process.
+Tests build/tests/spawn-vfork. Kill switch NEUTRON_SPAWN_VFORK=0.
+Files: ntdll/unix/{loader.c,process.c,unix_private.h}. Modules: ntdll.so, x86_64 and i386.
