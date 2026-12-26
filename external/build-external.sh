@@ -251,7 +251,8 @@ must = {
                                       b"NEUTRON_D3D11_SHARED_CLEAR_FLUSH",    # 0012: clears on shared images go out with the flush
                                       b"NEUTRON_DXVK_BAR_BUDGET",             # 0013: per-process share of a small (non-ReBAR) BAR
                                       b"NEUTRON_DXVK_PRESENT_INCOMPLETE",     # 0014: format-count retry; present only an acquired image
-                                      b"NEUTRON_DXVK_COMPLETE_FRAME"],        # 0016: a dirty-rect frame is whole before the bridge copies it
+                                      b"NEUTRON_DXVK_COMPLETE_FRAME",         # 0016: a dirty-rect frame is whole before the bridge copies it
+                                      b"neutron-linear-share"],               # 0017: linear buffers that OpenCL can map (PR 31)
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
                                      b"NEUTRON_DXVK_HIDE_NVIDIA",             # dxvk-dxgi 0007: the real GPU vendor
                                      b"NEUTRON_DXVK_SINGLETON_RETRY",         # dxvk-dxgi 0008: a failed instance is not counted (#78)
