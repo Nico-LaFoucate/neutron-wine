@@ -3347,3 +3347,16 @@ Not covered: a swap chain in another process's top-level window. Not tested: a r
 win32u.so, winex11.so and winewayland.so must come from the same build (struct client_surface_funcs has one more member; winewayland's code is unchanged).
 Tests build/tests/x11-dcomp-reader/gpuc.c. Kill switch NEUTRON_X11_GPU_REDRAW=0.
 Files: win32u/window.c; winex11.drv/{event.c,init.c}; include/wine/gdi_driver.h. Modules: win32u.so, winex11.so, winewayland.so, x86_64 and i386.
+
+### `...d27-wvpop.mypatch` (2026-12-26) — winewayland: a popup of another process's window does not take the keyboard and stands where the program put it (foreign-popup) — lab wvdrop — for runtime 276, not built into a release yet
+Every dropdown of a WebView2 page inside a program's window closed the moment it opened (mouse, Space, Alt+Down; KWin and GNOME 51), and so did the page's context menu, date
+picker and suggestions. The popups belong to the browser process and are owned by the program's window. A Wayland parent has to be on the same connection, so the driver made them
+xdg_toplevels; the compositor gave them the keyboard, the program was deactivated, the page got blur and the browser closed them.
+An unmanaged popup with a visible owner in another process is now a layer surface at its Win32 position without keyboard interactivity (wlr-layer-shell, tray-popup-layer's code).
+Mutter has none: there it stays a toplevel, the owner keeps the foreground, and keys go to the foreground window. Decided by style, show command and owner.
+Nested desktops, this / 275: page popups, 33 checks: KWin 100 % 0 bad in 3 / 25 in 2; 200 % 0 in 3 / 25 in 1; GNOME 51 2, 1, 1 (test expects the place) / 25 in 2. Switch off: 25.
+Win32 popups from another process, 39 checks, KWin 0 in 2, 32-bit 0 / 12 in 2. Wine's user32 win, input, combo and comctl32 tooltips: no new failure.
+Not covered: on GNOME the popup stands in the middle of the screen; hidden while another program is active; the suggestion list's transparent margin is black. Not tested: graphics card,
+real applications, sway, Hyprland, niri, two screens, WebView2 in a 32-bit program.
+Tests build/tests/foreign-popup. Needs tray-popup-layer. Kill switch NEUTRON_FOREIGN_POPUP=0.
+Files: winewayland.drv/{waylanddrv.h,wayland_keyboard.c,wayland_surface.c,window.c}. Modules: winewayland.so, x86_64 and i386.
