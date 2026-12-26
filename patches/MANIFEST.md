@@ -3329,3 +3329,21 @@ A 32-bit Direct3D 9 program ended when it showed a layout, on a GPU without a Vu
 Direct3DCreate9 let a C++ exception leave a C entry point. d24: with `NEUTRON_D3D_FALLBACK=1` (the CLI sets it for programs, never for the Adobe apps) a
 process without a Vulkan 1.3 device gets Wine's own d3d8, d3d9, d3d10core, d3d11 and dxgi (OpenGL). 0007: without a usable device Direct3DCreate9
 answers NULL (kill switch `NEUTRON_D3D9_CREATE_CATCH=0`). Needs the CLI commit "programs: Direct3D without Vulkan". Tested without a graphics card only.
+
+### `...d25-xread.mypatch` (2026-12-26) — winex11 + dcomp: WebView2 pages and CEP panels show on X11 (x11-dcomp-reader) — lab x11rd — for a runtime after 275, not built into a release yet
+On X11 a WebView2 page was an empty area and its drop-down lists black boxes: dcomp hands the frames of a browser process over in shared memory, and only winewayland.drv
+had the thread that draws them. winex11.drv has its own one now (neutron_dcomp.c), in every process. It sleeps on an event until dcomp has a frame; winewayland's reader is untouched.
+The list of windows (64 places) is reused on X11 when it is full; before, the 63rd drop-down list of a session was black. Wayland still has that limit.
+Lab, no card, Xwayland + Muffin: 47 of 47 checks at 100 % (5 runs) and 46 of 46 at 200 % (4 runs), 27 wrong without; a stand-in for a CEP panel right in 7 of 7, white without.
+CPU of the program: still page 0.1 -> 0.3 % of a core, 60 frames a second 0.1 -> 3.8 % (Wayland 3.6 %). Wayland: the same checks and numbers.
+Not tested: a real Adobe panel, a real graphics card, other window managers.
+Tests build/tests/x11-dcomp-reader. Kill switch NEUTRON_X11_DCOMP_READER=0.
+Files: dcomp/device.c; winex11.drv/{Makefile.in,dllmain.c,neutron_dcomp.c}. Modules: dcomp.dll, winex11.drv, x86_64 and i386.
+
+### `...d26-xgred.mypatch` (2026-12-26) — win32u + winex11: a child window that presents keeps its last frame on X11 (x11-gpu-child-redraw) — lab x11rd — for a runtime after 275, not built into a release yet
+A child window that drew one Direct3D frame was black after minimize and restore, and a closed window that had covered it stayed visible, until its next frame. winex11 now copies the
+last frame again when a window in the top-level window is shown, hidden, moved or restacked, and after an Expose event. Lab, no card: right in every step, 3 of 3; 275 wrong 2 of 2.
+Not covered: a swap chain in another process's top-level window. Not tested: a real graphics card, a real program.
+win32u.so, winex11.so and winewayland.so must come from the same build (struct client_surface_funcs has one more member; winewayland's code is unchanged).
+Tests build/tests/x11-dcomp-reader/gpuc.c. Kill switch NEUTRON_X11_GPU_REDRAW=0.
+Files: win32u/window.c; winex11.drv/{event.c,init.c}; include/wine/gdi_driver.h. Modules: win32u.so, winex11.so, winewayland.so, x86_64 and i386.

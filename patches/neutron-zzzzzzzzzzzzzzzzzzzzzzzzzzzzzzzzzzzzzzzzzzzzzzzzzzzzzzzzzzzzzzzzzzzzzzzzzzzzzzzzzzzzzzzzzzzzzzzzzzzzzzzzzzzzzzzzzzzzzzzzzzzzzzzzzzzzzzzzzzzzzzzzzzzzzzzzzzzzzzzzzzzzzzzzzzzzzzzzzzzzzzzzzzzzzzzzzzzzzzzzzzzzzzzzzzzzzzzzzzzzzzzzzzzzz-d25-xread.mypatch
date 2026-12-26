@@ -1,0 +1,436 @@
+winex11, dcomp: WebView2 pages and CEP panels show on X11 (x11-dcomp-reader)
+
+On an X11 session the area of a window-hosted WebView2 control stayed empty (gray, black after minimize and restore) and its drop-down lists were
+black boxes, while mouse and keyboard worked. Chromium draws in a process of its own, into a window inside the program's top-level window. A window
+surface belongs to one process, so dcomp writes each frame into a named section and the process that owns the top-level window draws it. Only
+winewayland.drv had the thread that does this (neutron_present_consumer_thread). On Windows DWM composes the frame, whoever made it.
+
+winex11.drv now has its own reader, neutron_dcomp.c: a thread in every process, because a drop-down list is a top-level window of the browser process.
+It draws the frame through GDI into the window surface of the top-level window, so siblings above it, moves, minimize and layered windows are handled
+as for any other child window. It draws again at once when the window was moved, resized or shown (checked every 100 ms), and every 500 ms, because the
+program may have painted over it; winewayland does the same every 480 ms. A window that is destroyed or moves to another process is let go.
+
+No sharing with winewayland: its reader also drives the overlay subsurfaces and polls every 16 ms, and it had to stay as it is. The X11 thread does
+not poll while its process shows no such window. It sleeps on an event named after its process. dcomp sets the event for every frame, and when
+the window has moved into another process's top-level window. On Wayland the event does not exist: dcomp asks for it once per new section and does
+nothing else differently.
+
+The list of windows has 64 places that were never given back. Every list a page opens is a new window, so the 63rd was black. On X11 a new window
+now takes the place of one that no longer exists. On Wayland the limit stays as it was.
+
+How tested: no graphics card, software Vulkan, Xwayland with Muffin 6, a 64-bit WebView2 154 test program with real mouse and keyboard input, the screen
+compared with the page's own picture. 275 / this:
+100 %: 27 of 46 checks wrong, 3 of 3 runs (1 on 275, 2 with the switch off) / 47 of 47, 5 of 5. 200 %: 27 of 45 wrong, 2 of 2 (switch off) / 46 of 46, 4 of 4.
+80 drop-down lists one after the other: all right. A panel drawn as CEP panels are, by a second process, without any Adobe program
+(build/tests/x11-dcomp-reader/cepx.c): white / right in every step, 7 of 7, also when the panel window clips its children (2) and in a 32-bit program (2).
+24 of 24 programs closed while frames arrived ended normally, in the same time.
+CPU of the program, one core: still page 0.1 / 0.3 %, page changing 60 times a second at 1000x640 0.1 / 3.8 % (Wayland 3.6 %; all processes 17 / 23 %,
+Wayland 24 %). notepad and winecfg: the same pictures; notepad has one more sleeping thread and no more CPU use.
+Wayland: 44 of 47, 2 runs / 3 runs, the same three checks (the page's list does not stay open there) and the same numbers. Wine's user32 win and dce
+tests on X11: no new failures.
+
+Not tested: CEP panels in a real Adobe program, a real graphics card, a real X server or another window manager, a WebView2 control inside a window
+that presents a swap chain of its own (winewayland has an overlay for that, X11 has not).
+Kill switch NEUTRON_X11_DCOMP_READER=0.
+
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -119,6 +119,8 @@
+     IDXGISwapChain *swapchain;
+     HANDLE px_map;     /* NEUTRON: shared px section for cross-process panels (see below) */
+     void  *px_view;
++    DWORD  x11_reader_pid; /* NEUTRON x11-dcomp-reader: the process that draws px_view on X11, and its event */
++    HANDLE x11_reader_event;
+     BOOL   cross_proc; /* present_hwnd owned by another process (CEF panel) -> use shared px path */
+     UINT   last_present_count; /* NEUTRON perf: skip the staging copy when the swapchain hasn't presented */
+     BOOL   have_present_count;
+@@ -206,13 +208,52 @@
+     wsprintfW(out, fmt, (DWORD)(ULONG_PTR)hwnd);
+ }
+ 
++/* NEUTRON x11-dcomp-reader: winex11.drv has a thread in every process that draws these frames (neutron_dcomp.c). It
++ * does not poll as winewayland's does; it sleeps on an event named after the process that owns the top-level window.
++ * On Wayland there is no such event, which is asked once per new section. */
++static BOOL neutron_x11_reader;
++
++static HANDLE neutron_x11_reader_open(HWND hwnd, DWORD *pid)
++{
++    WCHAR name[64];
++
++    *pid = 0;
++    GetWindowThreadProcessId(GetAncestor(hwnd, GA_ROOT), pid);
++    if (!*pid) return NULL;
++    wsprintfW(name, L"__neutron_dcomp_wake_%08x", *pid);
++    return OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
++}
++
++/* Wake the reader after a frame (publish), or only if another process has to draw the window now. */
++static void neutron_x11_reader_wake(struct presentation *p, HWND hwnd, BOOL publish)
++{
++    DWORD pid = 0;
++
++    if (!neutron_x11_reader || !p->px_view) return;
++    GetWindowThreadProcessId(GetAncestor(hwnd, GA_ROOT), &pid);
++    if (pid != p->x11_reader_pid)
++    {
++        if (p->x11_reader_event) CloseHandle(p->x11_reader_event);
++        p->x11_reader_event = neutron_x11_reader_open(hwnd, &p->x11_reader_pid);
++        publish = TRUE;
++    }
++    if (publish && p->x11_reader_event) SetEvent(p->x11_reader_event);
++}
++
+ static void neutron_registry_add(HWND hwnd)
+ {
+     HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                   sizeof(struct neutron_registry), neutron_registry_nameW);
+     struct neutron_registry *reg;
++    HANDLE event;
++    DWORD pid;
+     LONG i;
+     if (!h) return;
++    if (!neutron_x11_reader && (event = neutron_x11_reader_open(hwnd, &pid)))
++    {
++        neutron_x11_reader = TRUE;
++        CloseHandle(event);
++    }
+     if ((reg = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, sizeof(*reg))))
+     {
+         for (i = 0; i < reg->count && i < NEUTRON_REG_MAX; i++)
+@@ -222,6 +263,16 @@
+             reg->hwnds[reg->count] = (DWORD)(ULONG_PTR)hwnd;
+             InterlockedIncrement(&reg->count);
+         }
++        else if (i == reg->count && neutron_x11_reader)
++        {
++            /* full: every list a page opens is a new window, take the place of one that is gone */
++            for (i = 0; i < NEUTRON_REG_MAX; i++)
++            {
++                DWORD old = reg->hwnds[i];
++                if (IsWindow((HWND)(ULONG_PTR)old)) continue;
++                if (InterlockedCompareExchange((LONG *)&reg->hwnds[i], (DWORD)(ULONG_PTR)hwnd, old) == old) break;
++            }
++        }
+         UnmapViewOfFile(reg);
+     }
+     /* keep the mapping alive for the process lifetime so the section persists */
+@@ -1693,6 +1744,7 @@
+         if (!do_blit)
+         {
+             /* no new Present since our last blit: skip the readback */
++            neutron_x11_reader_wake(p, hwnd, FALSE);
+         }
+         else
+         {
+@@ -1863,6 +1915,7 @@
+     {
+         /* Already delivered (or deliberately withheld as a blank rotation) straight from
+          * the mapped staging -- nothing further to copy. */
++        neutron_x11_reader_wake(p, hwnd, TRUE);
+     }
+     else if (packed && p->cross_proc)
+     {
+@@ -1966,6 +2019,7 @@
+                            packed, (SIZE_T)desc.Width * 4 * desc.Height);
+                     InterlockedExchange(&sh->active, sh->active ? 0 : 1);
+                     InterlockedIncrement(&sh->seq);
++                    neutron_x11_reader_wake(p, hwnd, TRUE);
+                     if (!p->t_first_deliver)
+                     {
+                         p->t_first_deliver = TRUE;
+@@ -2262,6 +2316,7 @@
+                 own_copy_release(dp->own);
+                 if (dp->px_view) UnmapViewOfFile(dp->px_view);
+                 if (dp->px_map) CloseHandle(dp->px_map);
++                if (dp->x11_reader_event) CloseHandle(dp->x11_reader_event);
+                 free(dp);
+             }
+         }
+@@ -2700,6 +2755,7 @@
+         own_copy_release(p->own);
+         if (p->px_view) UnmapViewOfFile(p->px_view);
+         if (p->px_map) CloseHandle(p->px_map);
++        if (p->x11_reader_event) CloseHandle(p->x11_reader_event);
+         free(p);
+     }
+ }
+@@ -2761,6 +2817,7 @@
+         own_copy_release(p->own);
+         if (p->px_view) UnmapViewOfFile(p->px_view);
+         if (p->px_map) CloseHandle(p->px_map);
++        if (p->x11_reader_event) CloseHandle(p->x11_reader_event);
+         free(p);
+     }
+ }
+--- a/dlls/winex11.drv/Makefile.in
++++ b/dlls/winex11.drv/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = winex11.drv
+ UNIXLIB   = winex11.so
++IMPORTS   = user32 gdi32 win32u
+ UNIX_CFLAGS  = $(X_CFLAGS) $(XKBREGISTRY_CFLAGS)
+ UNIX_LIBS    = -lwin32u $(X_LIBS) $(PTHREAD_LIBS) -lm -lxcb -lxcb-randr
+ 
+@@ -17,6 +18,7 @@
+ 	init.c \
+ 	keyboard.c \
+ 	mouse.c \
++	neutron_dcomp.c \
+ 	neutron_pacer.c \
+ 	opengl.c \
+ 	palette.c \
+--- a/dlls/winex11.drv/dllmain.c
++++ b/dlls/winex11.drv/dllmain.c
+@@ -23,10 +23,15 @@
+ #include "winbase.h"
+ #include "wine/unixlib.h"
+ 
++extern void neutron_dcomp_reader_init(void);
++
+ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+ {
+     if (reason != DLL_PROCESS_ATTACH) return TRUE;
+ 
+     DisableThreadLibraryCalls( instance );
+-    return !__wine_init_unix_call();
++    if (__wine_init_unix_call()) return FALSE;
++
++    neutron_dcomp_reader_init();
++    return TRUE;
+ }
+--- /dev/null
++++ b/dlls/winex11.drv/neutron_dcomp.c
+@@ -0,0 +1,233 @@
++/*
++ * NEUTRON x11-dcomp-reader: shows DirectComposition frames that another process publishes
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "ntuser.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
++
++/* Chromium (WebView2, CEP panels) draws in a process of its own, into a window inside the program's
++ * top-level window. A window surface belongs to one process, so dcomp cannot draw there. It writes each frame
++ * into a named section and lists the window in a registry section, and the process that owns the top-level
++ * window draws it. winewayland.drv does that in neutron_present_consumer_thread(); this is the X11 side.
++ *
++ * Nothing is polled while there is no such window: the thread sleeps on an event named after its process, and
++ * dcomp sets the event for every frame and when the window has moved into another process's top-level window.
++ *
++ * The layouts and names must match dlls/dcomp/device.c. */
++#define NEUTRON_PX_MAXW 4096
++#define NEUTRON_PX_MAXH 2304
++#define NEUTRON_PX_SLOT ((SIZE_T)NEUTRON_PX_MAXW * NEUTRON_PX_MAXH * 4)
++#define NEUTRON_REG_MAX 64
++
++struct neutron_px_shbuf
++{
++    LONG seq;       /* incremented after each complete frame */
++    LONG width;
++    LONG height;
++    LONG active;    /* which of the two frames below to read */
++    BYTE pixels[1]; /* two frames of NEUTRON_PX_SLOT bytes, BGRA, top-down */
++};
++
++struct neutron_registry
++{
++    LONG  count;
++    DWORD hwnds[NEUTRON_REG_MAX];
++};
++
++#define CHECK_INTERVAL   100 /* ms, look for a moved, resized or newly shown window; only while there is a target */
++#define REFRESH_INTERVAL 500 /* ms, draw an unchanged frame again, the program may have painted over it */
++
++struct target
++{
++    HWND hwnd;
++    HWND root;
++    const struct neutron_px_shbuf *view;
++    BOOL visible;
++    RECT rect;     /* client area, in the coordinates of the top-level window */
++    LONG seq;      /* last frame drawn */
++    DWORD drawn;   /* when */
++};
++
++static struct target targets[NEUTRON_REG_MAX];
++
++static void target_close( struct target *target )
++{
++    TRACE( "hwnd %p\n", target->hwnd );
++    UnmapViewOfFile( target->view );
++    memset( target, 0, sizeof(*target) );
++}
++
++static struct target *target_open( HWND hwnd )
++{
++    struct target *target = NULL;
++    WCHAR name[64];
++    HANDLE map;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(targets); i++)
++    {
++        if (targets[i].hwnd == hwnd) return &targets[i];
++        if (!targets[i].hwnd && !target) target = &targets[i];
++    }
++    if (!target) return NULL;
++
++    wsprintfW( name, L"__neutron_dcomp_px_%08x", HandleToUlong( hwnd ) );
++    if (!(map = OpenFileMappingW( FILE_MAP_READ, FALSE, name ))) return NULL;
++    target->view = MapViewOfFile( map, FILE_MAP_READ, 0, 0,
++                                  FIELD_OFFSET( struct neutron_px_shbuf, pixels[2 * NEUTRON_PX_SLOT] ) );
++    CloseHandle( map );
++    if (!target->view) return NULL;
++    target->hwnd = hwnd;
++    TRACE( "hwnd %p\n", hwnd );
++    return target;
++}
++
++/* the top-level window of hwnd if this process owns it */
++static HWND get_own_root( HWND hwnd )
++{
++    HWND root = GetAncestor( hwnd, GA_ROOT );
++    DWORD pid = 0;
++
++    if (!root) return 0;
++    GetWindowThreadProcessId( root, &pid );
++    return pid == GetCurrentProcessId() ? root : 0;
++}
++
++static void target_draw( struct target *target )
++{
++    const struct neutron_px_shbuf *view = target->view;
++    LONG seq = ReadAcquire( &view->seq ), width = view->width, height = view->height;
++    const BYTE *pixels = view->pixels + (ReadAcquire( &view->active ) == 1 ? NEUTRON_PX_SLOT : 0);
++    BITMAPINFO info = {{sizeof(info.bmiHeader)}};
++    DWORD flags = DCX_CACHE;
++    HDC hdc;
++
++    if (!seq || width <= 0 || height <= 0 || width > NEUTRON_PX_MAXW || height > NEUTRON_PX_MAXH) return;
++
++    info.bmiHeader.biWidth       = width;
++    info.bmiHeader.biHeight      = -height;
++    info.bmiHeader.biPlanes      = 1;
++    info.bmiHeader.biBitCount    = 32;
++    info.bmiHeader.biCompression = BI_RGB;
++
++    /* The children of a target are Chromium's own windows, the frame is what they show: do not clip them,
++     * whatever the style of the target says. */
++    if (GetWindowLongW( target->hwnd, GWL_STYLE ) & WS_CLIPSIBLINGS) flags |= DCX_CLIPSIBLINGS;
++    if (!(hdc = GetDCEx( target->hwnd, 0, flags ))) return;
++    SetStretchBltMode( hdc, COLORONCOLOR );
++    StretchDIBits( hdc, 0, 0, target->rect.right - target->rect.left, target->rect.bottom - target->rect.top,
++                   0, 0, width, height, pixels, &info, DIB_RGB_COLORS, SRCCOPY );
++    ReleaseDC( target->hwnd, hdc );
++    /* the thread of the window may not flush what another thread has drawn */
++    NtUserCallHwnd( target->root, NtUserCallHwnd_NeutronFlushSurface );
++
++    target->seq = seq;
++    target->drawn = GetTickCount();
++}
++
++/* returns FALSE if the target is no longer ours */
++static BOOL target_update( struct target *target )
++{
++    DPI_AWARENESS_CONTEXT context, prev = 0;
++    HWND root = get_own_root( target->hwnd );
++    BOOL visible;
++    RECT rect;
++
++    if (!root) return FALSE;
++
++    /* this thread has the DPI awareness of the process, the window may have another one */
++    if ((context = GetWindowDpiAwarenessContext( target->hwnd ))) prev = SetThreadDpiAwarenessContext( context );
++
++    visible = IsWindowVisible( target->hwnd ) && !IsIconic( root ) && GetClientRect( target->hwnd, &rect );
++    if (visible)
++    {
++        MapWindowPoints( target->hwnd, root, (POINT *)&rect, 2 );
++        if (!target->visible || target->root != root || !EqualRect( &rect, &target->rect ) ||
++            target->seq != ReadAcquire( &target->view->seq ) || GetTickCount() - target->drawn >= REFRESH_INTERVAL)
++        {
++            target->root = root;
++            target->rect = rect;
++            target_draw( target );
++        }
++    }
++    target->visible = visible;
++
++    if (prev) SetThreadDpiAwarenessContext( prev );
++    return TRUE;
++}
++
++static DWORD WINAPI reader_thread( void *arg )
++{
++    const struct neutron_registry *registry = NULL;
++    HANDLE event = arg, map;
++    DWORD timeout = INFINITE;
++    LONG i, count;
++
++    for (;;)
++    {
++        if (WaitForSingleObject( event, timeout ) == WAIT_OBJECT_0)
++        {
++            if (!registry && (map = OpenFileMappingW( FILE_MAP_READ, FALSE, L"__neutron_dcomp_registry" )))
++            {
++                registry = MapViewOfFile( map, FILE_MAP_READ, 0, 0, sizeof(*registry) );
++                CloseHandle( map );
++            }
++            count = registry ? min( ReadAcquire( &registry->count ), NEUTRON_REG_MAX ) : 0;
++            for (i = 0; i < count; i++)
++            {
++                HWND hwnd = UlongToHandle( registry->hwnds[i] );
++                if (hwnd && get_own_root( hwnd )) target_open( hwnd );
++            }
++        }
++
++        timeout = INFINITE;
++        for (i = 0; i < ARRAY_SIZE(targets); i++)
++        {
++            if (!targets[i].hwnd) continue;
++            if (target_update( &targets[i] )) timeout = CHECK_INTERVAL;
++            else target_close( &targets[i] );
++        }
++    }
++    return 0;
++}
++
++/* Kill switch NEUTRON_X11_DCOMP_READER=0: no event and no thread, dcomp then does nothing for this process. */
++void neutron_dcomp_reader_init(void)
++{
++    WCHAR buffer[64];
++    HANDLE event, thread;
++    DWORD len;
++
++    len = GetEnvironmentVariableW( L"NEUTRON_X11_DCOMP_READER", buffer, ARRAY_SIZE(buffer) );
++    if (len && len < ARRAY_SIZE(buffer) && buffer[0] == '0') return;
++
++    /* created here, so that it exists before the first window of this process does */
++    wsprintfW( buffer, L"__neutron_dcomp_wake_%08x", GetCurrentProcessId() );
++    if (!(event = CreateEventW( NULL, FALSE, FALSE, buffer ))) return;
++    if ((thread = CreateThread( NULL, 0, reader_thread, event, 0, NULL ))) CloseHandle( thread );
++    else CloseHandle( event );
++}

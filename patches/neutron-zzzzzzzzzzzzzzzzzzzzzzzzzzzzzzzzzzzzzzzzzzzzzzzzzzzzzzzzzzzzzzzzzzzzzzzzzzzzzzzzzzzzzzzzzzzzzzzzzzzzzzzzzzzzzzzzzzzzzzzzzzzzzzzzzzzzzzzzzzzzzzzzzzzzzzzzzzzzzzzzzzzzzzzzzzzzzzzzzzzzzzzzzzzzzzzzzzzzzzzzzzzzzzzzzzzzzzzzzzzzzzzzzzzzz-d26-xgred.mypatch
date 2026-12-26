@@ -1,0 +1,174 @@
+win32u, winex11: a child window that presents keeps its last frame on X11 (x11-gpu-child-redraw)
+
+A child window with a Direct3D, Vulkan or OpenGL swap chain is offscreen in winex11: every present copies the frame into the top-level X window, and
+nothing else did. A program that draws only when something changes therefore showed old pixels where a window had covered it, and black after
+minimize and restore, until its next frame. On Windows DWM keeps the last frame of a swap chain.
+
+The frame is still in the client window's X pixmap. Drivers can now have a redraw function for client surfaces; win32u calls it after it has updated the
+surfaces of a top-level window (a window in it was shown, hidden, moved or restacked), and winex11 asks for it after an Expose event. It copies the
+frame again, with the same clipping as a present. A frame is not used after the window changed its size, the X server has dropped it then. If a
+window has more than one surface, the one that presented last is drawn last.
+
+struct client_surface_funcs has one more member, so win32u.so and the drivers must come from the same build. winewayland does not set it; its code
+is unchanged.
+
+Not covered: a swap chain in a window of another process than the top-level window (the Expose event arrives there). A program that stops presenting
+and then paints the same child window with GDI gets the last frame back over it until it paints again.
+
+How tested: same rig, build/tests/x11-dcomp-reader/gpuc.c: a child window that draws one Direct3D 11 frame, then nothing. 275, 2 runs / this, 3 runs:
+closed child window that covered it: its orange stays / frame back; minimize and restore: black / frame back; parent resized, child moved, child hidden
+and shown, parent repainted: black / right. With the switch off as 275 (1 run). Direct3D 9 (wined3d and DXVK) in a top-level and a child window: the same
+pictures, frames per second within the spread between runs. WebView2 and CEP tests and user32 tests as for x11-dcomp-reader, with both patches.
+
+Not tested: a real graphics card, a real program, an X server without a compositor.
+Kill switch NEUTRON_X11_GPU_REDRAW=0.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -313,6 +313,18 @@
+     }
+ }
+ 
++/* NEUTRON x11-gpu-child-redraw: show the last frame of an offscreen client surface again. Only for drivers that copy
++ * offscreen surfaces into the toplevel. surfaces_lock is held. */
++static void redraw_client_surface( struct client_surface *surface )
++{
++    HDC hdc;
++
++    if (!surface->funcs->redraw || !surface->offscreen || !is_window_visible( surface->hwnd )) return;
++    if (!(hdc = NtUserGetDCEx( surface->hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return;
++    surface->funcs->redraw( surface, hdc );
++    NtUserReleaseDC( surface->hwnd, hdc );
++}
++
+ /* NEUTRON (2026-10-16): `moved` is the window whose position changed, or 0 to update every client surface of
+  * the toplevel as upstream does. A move or resize that keeps the z-order and visibility can only change the
+  * geometry and ancestor clip of `moved` and its descendants, so only their client surfaces need updating --
+@@ -336,6 +348,7 @@
+         if (moved && surface->hwnd != moved && !is_child( moved, surface->hwnd )) continue;
+         surface->funcs->update( surface );
+         InterlockedExchange( &surface->updated, 1 );
++        redraw_client_surface( surface );
+     }
+ 
+     pthread_mutex_unlock( &surfaces_lock );
+@@ -429,6 +442,12 @@
+         if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE );
+         surface->funcs->present( surface, hdc );
+         if (hdc) NtUserReleaseDC( hwnd, hdc );
++        /* the last one to present has to be on top when they are redrawn */
++        if (surface->funcs->redraw && !list_empty( &surface->entry ))
++        {
++            list_remove( &surface->entry );
++            list_add_tail( &client_surfaces, &surface->entry );
++        }
+     }
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+@@ -440,6 +459,20 @@
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
++/* NEUTRON x11-gpu-child-redraw: the toplevel has lost contents, called by winex11.drv */
++void expose_client_surfaces( HWND toplevel )
++{
++    struct client_surface *surface;
++
++    pthread_mutex_lock( &surfaces_lock );
++    LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
++    {
++        if (!surface->funcs->redraw || NtUserGetAncestor( surface->hwnd, GA_ROOT ) != toplevel) continue;
++        redraw_client_surface( surface );
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
+ void add_window_client_surface( HWND hwnd, struct client_surface *surface )
+ {
+     pthread_mutex_lock( &surfaces_lock );
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -1012,6 +1012,7 @@
+     release_win_data( data );
+ 
+     NtUserExposeWindowSurface( hwnd, flags, &rect, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) );
++    if (event->window != root_window && !event->count) expose_client_surfaces( hwnd );
+     return TRUE;
+ }
+ 
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -295,6 +295,7 @@
+     Colormap colormap;
+     Window window;
+     RECT rect;
++    BOOL has_frame; /* the client window holds a complete frame of its current size */
+ 
+     HDC hdc_src;
+     HDC hdc_dst;
+@@ -367,6 +368,7 @@
+     if (changes.height != surface->changes.height) mask |= CWHeight;
+     if (!mask) return;
+ 
++    if (mask & (CWWidth | CWHeight)) surface->has_frame = FALSE; /* the X server drops the contents */
+     surface->changes = changes;
+     TRACE( "client window %p/%lx, requesting position %d,%d size %d,%d mask %#x\n", hwnd,
+            surface->window, changes.x, changes.y, changes.width, changes.height, mask );
+@@ -448,6 +450,7 @@
+ 
+     TRACE( "%s\n", debugstr_client_surface( client ) );
+ 
++    surface->has_frame = TRUE; /* unless the size changes now */
+     client_surface_update_geometry( hwnd, surface );
+     client_surface_update_offscreen( hwnd, surface );
+ 
+@@ -643,12 +646,30 @@
+     if (region) NtGdiDeleteObjectApp( region );
+ }
+ 
++/* NEUTRON x11-gpu-child-redraw: a child window that presents is offscreen, each present copies its frame into the
++ * toplevel, and nothing else did. When a window that covered it went away, or the toplevel lost its contents
++ * (minimized, or uncovered without a compositor), the old pixels or black stayed until the program presented
++ * again; DWM keeps showing the last frame. The client window still has that frame, so copy it again.
++ * Kill switch NEUTRON_X11_GPU_REDRAW=0. */
++static void x11drv_client_surface_redraw( struct client_surface *client, HDC hdc )
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_X11_GPU_REDRAW" );
++        enabled = !(env && env[0] == '0');
++    }
++    if (enabled && impl_from_client_surface( client )->has_frame) X11DRV_client_surface_present( client, hdc );
++}
++
+ static const struct client_surface_funcs x11drv_client_surface_funcs =
+ {
+     .destroy = x11drv_client_surface_destroy,
+     .detach = x11drv_client_surface_detach,
+     .update = x11drv_client_surface_update,
+     .present = X11DRV_client_surface_present,
++    .redraw = x11drv_client_surface_redraw,
+ };
+ 
+ static int visual_class_alloc( int class )
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -256,6 +256,8 @@
+     void (*update)( struct client_surface *surface );
+     /* present the client surface if necessary, hdc != NULL when offscreen, called from render thread */
+     void (*present)( struct client_surface *surface, HDC hdc );
++    /* optional, show the last frame of an offscreen surface again, called with surfaces_lock held */
++    void (*redraw)( struct client_surface *surface, HDC hdc );
+ };
+ 
+ struct client_surface
+@@ -287,6 +289,7 @@
+ W32KAPI void client_surface_release( struct client_surface *surface );
+ W32KAPI void client_surface_present( struct client_surface *surface );
+ W32KAPI void client_surface_update( struct client_surface *surface );
++W32KAPI void expose_client_surfaces( HWND toplevel );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
+ 
+ static inline const char *debugstr_client_surface( struct client_surface *surface )
