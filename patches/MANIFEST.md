@@ -3293,7 +3293,7 @@ Files: winewayland.drv/{waylanddrv.h,wayland_pointer.c,wayland_surface.c,window.
 ### `...d21-spawn.mypatch` (2026-12-25) — ntdll: a process is started without copying the caller's page tables (spawn-vfork) — lab wz274 — for runtime 274, not built into a release yet
 Contributed by Willian Zanella (willzmkv), pull request 28, with our changes. fork() copied the page tables of the whole program twice per start and
 stalled every thread that wrote to memory meanwhile; Premiere Pro 2027 starts CCLibrary.exe twice about every 26 s and playback stopped for half a
-second each time (his measurement). Both children now share the caller's memory until the loader runs, as in posix_spawn().
+second each time (contributor's measurement). Both children now share the caller's memory until the loader runs, as in posix_spawn().
 Our changes: build_argv() releases its work buffer (it now runs in the caller, which lost 0.6 KB per start, 63 KB with a 30,000-character command line);
 the loader's environment is built in the caller, not on the child's 256 KB stack (with 70,000 Unix variables no program started, 3 of 3).
 Lab, no card, 273 / this: CreateProcess with 8 GB in use 276-375 / 2.4-3.7 ms, longest pause of another thread 94-128 / 0.1-0.7 ms; 2 GB 70-88 / 2.3-2.8 ms.
@@ -3304,7 +3304,7 @@ Files: ntdll/unix/{loader.c,process.c,unix_private.h}. Modules: ntdll.so, x86_64
 
 ### `...d22-hfree.mypatch` (2026-12-25) — ntdll: the search for a free heap block does not walk a long list to its end (heap-free-walk) — lab wz274 — for runtime 274, not built into a release yet
 Contributed by Willian Zanella (willzmkv), pull request 29; our change is the switch. In a fragmented heap the first free list holds thousands of blocks that
-are too small; 59 % of the main thread's samples in Premiere Pro 2027 were in that loop, 0.12 % after (his measurement). After 16 rejected blocks the
+are too small; 59 % of the main thread's samples in Premiere Pro 2027 were in that loop, 0.12 % after (contributor's measurement). After 16 rejected blocks the
 search goes on with the larger lists, and finishes the first one before the heap grows.
 Lab, no card, median of an allocation 273 / this: 1,000 small blocks 8.0 / 1.4 us, 5,000 63 / 1.4, 20,000 379 / 1.4, none 1.4 / 1.4. Peak memory in random work,
 one thread: at most 0.7 % above 273; with a limit of 4 up to 2.6 %. Contents, HeapValidate, HeapWalk: 0 errors, 64-bit and 32-bit.
