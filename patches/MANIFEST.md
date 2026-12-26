@@ -3377,3 +3377,11 @@ The program's window and the page in it stay opaque. Drop-down list, context men
 Black rows, this / without / switch off: GNOME 51 0 / 8 / 8, KWin 100 % 0 / 8 / 8, KWin 200 % 0 / 17 / 17 (2, 2 and 1 runs each). Not covered: a popup a program composes in its own process.
 Not tested: real applications, a graphics card. Needs d28. Kill switch NEUTRON_DCOMP_POPUP_ALPHA=0.
 Files: dcomp/device.c, winewayland.drv/dllmain.c. Modules: dcomp.dll, winewayland.drv, x86_64 and i386.
+
+### `...d30-syscl.mypatch` (2026-12-26) — win32u: a program can have Windows' own system colors in a prefix with another palette (app-system-colors) — lab wvdrop — for runtime 276, not built into a release yet
+Text in form fields without a color of their own was 224 224 224 on white in WebView2 pages: Chromium passes GetSysColor(WindowText) on as FieldText and paints the field itself, white. On
+Windows the dark mode never changes GetSysColor. HKCU\Software\Wine\AppDefaults\<program.exe>, "SystemColors"="default" gives that program win32u's built-in table (Windows' defaults).
+**Needs the CLI part** (branch wvcol-cli, "browser system colors"), which writes the value for msedgewebview2.exe; without it nothing changes.
+Unstyled select lists and date pickers in WebView2 turn from dark to white, as on Windows. Adobe's panels (CEPHtmlEngine.exe) are left out: they would change visibly too (inferred).
+Lab: black in 3 runs on GNOME 51 and 1 on KWin at 200 % / pale on 275 and with the switch off. Not tested: real applications.
+Kill switch NEUTRON_APP_SYSTEM_COLORS=0. Files: win32u/sysparams.c. Modules: win32u.so, x86_64 and i386.
