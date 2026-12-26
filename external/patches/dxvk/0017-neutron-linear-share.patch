@@ -1,0 +1,400 @@
+Subject: [PATCH] d3d11: linear buffers that OpenCL can map (INeutronLinearShare)
+
+A private interface on the D3D11 device creates a linear buffer in exportable Vulkan memory and copies resources to and
+from it on the GPU. Wine's opencl.dll uses it for cl_khr_d3d11_sharing on AMD (patches/*-c64-clamd.mypatch). Nothing
+changes for an application that does not ask for the interface.
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 28e1c5b6..252e647b 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -174,6 +174,33 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11ImmediateContext::CopyTextureLinear(
++          D3D11Buffer*            pBuffer,
++          D3D11CommonTexture*     pTexture,
++          VkImageSubresource      Subresource,
++          VkExtent3D              Extent,
++          BOOL                    ToBuffer) {
++    D3D10DeviceLock lock = LockContext();
++
++    EmitCs([
++      cBuffer   = pBuffer->GetBuffer(),
++      cImage    = pTexture->GetImage(),
++      cFormat   = pTexture->GetPackedFormat(),
++      cLayers   = vk::makeSubresourceLayers(Subresource),
++      cExtent   = Extent,
++      cToBuffer = bool(ToBuffer)
++    ] (DxvkContext* ctx) {
++      if (cToBuffer) {
++        ctx->copyImageToBuffer(cBuffer, 0, 0, 0, cFormat,
++          cImage, cLayers, VkOffset3D { 0, 0, 0 }, cExtent);
++      } else {
++        ctx->copyBufferToImage(cImage, cLayers, VkOffset3D { 0, 0, 0 },
++          cExtent, cBuffer, 0, 0, 0, cFormat);
++      }
++    });
++  }
++
++
+   void STDMETHODCALLTYPE D3D11ImmediateContext::Flush() {
+     RequestFlush(D3D11_CONTEXT_TYPE_ALL, nullptr);
+   }
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index e5beec25..1e929006 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -19,6 +19,14 @@ namespace dxvk {
+     friend class D3D11VideoContext;
+     friend class D3D11DXGIKeyedMutex;
+   public:
++
++    /* Whole subresource of a plain color image <-> tightly packed buffer (d3d11_neutron_share.cpp) */
++    void CopyTextureLinear(
++            D3D11Buffer*            pBuffer,
++            D3D11CommonTexture*     pTexture,
++            VkImageSubresource      Subresource,
++            VkExtent3D              Extent,
++            BOOL                    ToBuffer);
+     
+     D3D11ImmediateContext(
+             D3D11Device*    pParent,
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 54ca51e7..315be87b 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -3843,6 +3843,7 @@ namespace dxvk {
+     m_dxvkDevice    (pDxvkDevice),
+     m_d3d11Device   (this, FeatureLevel, FeatureFlags),
+     m_d3d11DeviceExt(this, &m_d3d11Device),
++    m_neutronShare  (this, &m_d3d11Device),
+     m_d3d11Interop  (this, &m_d3d11Device),
+     m_d3d11Video    (this, &m_d3d11Device),
+     m_d3d11Reflex   (this, &m_d3d11Device),
+@@ -3904,6 +3905,11 @@ namespace dxvk {
+       return S_OK;
+     }
+     
++    if (riid == __uuidof(INeutronLinearShare)) {
++      *ppvObject = ref(&m_neutronShare);
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IDXGIDXVKDevice)) {
+       *ppvObject = ref(&m_metaDevice);
+       return S_OK;
+diff --git a/src/d3d11/d3d11_device.h b/src/d3d11/d3d11_device.h
+index 9fb176d8..3cad4694 100644
+--- a/src/d3d11/d3d11_device.h
++++ b/src/d3d11/d3d11_device.h
+@@ -13,6 +13,7 @@
+ 
+ #include "../util/com/com_private_data.h"
+ 
++#include "d3d11_neutron_share.h"
+ #include "d3d11_cmdlist.h"
+ #include "d3d11_cuda.h"
+ #include "d3d11_features.h"
+@@ -1006,6 +1007,7 @@ namespace dxvk {
+ 
+     D3D11Device         m_d3d11Device;
+     D3D11DeviceExt      m_d3d11DeviceExt;
++    D3D11NeutronShare   m_neutronShare;
+     D3D11VkInterop      m_d3d11Interop;
+     D3D11VideoDevice    m_d3d11Video;
+     D3D11ReflexDevice   m_d3d11Reflex;
+diff --git a/src/d3d11/d3d11_neutron_share.cpp b/src/d3d11/d3d11_neutron_share.cpp
+new file mode 100644
+index 00000000..d6b88703
+--- /dev/null
++++ b/src/d3d11/d3d11_neutron_share.cpp
+@@ -0,0 +1,186 @@
++#include "d3d11_buffer.h"
++#include "d3d11_context_imm.h"
++#include "d3d11_device.h"
++#include "d3d11_neutron_share.h"
++#include "d3d11_texture.h"
++
++namespace dxvk {
++
++  struct NeutronLinearToken {
++    Com<ID3D11Buffer> d3d11;
++    VkBuffer          buffer = VK_NULL_HANDLE;
++    VkDeviceMemory    memory = VK_NULL_HANDLE;
++  };
++
++
++  ULONG STDMETHODCALLTYPE D3D11NeutronShare::AddRef() {
++    return m_container->AddRef();
++  }
++
++
++  ULONG STDMETHODCALLTYPE D3D11NeutronShare::Release() {
++    return m_container->Release();
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D11NeutronShare::QueryInterface(REFIID riid, void** ppvObject) {
++    return m_container->QueryInterface(riid, ppvObject);
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D11NeutronShare::CreateLinearBuffer(
++          UINT                    Size,
++          ID3D11Buffer**          ppBuffer,
++          HANDLE*                 pMemoryHandle,
++          UINT64*                 pMemorySize,
++          void**                  ppToken) {
++    if (!Size || !ppBuffer || !pMemoryHandle || !pMemorySize || !ppToken)
++      return E_INVALIDARG;
++
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++    auto vk = device->vkd();
++
++    if (!vk->vkGetMemoryWin32HandleKHR)
++      return E_NOTIMPL;
++
++    constexpr VkExternalMemoryHandleTypeFlagBits handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++    auto token = std::make_unique<NeutronLinearToken>();
++
++    auto fail = [&] (const char* what) {
++      Logger::warn(str::format("neutron-linear-share: ", what, " failed for ", Size, " bytes"));
++      vk->vkDestroyBuffer(vk->device(), token->buffer, nullptr);
++      vk->vkFreeMemory(vk->device(), token->memory, nullptr);
++      return E_FAIL;
++    };
++
++    VkExternalMemoryBufferCreateInfo externalInfo = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
++    externalInfo.handleTypes = handleType;
++
++    // Must cover the usage D3D11Buffer requests for a buffer without bind flags
++    VkBufferCreateInfo bufferInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &externalInfo };
++    bufferInfo.size = Size;
++    bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
++                     | VK_BUFFER_USAGE_TRANSFER_DST_BIT
++                     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
++    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++
++    if (vk->vkCreateBuffer(vk->device(), &bufferInfo, nullptr, &token->buffer))
++      return fail("vkCreateBuffer");
++
++    VkMemoryRequirements requirements = { };
++    vk->vkGetBufferMemoryRequirements(vk->device(), token->buffer, &requirements);
++
++    VkPhysicalDeviceMemoryProperties memory = device->adapter()->memoryProperties();
++    uint32_t type = ~0u;
++
++    for (uint32_t i = 0; i < memory.memoryTypeCount && type == ~0u; i++) {
++      if ((requirements.memoryTypeBits & (1u << i))
++       && (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++        type = i;
++    }
++
++    if (type == ~0u)
++      return fail("memory type lookup");
++
++    VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
++    dedicatedInfo.buffer = token->buffer;
++
++    VkExportMemoryAllocateInfo exportInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicatedInfo };
++    exportInfo.handleTypes = handleType;
++
++    VkMemoryAllocateFlagsInfo flagsInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &exportInfo };
++    flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
++
++    VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flagsInfo };
++    memoryInfo.allocationSize = requirements.size;
++    memoryInfo.memoryTypeIndex = type;
++
++    if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &token->memory))
++      return fail("vkAllocateMemory");
++
++    if (vk->vkBindBufferMemory(vk->device(), token->buffer, token->memory, 0))
++      return fail("vkBindBufferMemory");
++
++    VkMemoryGetWin32HandleInfoKHR handleInfo = { VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR };
++    handleInfo.memory = token->memory;
++    handleInfo.handleType = handleType;
++    HANDLE handle = nullptr;
++
++    if (vk->vkGetMemoryWin32HandleKHR(vk->device(), &handleInfo, &handle))
++      return fail("vkGetMemoryWin32HandleKHR");
++
++    D3D11_BUFFER_DESC desc = { };
++    desc.ByteWidth = Size;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++
++    D3D11_ON_12_RESOURCE_INFO importInfo = { };
++    importInfo.VulkanHandle = uint64_t(token->buffer);
++
++    try {
++      token->d3d11 = new D3D11Buffer(m_device, &desc, &importInfo);
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      CloseHandle(handle);
++      return fail("D3D11Buffer");
++    }
++
++    *ppBuffer = token->d3d11.ref();
++    *pMemoryHandle = handle;
++    *pMemorySize = requirements.size;
++    *ppToken = token.release();
++    return S_OK;
++  }
++
++
++  void STDMETHODCALLTYPE D3D11NeutronShare::DestroyLinearBuffer(
++          void*                   pToken) {
++    std::unique_ptr<NeutronLinearToken> token(static_cast<NeutronLinearToken*>(pToken));
++
++    if (!token)
++      return;
++
++    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
++    auto vk = device->vkd();
++
++    token->d3d11 = nullptr;
++    device->waitForIdle();
++
++    vk->vkDestroyBuffer(vk->device(), token->buffer, nullptr);
++    vk->vkFreeMemory(vk->device(), token->memory, nullptr);
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D11NeutronShare::CopyTexture(
++          ID3D11DeviceContext*    pContext,
++          ID3D11Buffer*           pBuffer,
++          ID3D11Resource*         pTexture,
++          UINT                    Subresource,
++          BOOL                    ToBuffer) {
++    auto texture = GetCommonTexture(pTexture);
++    auto buffer = static_cast<D3D11Buffer*>(pBuffer);
++
++    if (!pContext || !buffer || !texture || Subresource >= texture->CountSubresources())
++      return E_INVALIDARG;
++
++    if (pContext->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
++      return E_INVALIDARG;
++
++    // Plain color images only; the caller has a slower path for the others
++    auto format = lookupFormatInfo(texture->GetPackedFormat());
++
++    if (!texture->HasImage() || texture->GetMapMode() != D3D11_COMMON_TEXTURE_MAP_MODE_NONE
++     || texture->Desc()->SampleDesc.Count != 1 || format->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT
++     || format->flags.test(DxvkFormatFlag::BlockCompressed))
++      return E_NOTIMPL;
++
++    VkImageSubresource subresource = texture->GetSubresourceFromIndex(VK_IMAGE_ASPECT_COLOR_BIT, Subresource);
++    VkExtent3D extent = texture->MipLevelExtent(subresource.mipLevel);
++
++    if (VkDeviceSize(extent.width) * extent.height * extent.depth * format->elementSize > buffer->Desc()->ByteWidth)
++      return E_INVALIDARG;
++
++    static_cast<D3D11ImmediateContext*>(pContext)->CopyTextureLinear(buffer, texture, subresource, extent, ToBuffer);
++    return S_OK;
++  }
++
++}
+diff --git a/src/d3d11/d3d11_neutron_share.h b/src/d3d11/d3d11_neutron_share.h
+new file mode 100644
+index 00000000..d8e4a19a
+--- /dev/null
++++ b/src/d3d11/d3d11_neutron_share.h
+@@ -0,0 +1,83 @@
++#pragma once
++
++#include "d3d11_include.h"
++
++namespace dxvk {
++  class D3D11DXGIDevice;
++  class D3D11Device;
++}
++
++/**
++ * \brief Exportable linear buffers for OpenCL sharing
++ *
++ * Used by Neutron's opencl.dll for cl_khr_d3d11_sharing on drivers whose OpenCL
++ * cannot import Vulkan memory itself. The buffer's memory is dedicated and
++ * exported as an NT handle, so the host's compute runtime can map it.
++ */
++MIDL_INTERFACE("5d0c1c0e-6f0a-4b1f-9a36-3f6f2f1f7c21")
++INeutronLinearShare : public IUnknown {
++  /* Token identifies the Vulkan objects behind the buffer. Destroy it only after
++   * the buffer's last use on the GPU has finished; that also releases the buffer. */
++  virtual HRESULT STDMETHODCALLTYPE CreateLinearBuffer(
++          UINT                    Size,
++          ID3D11Buffer**          ppBuffer,
++          HANDLE*                 pMemoryHandle,
++          UINT64*                 pMemorySize,
++          void**                  ppToken) = 0;
++
++  virtual void STDMETHODCALLTYPE DestroyLinearBuffer(
++          void*                   pToken) = 0;
++
++  /* Copies one whole texture subresource to or from the buffer, tightly packed */
++  virtual HRESULT STDMETHODCALLTYPE CopyTexture(
++          ID3D11DeviceContext*    pContext,
++          ID3D11Buffer*           pBuffer,
++          ID3D11Resource*         pTexture,
++          UINT                    Subresource,
++          BOOL                    ToBuffer) = 0;
++};
++
++#ifndef _MSC_VER
++__CRT_UUID_DECL(INeutronLinearShare, 0x5d0c1c0e,0x6f0a,0x4b1f,0x9a,0x36,0x3f,0x6f,0x2f,0x1f,0x7c,0x21);
++#endif
++
++namespace dxvk {
++
++  class D3D11NeutronShare : public INeutronLinearShare {
++
++  public:
++
++    D3D11NeutronShare(
++            D3D11DXGIDevice*        pContainer,
++            D3D11Device*            pDevice)
++    : m_container(pContainer), m_device(pDevice) { }
++
++    ULONG STDMETHODCALLTYPE AddRef();
++    ULONG STDMETHODCALLTYPE Release();
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject);
++
++    HRESULT STDMETHODCALLTYPE CreateLinearBuffer(
++            UINT                    Size,
++            ID3D11Buffer**          ppBuffer,
++            HANDLE*                 pMemoryHandle,
++            UINT64*                 pMemorySize,
++            void**                  ppToken);
++
++    void STDMETHODCALLTYPE DestroyLinearBuffer(
++            void*                   pToken);
++
++    HRESULT STDMETHODCALLTYPE CopyTexture(
++            ID3D11DeviceContext*    pContext,
++            ID3D11Buffer*           pBuffer,
++            ID3D11Resource*         pTexture,
++            UINT                    Subresource,
++            BOOL                    ToBuffer);
++
++  private:
++
++    D3D11DXGIDevice* m_container;
++    D3D11Device*     m_device;
++
++  };
++
++}
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 2251f187..f3e08b73 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -44,6 +44,7 @@ d3d11_src = [
+   'd3d11_interop.cpp',
+   'd3d11_main.cpp',
+   'd3d11_winrt.cpp',
++  'd3d11_neutron_share.cpp',
+   'd3d11_on_12.cpp',
+   'd3d11_options.cpp',
+   'd3d11_query.cpp',
