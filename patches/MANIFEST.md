@@ -3276,3 +3276,16 @@ during playback (272 once in 126, 273 once in 52; read from the live process). S
 message with ERROR_INVALID_WINDOW_HANDLE, as on Windows.
 Test build/tests/dead-post/deadpost.c: hung 2 of 2 / 0 of 2 with the change. No switch.
 Files: server/queue.c. Modules: wineserver.
+
+### `...d20-dragr.mypatch` (2026-12-25) — winewayland: a drag ends when the button goes up, also when the window it began on is hidden (hold-to-release) — lab mv273 — for the runtime after 273, not built into a release yet
+GNOME 51: a floating Premiere panel dragged by its tab into the main window stayed in the drag until one more click (273 5 of 5, 272 3 of 3). Mutter 51 moves the pointer
+focus between the surfaces of one client while a button is down, so wl_pointer.leave comes in the middle of the drag; hidden-grab-hold (187) took it for the end of the grab and
+took the role of the pressed surface away; after that Mutter 51 sends no motion and no release until the next press (measured with hidegrab.c, source not read). The empty input
+region is not the cause.
+The hold now belongs to the window the first button went down on (wayland_pointer.grab_hwnd) and lasts until the last button is up. Shown again before that, the window keeps its
+role. A subsurface with a GPU child or an owned popup is held too, without a buffer; that ends the frozen position of such a drag on KWin (left open in 187).
+Nested desktops, dragrel.c, this / 273 / switch off: GNOME 51 lost 0 of 35 / 35 of 35 / 35 of 35; KWin frozen position 0 of 10 / 10 of 10 / 10 of 10; GNOME 48.7 and sway no
+difference. DoDragDrop from a panel that is hidden at its start and a popup that hides itself at the press work on GNOME 51 now too.
+Not covered: a toplevel or a destroyed window under the button; a release inside GNOME's overview. Not tested: graphics card, real applications, Hyprland, niri, a pen.
+Tests build/tests/drag-release (dragrel.c, dragmore.c, hidegrab.c). Needs 187. Kill switch NEUTRON_PTR_HOLD_TO_RELEASE=0 (187's own switch NEUTRON_PTR_HIDDEN_GRAB=0 turns both off).
+Files: winewayland.drv/{waylanddrv.h,wayland_pointer.c,wayland_surface.c,window.c}. Modules: winewayland.so, x86_64 and i386.
