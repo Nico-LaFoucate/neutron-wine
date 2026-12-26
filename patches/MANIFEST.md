@@ -3360,3 +3360,12 @@ Not covered: on GNOME the popup stands in the middle of the screen; hidden while
 real applications, sway, Hyprland, niri, two screens, WebView2 in a 32-bit program.
 Tests build/tests/foreign-popup. Needs tray-popup-layer. Kill switch NEUTRON_FOREIGN_POPUP=0.
 Files: winewayland.drv/{waylanddrv.h,wayland_keyboard.c,wayland_surface.c,window.c}. Modules: winewayland.so, x86_64 and i386.
+
+### `...d28-wvreg.mypatch` (2026-12-26) — dcomp + winewayland: a page's 64th drop-down list is not black, and closed lists give their memory back (dcomp-registry-reuse) — lab wvdrop — for runtime 276, not built into a release yet
+dcomp's list of windows whose frames another process shows has 64 places, never given back on Wayland; every list, menu and tooltip of a page is a new window. winewayland's
+reader kept a 72 MB view for each of them for good: a 32-bit process had no address space left after 51, and a window with a reused handle showed the older window's last frame.
+A new window now takes the place of one that is gone (as d25 does on X11), and the reader closes the view and section of a window that no longer exists.
+80 lists one after the other, this / without: KWin all right in 4 runs / black from the 64th in 2 (switch off: 1); GNOME 51 right in 1. Views at the 80th: browser 1 / 63, GPU process 5 / 66.
+Not covered: 64 windows with frames at the same time (now a line in the log). Not tested: real applications, a graphics card, a 32-bit browser.
+Tests build/tests/dcomp-registry. Needs d25. Kill switch NEUTRON_DCOMP_REGISTRY_REUSE=0.
+Files: dcomp/device.c, winewayland.drv/dllmain.c. Modules: dcomp.dll, winewayland.drv, x86_64 and i386.
