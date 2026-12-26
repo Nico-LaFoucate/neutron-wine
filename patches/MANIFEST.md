@@ -3369,3 +3369,11 @@ A new window now takes the place of one that is gone (as d25 does on X11), and t
 Not covered: 64 windows with frames at the same time (now a line in the log). Not tested: real applications, a graphics card, a 32-bit browser.
 Tests build/tests/dcomp-registry. Needs d25. Kill switch NEUTRON_DCOMP_REGISTRY_REUSE=0.
 Files: dcomp/device.c, winewayland.drv/dllmain.c. Modules: dcomp.dll, winewayland.drv, x86_64 and i386.
+
+### `...d29-wvalp.mypatch` (2026-12-26) — dcomp + winewayland: what is transparent in a page's popup shows what is behind it (dcomp-popup-alpha) — lab wvdrop — for runtime 276, not built into a release yet
+The suggestion list of a page's text field had a black strip at its top and a black border: the frame has alpha, the Wayland buffer of the window had none. A popup without a
+frame that has WS_EX_NOREDIRECTIONBITMAP, and whose swap chain was made with premultiplied alpha, is now composited with its pixels' alpha (flag of dwm-alpha), as on Windows.
+The program's window and the page in it stay opaque. Drop-down list, context menu, date picker and tooltip have no transparent pixels: unchanged.
+Black rows, this / without / switch off: GNOME 51 0 / 8 / 8, KWin 100 % 0 / 8 / 8, KWin 200 % 0 / 17 / 17 (2, 2 and 1 runs each). Not covered: a popup a program composes in its own process.
+Not tested: real applications, a graphics card. Needs d28. Kill switch NEUTRON_DCOMP_POPUP_ALPHA=0.
+Files: dcomp/device.c, winewayland.drv/dllmain.c. Modules: dcomp.dll, winewayland.drv, x86_64 and i386.
