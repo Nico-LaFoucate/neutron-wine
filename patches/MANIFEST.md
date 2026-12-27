@@ -3397,3 +3397,9 @@ Not covered: the tooltip is an empty dark box (painted with GDI by another proce
 (stand-in 11 of 12 wrong / 3, the place; Premiere's panel the same as before).
 Not tested: a graphics card, a commercial panel. Needs d27. Applies before or after d32. Kill switch NEUTRON_HOSTED_POPUP=0.
 Files: winewayland.drv/window.c. Modules: winewayland.so, x86_64 and i386.
+
+### `...d33-x11hp.mypatch` (2026-12-26) — winex11: the dropdown of a page engine in another process's window is on top, not behind the program (hosted-popup-x11) — lab wvdrop — for the runtime after 276 e9bb3e3
+The same list was open and took the keys on X11, but lay below the program: with a sizing frame it went to the window manager as a window without focus, and Muffin puts it below the focused one.
+It is now override-redirect under the same condition as in d31. Nested Xwayland with Muffin, no card: Premiere's test panel 276 wrong in 2 runs / right in 2, switch off wrong; stand-in 2 / 2.
+Not tested: a graphics card, a commercial panel, other window managers. Kill switch NEUTRON_HOSTED_POPUP=0 (one for both).
+Files: winex11.drv/window.c. Modules: winex11.so, x86_64 and i386.
