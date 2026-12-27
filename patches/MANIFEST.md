@@ -3411,3 +3411,6 @@ Now the state (maximized, fullscreen) is what the last request asked for until t
 Same calls in a small program, maximized with this / without: KWin 175 % 6 of 6 / 0 of 6, 100 % 3 of 3 / 0 of 3, GNOME 5 of 5 / 0 of 5. 31 steps in quick succession, wrong with this / 276: KWin 0 / 7, GNOME 0 / 8
 (beside 7 that are the same in both). sway: unchanged. user32 win tests: no new failures. Tests build/tests/max-request. Not tested: the real program, a graphics card.
 Kill switch NEUTRON_MAX_REQUEST=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
+### `...d38-unlnk.mypatch` (2026-12-27) — server: FindWindowEx from a window that is being created or destroyed no longer stops the whole prefix (unlinked-sibling) — for the runtime after 276
+wineserver looped for ever at 100 % of one core; only kill -9 ended it. A window that is not linked yet (or any more) now has no next sibling. In upstream Wine too.
+276 hangs in 4 of 4 runs, this right in 2 of 2, no screen, no card. Tests build/tests/unlinked-sibling. Files: server/window.c. Module: wineserver.
