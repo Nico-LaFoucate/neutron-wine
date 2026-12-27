@@ -3438,3 +3438,10 @@ Nested KWin, no card: two-process test, 11 places on the screen, wrong with this
 **Does not bring up WebView2 without Vulkan**: that needs CreateSwapChainForComposition in Wine's own dxgi. Not covered: UpdateLayeredWindow windows. Not tested: a graphics card, GNOME, sway, a commercial panel.
 Tests build/tests/foreign-gdi. Kill switch NEUTRON_FOREIGN_GDI=0. Files: win32u/{dce.c,gdiobj.c,sysparams.c,win32u_private.h}, winewayland.drv/dllmain.c, include/{ntuser.h,wine/gdi_driver.h}.
 Modules: win32u.so, winewayland.so, winewayland.drv, winex11.so, x86_64 and i386.
+
+### `...d42-fgdre.mypatch` (2026-12-27) — win32u: a DC held on a window of another process draws again after the window was hidden and shown (foreign-gdi) — lab chk277 — on top of d35, not built into a release yet
+A process that keeps one DC of another process's window drew into nothing for good after the owner hid and showed the window. update_dc now looks for the surface again, at most once in 100 ms for each DC and only while the program draws.
+Also: a window destroyed while the DC is held no longer costs one server request for every GDI call; the pause after an owner that does not answer no longer fails when the stored time lies 1 ms ahead, and grows 1, 2, 4, 8 s.
+Known limit: that pause is one value for the process, so while one owner is frozen a DC on a healthy owner's window that needs a new surface can wait up to 8 s.
+Nested KWin and GNOME, no card: held DC through 14 window states right in 4 runs on KWin and 1 on GNOME / 277 stops in all; foreign-gdi 0 of 11 wrong; Wine's dce tests the same. Not tested: a graphics card.
+Kill switch NEUTRON_FOREIGN_GDI=0. File: win32u/dce.c. Modules: win32u.so, x86_64 and i386.
