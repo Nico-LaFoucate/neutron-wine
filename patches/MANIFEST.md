@@ -3403,3 +3403,11 @@ The same list was open and took the keys on X11, but lay below the program: with
 It is now override-redirect under the same condition as in d31. Nested Xwayland with Muffin, no card: Premiere's test panel 276 wrong in 2 runs / right in 2, switch off wrong; stand-in 2 / 2.
 Not tested: a graphics card, a commercial panel, other window managers. Kill switch NEUTRON_HOSTED_POPUP=0 (one for both).
 Files: winex11.drv/window.c. Modules: winex11.so, x86_64 and i386.
+### `...d32-maxrq.mypatch` (2026-12-26) — winewayland: a window that is un-maximized and maximized again at once stays maximized (max-request) — lab pr25 — on top of 276, not built into a release yet
+Premiere Pro restores a window that was closed maximized with SetWindowPlacement SW_SHOWNORMAL and SW_SHOWMAXIMIZED, one right after the other. winewayland compared with the last ACKED configure, still
+"maximized", so it sent unset_maximized and never set_maximized: the window opened normal, about 29 logical pixels too low, and was saved like that. On Windows the last call counts.
+Now the state (maximized, fullscreen) is what the last request asked for until the compositor has answered it; a contradicting configure sent before the compositor saw the request is not applied.
+**A place that was already saved as "not maximized" stays so** until the user maximizes the window once: that is the program's own setting, as on Windows.
+Same calls in a small program, maximized with this / without: KWin 175 % 6 of 6 / 0 of 6, 100 % 3 of 3 / 0 of 3, GNOME 5 of 5 / 0 of 5. 31 steps in quick succession, wrong with this / 276: KWin 0 / 7, GNOME 0 / 8
+(beside 7 that are the same in both). sway: unchanged. user32 win tests: no new failures. Tests build/tests/max-request. Not tested: the real program, a graphics card.
+Kill switch NEUTRON_MAX_REQUEST=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.

@@ -1,0 +1,251 @@
+winewayland: a window that is un-maximized and maximized again at once stays maximized (max-request)
+
+Premiere Pro opened un-maximized, about 29 logical pixels too low, although it was closed maximized.
+
+It restores the window with two calls, one right after the other (its own code, read in the program's module): SetWindowPlacement SW_SHOWNORMAL, then
+SW_SHOWMAXIMIZED. winewayland compared the window with the last configure it had acked. That still said "maximized" at the second call, so it sent
+unset_maximized and nothing after it; the compositor un-maximized the window and Win32 followed. On Windows the last call counts. The program then saves
+"not maximized" with the full-size rectangle, and opens like that from then on, also with this patch, until the user maximizes the window once.
+
+The rule now, for maximized and for fullscreen: the state is what the last request asked for, until the compositor has answered that request. A configure
+that contradicts it and was sent before the compositor saw it (told by wl_display.sync) is not applied; the next one replaces it. When none has come one
+roundtrip later, the compositor did not follow the request and the configure is applied as before.
+Fullscreen is in it because GNOME answers unset_maximized and unset_fullscreen one by one, and the first answer still says fullscreen.
+
+A window the program itself un-maximizes stays un-maximized. Nothing depends on a program's name or on a time.
+
+How tested: nested KWin at 175 % and 100 %, GNOME, no card, a small program with the same calls. Maximized with this / without: KWin 175 % 6 of 6 / 0 of 6 (switch
+off), KWin 100 % 3 of 3 / 0 of 3 (276), GNOME 5 of 5 / 0 of 5 (276). 31 steps of maximize, restore, minimize, full screen, dialog, move, hide and show,
+also in quick succession, wrong with this / 276: KWin 175 % 0 / 7 (6 and 3 runs), 100 % 0 / 7 (2 and 1), GNOME 0 / 8 (3 and 1) beside 7 that are the same in both
+(GNOME places windows itself). sway, which does not maximize: same result with and without. user32 win tests: no line fails more often than in 276 (3 runs each).
+Not tested: the real program, a graphics card. The fallback (configure applied after all) did not occur in any run.
+Kill switch NEUTRON_MAX_REQUEST=0.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -396,6 +396,7 @@
+     BOOL activated;   /* NEUTRON app-unminimize: the toplevel configure carried the activated state */
+     uint32_t neutron_tile_edges;   /* NEUTRON snap-changing: the tiled edges (1 left, 2 right, 4 top, 8 bottom) */
+     BOOL neutron_noack;   /* NEUTRON tiled-not-max: an acked configure applied again as a tile (never acked twice) */
++    BOOL neutron_mr_after;   /* NEUTRON max-request: sent after the compositor saw our last state request */
+ };
+ 
+ struct wayland_window_config
+@@ -538,6 +539,13 @@
+     /* NEUTRON minimize-once (window.c): set_minimized was sent for the window's current Win32 minimize -- per
+      * xdg_toplevel, reset when Win32 has the window un-minimized again or the toplevel is destroyed */
+     BOOL neutron_min_sent;
++    /* NEUTRON max-request (window.c): the states (maximized, fullscreen) whose last request is not answered yet, what
++     * was asked for, the sync that follows it (stage 1: not seen yet, 2: seen) and whether a configure is kept back
++     * meanwhile -- per xdg_toplevel */
++    uint32_t neutron_mr_open, neutron_mr_want;
++    BOOL neutron_mr_held;
++    int neutron_mr_stage;
++    struct wl_callback *neutron_mr_cb;
+     uint32_t neutron_first_output;
+     uint32_t neutron_followed_output;   /* NEUTRON follow-once: the output follow-output-normal last settled on */
+     DWORD neutron_follow_time;          /* NEUTRON app-move: tick of the last follow-output-normal move (the user's) */
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -80,7 +80,9 @@
+         /* If we have a previously requested config, we have already sent a
+          * WM_WAYLAND_CONFIGURE which hasn't been handled yet. In that case,
+          * avoid sending another message to reduce message queue traffic. */
+-        should_post = surface->requested.serial == 0;
++        should_post = surface->requested.serial == 0 || surface->neutron_mr_held;   /* NEUTRON max-request */
++        surface->neutron_mr_held = FALSE;
++        surface->pending.neutron_mr_after = surface->neutron_mr_stage != 1;
+         initial_configure = surface->current.serial == 0;
+         surface->pending.serial = serial;
+         /* Carry the established decoration mode forward across configures that
+@@ -2495,6 +2497,10 @@
+         surface->neutron_app_minimized = FALSE;        /* NEUTRON app-unminimize: per xdg_toplevel */
+         surface->neutron_unmin_token = surface->neutron_unmin_remap = FALSE;   /* NEUTRON unminimize-activate */
+         surface->neutron_min_sent = FALSE;             /* NEUTRON minimize-once: per xdg_toplevel */
++        surface->neutron_mr_open = 0;                  /* NEUTRON max-request: per xdg_toplevel */
++        surface->neutron_mr_held = FALSE;
++        surface->neutron_mr_stage = 0;
++        surface->neutron_mr_cb = NULL;                 /* its handler destroys it */
+         surface->neutron_session_fit_width = surface->neutron_session_fit_height = 0;   /* NEUTRON session-fit */
+         surface->neutron_first_output = 0;
+         surface->neutron_followed_output = 0;          /* NEUTRON follow-once: per xdg_toplevel */
+@@ -4112,6 +4118,8 @@
+             surface->neutron_step_since = 0;   /* NEUTRON resize-step-flush: the step is shown */
+         }
+         if (!noack) neutron_tnm_after_ack(surface);   /* NEUTRON tiled-not-max */
++        if (surface->current.neutron_mr_after)   /* NEUTRON max-request: answered, and acked */
++            surface->neutron_mr_open &= surface->current.state ^ surface->neutron_mr_want;
+     }
+     /* If this is the initial configure, and we have a compatible requested
+      * config, use that, in order to draw windows that don't go through the
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2026,8 +2026,108 @@
+     return on;
+ }
+ 
++/* NEUTRON max-request. The toplevel's maximized and fullscreen states were taken from the last configure we ACKED. A
++ * request the compositor has not answered yet was not in them, so an application that un-maximizes its window and
++ * maximizes it again at once (SetWindowPlacement SW_SHOWNORMAL, then SW_SHOWMAXIMIZED: how Premiere restores a window
++ * that was closed maximized) sent unset_maximized and then nothing, the acked state still being "maximized". The
++ * compositor un-maximized the window, and Win32 followed it. On Windows the last call counts: it is maximized.
++ * Now the state is what the last request asked for until that request is answered. A configure that says the opposite
++ * and was sent before the compositor saw the request (wl_display.sync) is no answer to it: it is kept back and the
++ * next one replaces it. If none has come one roundtrip later, the compositor did not follow the request, and the one
++ * kept back is applied as before. Kill switch NEUTRON_MAX_REQUEST=0. */
++static BOOL neutron_max_request_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_MAX_REQUEST", TRUE);
++    return on;
++}
++
++static void neutron_mr_sync(struct wayland_surface *surface);
++
++static void neutron_mr_done(void *ctx, struct wl_callback *callback, uint32_t data)
++{
++    struct wayland_win_data *wd;
++    HWND hwnd = ctx;
++    BOOL post = FALSE;
++
++    if ((wd = wayland_win_data_get(hwnd)))
++    {
++        struct wayland_surface *s = wd->wayland_surface;
++        if (s && s->neutron_mr_cb == callback)   /* else a newer request, or another toplevel */
++        {
++            s->neutron_mr_cb = NULL;
++            if (s->neutron_mr_stage == 1)
++            {
++                s->neutron_mr_stage = 2;
++                neutron_mr_sync(s);
++            }
++            else
++            {
++                s->neutron_mr_stage = 0;
++                if ((post = s->neutron_mr_held)) s->neutron_mr_held = FALSE;
++            }
++        }
++        wayland_win_data_release(wd);
++    }
++    wl_callback_destroy(callback);
++    if (!post) return;
++    ERR("neutron-max-request: hwnd=%p the compositor did not follow the request: the configure kept back is applied\n", hwnd);
++    NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
++}
++
++static const struct wl_callback_listener neutron_mr_listener = { neutron_mr_done };
++
++/* win_data locked */
++static void neutron_mr_sync(struct wayland_surface *surface)
++{
++    struct wl_display *wrapper;
++
++    surface->neutron_mr_cb = NULL;
++    if ((wrapper = wl_proxy_create_wrapper(process_wayland.wl_display)))
++    {
++        wl_proxy_set_queue((struct wl_proxy *)wrapper, process_wayland.wl_event_queue);
++        if ((surface->neutron_mr_cb = wl_display_sync(wrapper)))
++            wl_callback_add_listener(surface->neutron_mr_cb, &neutron_mr_listener, surface->hwnd);
++        wl_proxy_wrapper_destroy(wrapper);
++    }
++    if (!surface->neutron_mr_cb) surface->neutron_mr_stage = 0;
++    wl_display_flush(process_wayland.wl_display);
++}
++
++/* win_data locked: set_/unset_ requests for these states (maximized, fullscreen) were just sent */
++static void neutron_mr_sent(struct wayland_surface *surface, uint32_t states, uint32_t want)
++{
++    if (!states || !neutron_max_request_on()) return;
++    surface->neutron_mr_open |= states;
++    surface->neutron_mr_want = (surface->neutron_mr_want & ~states) | (want & states);
++    surface->requested.neutron_mr_after = surface->processing.neutron_mr_after = FALSE;
++    surface->neutron_mr_stage = 1;
++    neutron_mr_sync(surface);
++}
++
++/* win_data locked, surface->requested is about to be applied: TRUE = keep it back */
++static BOOL neutron_mr_keep_back(struct wayland_surface *surface)
++{
++    const struct wayland_surface_config *c = &surface->requested;
++    uint32_t differs = (c->state ^ surface->neutron_mr_want) & surface->neutron_mr_open;
++
++    if (!surface->neutron_mr_open || !c->serial) return FALSE;
++    if (c->serial == surface->current.serial)   /* one we apply again ourselves (decoration, tiled-not-max) */
++    {
++        if (c->neutron_noack) surface->neutron_mr_open = 0;
++        return FALSE;
++    }
++    if (!differs) return FALSE;
++    if (surface->neutron_mr_stage && !c->neutron_mr_after && !surface->window.minimized &&
++        c->decor == surface->current.decor)
++        return TRUE;
++    surface->neutron_mr_open &= ~differs;   /* the compositor decided otherwise */
++    return FALSE;
++}
++
+ static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
+ {
++    uint32_t shown, sent = 0;   /* NEUTRON max-request: the compositor's state, and what we ask it to change */
+     neutron_dialog_hints(surface, FALSE);   /* NEUTRON dialog-proto */
+     BOOL processing_config = surface->processing.serial &&
+                              !surface->processing.processed;
+@@ -2042,33 +2142,39 @@
+ 
+     /* If we are not processing a compositor requested config, use the
+      * window state to determine and update the Wayland state. */
++    shown = (surface->current.state & ~surface->neutron_mr_open) | (surface->neutron_mr_want & surface->neutron_mr_open);
+     if (!processing_config)
+     {
+          /* First do all state unsettings, before setting new state. Some
+           * Wayland compositors misbehave if the order is reversed. */
+         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
++            (shown & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+             !surface->window.minimized)
+         {
+             xdg_toplevel_unset_maximized(surface->xdg_toplevel);
++            sent |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+         }
+         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++            (shown & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+             !surface->window.minimized)
+         {
+             xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
++            sent |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+         }
+ 
+         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+-           !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
++           !(shown & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+         {
+             xdg_toplevel_set_maximized(surface->xdg_toplevel);
++            sent |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+         }
+         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+-           !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++           !(shown & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+         {
+             xdg_toplevel_set_fullscreen(surface->xdg_toplevel, NULL);
++            sent |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+         }
++        neutron_mr_sent(surface, sent, surface->window.state);   /* NEUTRON max-request */
+         /* NEUTRON minimize-once (GitHub Neutron#75, Photoshop 2027 on KDE: "If I minimize photoshop I cannot
+          * un-minimize it"). Ask the compositor to minimize the toplevel ONCE per Win32 minimize, when the window
+          * becomes minimized -- not again at every later state update while it stays WS_MINIMIZE. A taskbar click
+@@ -4155,6 +4261,15 @@
+         }
+     }
+ 
++    if (neutron_mr_keep_back(surface))   /* NEUTRON max-request: requested stays, the next configure or sync posts */
++    {
++        ERR("neutron-max-request: hwnd=%p configure serial=%u state=%#x is older than our request for %#x of %#x: "
++            "kept back\n", hwnd, surface->requested.serial, surface->requested.state,
++            surface->neutron_mr_want & surface->neutron_mr_open, surface->neutron_mr_open);
++        surface->neutron_mr_held = TRUE;
++        wayland_win_data_release(data);
++        return;
++    }
+     surface->processing = surface->requested;
+     memset(&surface->requested, 0, sizeof(surface->requested));
+     rb_act = surface->processing.activated;   /* NEUTRON place-readback / topmost-parent */
