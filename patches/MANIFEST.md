@@ -3438,6 +3438,14 @@ Nested KWin, no card: two-process test, 11 places on the screen, wrong with this
 **Does not bring up WebView2 without Vulkan**: that needs CreateSwapChainForComposition in Wine's own dxgi. Not covered: UpdateLayeredWindow windows. Not tested: a graphics card, GNOME, sway, a commercial panel.
 Tests build/tests/foreign-gdi. Kill switch NEUTRON_FOREIGN_GDI=0. Files: win32u/{dce.c,gdiobj.c,sysparams.c,win32u_private.h}, winewayland.drv/dllmain.c, include/{ntuser.h,wine/gdi_driver.h}.
 Modules: win32u.so, winewayland.so, winewayland.drv, winex11.so, x86_64 and i386.
+### `...d39-rbout.mypatch` (2026-12-27) — winewayland: Win32 gets the right monitor for a window that lies across two (readback-output) — lab mon2 — on top of 277, not built into a release yet
+GNOME and other desktops that are not KDE: a window across both monitors was one monitor's width too far right for Win32, the mouse beside the picture; the second monitor's maximize area was stored wrong, after which a
+maximize there passed for a tile and SW_RESTORE did nothing. The popup probe's answer names no monitor and the entered outputs are a frame old; now the window is asked at the part on the other monitor too. Areas are stored in a new file (.neutron-popup-area-2).
+Nested Mutter 51, no card: across both monitors right in 8 of 8 (277 0 of 3), maximize and SW_RESTORE right in 6 of 6 (277 0 of 6). Tiles, full screen, notepad, one monitor: as with 277. KWin does not use this path.
+Not tested: a graphics card, different scales on GNOME, sway, Hyprland. Test build/tests/two-monitor-place. Kill switch NEUTRON_READBACK_OUTPUT=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
+### `...d41-rfram.mypatch` (2026-12-27) — winewayland: a window larger than its monitor gets its own frame back after an un-maximize (restore-frame) — lab mon2 — on top of 277, not built into a release yet
+The crop was asked for while the window still counted as maximized and became the frame of the restored window: 2000x1100 was 1992x1068 or 1920x1080 for the compositor until its next paint. It is asked for again after the ack.
+Nested Mutter 15 of 15, switch off wrong in 2 of 2; KWin as with 277. Not tested: a graphics card. Kill switch NEUTRON_RESTORE_FRAME=0. Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
 
 ### `...d42-fgdre.mypatch` (2026-12-27) — win32u: a DC held on a window of another process draws again after the window was hidden and shown (foreign-gdi) — lab chk277 — on top of d35, not built into a release yet
 A process that keeps one DC of another process's window drew into nothing for good after the owner hid and showed the window. update_dc now looks for the surface again, at most once in 100 ms for each DC and only while the program draws.
