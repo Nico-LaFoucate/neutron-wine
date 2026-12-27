@@ -3385,3 +3385,15 @@ Windows the dark mode never changes GetSysColor. HKCU\Software\Wine\AppDefaults\
 Unstyled select lists and date pickers in WebView2 turn from dark to white, as on Windows. Adobe's panels (CEPHtmlEngine.exe) are left out: they would change visibly too (inferred).
 Lab: black in 3 runs on GNOME 51 and 1 on KWin at 200 % / pale on 275 and with the switch off. Not tested: real applications.
 Kill switch NEUTRON_APP_SYSTEM_COLORS=0. Files: win32u/sysparams.c. Modules: win32u.so, x86_64 and i386.
+
+### `...d31-hostp.mypatch` (2026-12-26) — winewayland: a popup of a page engine that has no owner, or a sizing frame, is still a popup of the program's window (hosted-popup) — lab wvdrop — for the runtime after 276 e9bb3e3
+In a CEP panel (Chrome 99 windows of another process in the program's window) every dropdown closed as it opened, the tooltip never appeared and Escape did not close the context menu.
+d27 asks for an owner in another process and for no sizing frame; the engine's list and tooltip have no owner, its menu a hidden one of its own, and the list has WS_THICKFRAME.
+The popup now belongs to the top-level window its thread works in: the root of its owner if that is embedded, else of the thread's capture, focus or active window. Only when that is a
+visible window of ANOTHER process it is a foreign popup, and only then a captionless WS_EX_NOACTIVATE popup with a sizing frame is not managed. A program's own panels never match.
+Nested KWin, no card, Premiere 2027 with a test panel: 276 wrong in 2 runs, this right in 3, switch off wrong. Tests build/tests/hosted-popup: 276 9 of 12 wrong / 0, 2 runs each; 32-bit 0.
+WebView2 popups 33/33, reader 47/47, 80 lists, foreign-popup 39/39, twice each.
+Not covered: the tooltip is an empty dark box (painted with GDI by another process, which reaches no Wayland surface); on GNOME popups stay in the middle of the screen
+(stand-in 11 of 12 wrong / 3, the place; Premiere's panel the same as before).
+Not tested: a graphics card, a commercial panel. Needs d27. Applies before or after d32. Kill switch NEUTRON_HOSTED_POPUP=0.
+Files: winewayland.drv/window.c. Modules: winewayland.so, x86_64 and i386.
