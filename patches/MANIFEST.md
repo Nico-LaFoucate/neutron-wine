@@ -3430,3 +3430,11 @@ Not tested: a graphics card. Kill switch NEUTRON_CROP_DEST=0. Files: winewayland
 KWin's or GNOME's own full screen on a normal window and out again left it at the monitor's size, and notepad saved that. The normal placement is now kept and given back as for maximize and tiles.
 A program's own full screen, and a window the program sized meanwhile, are left alone. KWin 100 % 6 of 6, 175 % 6 of 6, GNOME 3 of 3, notepad 2 of 2; 276: 0 in each. A size saved wrongly before stays until the user changes it.
 Not tested: a graphics card, the real shortcut key. Kill switch NEUTRON_FULL_RESTORE=0. Files: winewayland.drv/{window.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
+### `...d35-fogdi.mypatch` (2026-12-27) — win32u, winewayland: what a process draws with GDI into a window of another process appears (foreign-gdi) — lab xgdi — on top of 276 + d31..d33, not built into a release yet
+On Wayland such drawing "succeeded" and nothing was to be seen: the window's picture is memory of the process that owns it. Seen as an empty dark box in place of tooltips in CEP panels.
+The owner now moves that memory into a section the first time another process asks, and both draw into the same pixels; the thread that shows composition frames does the owner's part, not the window thread.
+Windows nobody else draws into are as before. winex11 does not use it. **struct window_surface has a new member: win32u, winewayland.drv and winex11.drv must come from ONE build.**
+Nested KWin, no card: two-process test, 11 places on the screen, wrong with this 0 in 16 runs (64 and 32 bit, all four pairs) / 276 7 in 3; Premiere 2027's test panel: tooltip with text in 6 runs / empty in 3 of 276.
+**Does not bring up WebView2 without Vulkan**: that needs CreateSwapChainForComposition in Wine's own dxgi. Not covered: UpdateLayeredWindow windows. Not tested: a graphics card, GNOME, sway, a commercial panel.
+Tests build/tests/foreign-gdi. Kill switch NEUTRON_FOREIGN_GDI=0. Files: win32u/{dce.c,gdiobj.c,sysparams.c,win32u_private.h}, winewayland.drv/dllmain.c, include/{ntuser.h,wine/gdi_driver.h}.
+Modules: win32u.so, winewayland.so, winewayland.drv, winex11.so, x86_64 and i386.
