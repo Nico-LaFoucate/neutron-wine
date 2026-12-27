@@ -3414,3 +3414,10 @@ Kill switch NEUTRON_MAX_REQUEST=0. Files: winewayland.drv/{window.c,wayland_surf
 ### `...d38-unlnk.mypatch` (2026-12-27) — server: FindWindowEx from a window that is being created or destroyed no longer stops the whole prefix (unlinked-sibling) — for the runtime after 276
 wineserver looped for ever at 100 % of one core; only kill -9 ended it. A window that is not linked yet (or any more) now has no next sibling. In upstream Wine too.
 276 hangs in 4 of 4 runs, this right in 2 of 2, no screen, no card. Tests build/tests/unlinked-sibling. Files: server/window.c. Module: wineserver.
+### `...d34-whlwn.mypatch` (2026-12-27) — win32u, winewayland: a window larger than the desktop is drawn in full, not stretched from the part on the desktop (whole-window-surface) — lab psbar — on top of 276 + d31..d33, not built into a release yet
+Photoshop 2026, un-maximized to a window larger than the monitor: a second scroll bar stayed beside the real one. win32u cuts the surface of a window that is wider or higher than the
+virtual screen to the part on the screen; winewayland showed that part over the whole window, so all GDI content was stretched (2.8 % / 5.7 % in the lab) beside a GPU canvas that was right.
+Any program with a window wider or higher than the desktop is concerned; smaller windows were never cut. Windows gives a window a surface of its full size; so does winewayland now, up to 16384 pixels a side (over that: as before).
+Nested KWin, no card: 100 pixel grid 102.4 / 104.8 in 276 and with the switch off, 100 with this, at 100 % and 175 %. Photoshop with its GPU canvas on software Vulkan, 3 sessions each: one bar / two.
+user32 win tests: same failures as 276. Tests build/tests/whole-window-surface. Not tested: a graphics card, two monitors, GNOME. Kill switch NEUTRON_WHOLE_WINDOW_SURFACE=0.
+Files: include/wine/gdi_driver.h, win32u/window.c, winewayland.drv/waylanddrv_main.c. Modules: win32u.so, winewayland.so (one build, with winex11.so), x86_64 and i386.
