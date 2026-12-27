@@ -706,6 +706,7 @@ static int pick_gpu(const struct vkenc_instance *vk, vkenc_codec codec, const st
 
         vk->vkGetPhysicalDeviceProperties2(devices[i], &props);
         if (props.properties.vendorID != 0x1002 && !any) continue;
+        if (!vkenc_gpu_wanted(props.properties.vendorID, props.properties.deviceID)) continue;
         problem = check_gpu(vk, devices[i], codec, profile, &gpu);
         TRACE("device %u: %s (%04x:%04x), result %d", i, props.properties.deviceName,
               props.properties.vendorID, props.properties.deviceID, problem);

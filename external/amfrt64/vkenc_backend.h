@@ -72,6 +72,11 @@ void vaenc_destroy(struct vaenc *enc);
  * rbsp_slice_trailing_bits so that a parser can read it. Needs no GPU. Returns 0 or negative. */
 int  vaenc_dump_packed_headers(const vkenc_params *params, unsigned int frames, const char *path);
 
+/* NEUTRON_AMF_GPU=vendor:device (hexadecimal PCI ids as lspci -nn shows them, for example 1002:15bf) limits
+ * encoding to that GPU, for a machine with two AMD GPUs of which one cannot encode (Neutron#91). True when
+ * the variable is unset, not of that form, or names this GPU. */
+int  vkenc_gpu_wanted(uint32_t vendor_id, uint32_t device_id);
+
 /* For amfrt64's status file: the backend vkenc_query_caps picked for the codec, "vulkan", "vaapi" or
  * "none". Probes (and caches) like vkenc_query_caps. */
 const char *vkenc_backend_name(vkenc_codec codec);

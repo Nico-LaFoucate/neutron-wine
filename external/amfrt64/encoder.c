@@ -57,6 +57,16 @@ static enum backend forced_backend(void)
     return BACKEND_NONE;
 }
 
+int vkenc_gpu_wanted(uint32_t vendor_id, uint32_t device_id)
+{
+    const char *env = getenv("NEUTRON_AMF_GPU");
+    unsigned int vendor, device;
+    char rest;
+
+    if (!env || sscanf(env, "%x:%x%c", &vendor, &device, &rest) != 2) return 1;
+    return vendor == vendor_id && device == device_id;
+}
+
 /* ---- capabilities --------------------------------------------------------------------------- */
 
 struct choice
