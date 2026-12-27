@@ -3417,7 +3417,16 @@ wineserver looped for ever at 100 % of one core; only kill -9 ended it. A window
 ### `...d34-whlwn.mypatch` (2026-12-27) — win32u, winewayland: a window larger than the desktop is drawn in full, not stretched from the part on the desktop (whole-window-surface) — lab psbar — on top of 276 + d31..d33, not built into a release yet
 Photoshop 2026, un-maximized to a window larger than the monitor: a second scroll bar stayed beside the real one. win32u cuts the surface of a window that is wider or higher than the
 virtual screen to the part on the screen; winewayland showed that part over the whole window, so all GDI content was stretched (2.8 % / 5.7 % in the lab) beside a GPU canvas that was right.
-Any program with a window wider or higher than the desktop is concerned; smaller windows were never cut. Windows gives a window a surface of its full size; so does winewayland now, up to 16384 pixels a side (over that: as before).
+Any program with a window wider or higher than the desktop is concerned; smaller windows were never cut. Windows gives a window a surface of its full size; so does winewayland now, within bounds (else as before): 16384 pixels a side,
+8192 x 8192 pixels in all, and not for a window wholly off the desktop (without the bounds a 16000x16000 helper window there took 3.9 GB and a second to create).
 Nested KWin, no card: 100 pixel grid 102.4 / 104.8 in 276 and with the switch off, 100 with this, at 100 % and 175 %. Photoshop with its GPU canvas on software Vulkan, 3 sessions each: one bar / two.
-user32 win tests: same failures as 276. Tests build/tests/whole-window-surface. Not tested: a graphics card, two monitors, GNOME. Kill switch NEUTRON_WHOLE_WINDOW_SURFACE=0.
+user32 win tests: same failures as 276. Tests build/tests/whole-window-surface. Two monitors (KWin 100/100, 100/175 %, GNOME 100 %), layered/shaped/popup windows, 32-bit: right; winex11 unchanged. Not tested: a graphics card. Kill switch NEUTRON_WHOLE_WINDOW_SURFACE=0.
 Files: include/wine/gdi_driver.h, win32u/window.c, winewayland.drv/waylanddrv_main.c. Modules: win32u.so, winewayland.so (one build, with winex11.so), x86_64 and i386.
+### `...d36-cropd.mypatch` (2026-12-27) — winewayland: a large window is not squeezed after an un-maximize (crop-dest) — lab d34chk — on top of 276 + d34, not built into a release yet
+A 2600x900 or 4200x1100 window un-maximized on a smaller monitor was shown 79 or 49 pixels wide for 100 until its next paint, the mouse beside the picture: the viewport destination was still limited
+to the maximized buffer while the source was already the new one's. In 276 for windows up to the desktop's size, with d34 for larger ones too. KWin at 100 % and 175 % 3 of 3 right (before 0 of 3), GNOME 2 of 2 (0 of 2).
+Not tested: a graphics card. Kill switch NEUTRON_CROP_DEST=0. Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
+### `...d37-fullr.mypatch` (2026-12-27) — winewayland: a window the compositor put into full screen gets its old size back (full-restore) — lab d34chk — on top of 276, not built into a release yet
+KWin's or GNOME's own full screen on a normal window and out again left it at the monitor's size, and notepad saved that. The normal placement is now kept and given back as for maximize and tiles.
+A program's own full screen, and a window the program sized meanwhile, are left alone. KWin 100 % 6 of 6, 175 % 6 of 6, GNOME 3 of 3, notepad 2 of 2; 276: 0 in each. A size saved wrongly before stays until the user changes it.
+Not tested: a graphics card, the real shortcut key. Kill switch NEUTRON_FULL_RESTORE=0. Files: winewayland.drv/{window.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
