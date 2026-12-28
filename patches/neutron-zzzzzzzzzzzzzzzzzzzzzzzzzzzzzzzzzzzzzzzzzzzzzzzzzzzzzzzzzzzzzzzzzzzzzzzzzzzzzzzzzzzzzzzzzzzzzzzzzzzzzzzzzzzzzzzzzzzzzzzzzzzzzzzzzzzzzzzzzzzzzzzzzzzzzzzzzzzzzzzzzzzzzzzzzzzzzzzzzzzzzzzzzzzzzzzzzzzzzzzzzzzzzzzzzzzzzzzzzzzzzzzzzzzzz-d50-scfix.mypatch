@@ -1,0 +1,314 @@
+winewayland, win32u: the first window after a scale change, slow maximized programs and quick scale changes (repairs d43 and d45)
+
+Three faults found in the built 11.10-278.
+1. Nothing running, the scale or the primary monitor changed, then a program that asks for the desktop window before its first window (GetDC(0),
+GetDesktopWindow): the first window was shown at the old scale or on the wrong monitor until its next paint. d43 posted its check of the monitor list
+to the desktop window, and the program that started the desktop process waits only until that process is idle: explorer's clipboard thread waits for
+its first message earlier than the desktop's thread, so the program went on before the list was built. The check now runs at once when the desktop
+window is set, before the desktop process has a thread that could be idle.
+2. A maximized program that needs long for its layout ended at its size times the old scale (3840x2128 as 6720x3724, at 0,32). Three steps: the configure
+is turned into pixels with the scale before the change; neutron_max_workarea_rect compared that size with the work area it had just asked for, found no
+match and used its top-inset model, 32 px beside the area; from there the window had no maxfollow record, and d45's repair gave up without a word. Also
+that repair read the last ACKED configure, still the one before. Now the size is worked out with the monitor's present dpi, the repair reads the configure
+that is being worked on, works without a record, and runs again after a configure that comes later than the message.
+3. Many changes a second: windows ended at twice their size. The messages carried a pair of dpi values that no longer fitted when they arrived, and a move
+between monitors in between scaled from the monitor's new dpi. win32u now remembers for each visible window the dpi it was told last (or was shown at),
+and scales from that; nothing is sent when it is the present one.
+
+How tested (278 = without this patch): nested KWin, wineserver alive, scale changed, GetDC(0) first: 12 of 12 right (278: 0 of 12), GetDesktopWindow() 6 of
+6, primary monitor switched 12 of 12 (0 of 12). Slow maximized system-dpi-aware program on the monitor with the panel, 100, 175 and 125 %, configure not
+acked: 8 of 8 (278: 1 of 11); per-monitor-aware beside it 12 of 12 (8 of 12). GNOME, 20 changes without a pause: 25 of 26 (17 of 20), slow painter 13 of 13
+(7 of 13). Drags to the other monitor and back, live changes, starts after a change, user32 win tests (64 and 32 bit): as with 278.
+Known limit: a program that applies the suggested size while its middle lands on the other monitor can still end with that size (1 of 26 on GNOME, cause
+inferred: the order of pm-move-dpi, not changed here).
+Not tested: a graphics card, a real desk, Premiere itself. Kill switches as before: NEUTRON_MONITOR_LIST_CHECK=0 (1), NEUTRON_LIVE_SCALE=0 (3 and the size
+and repair in 2).
+
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -88,6 +88,7 @@
+     UINT               dwm_corner;    /* NEUTRON dwm-round: DWMWA_WINDOW_CORNER_PREFERENCE (0 = DWMWCP_DEFAULT) */
+     UINT               dwm_hot;       /* NEUTRON dwm-caption: button under the pointer (HT code) */
+     UINT               dwm_down;      /* NEUTRON dwm-caption: button being pressed (HT code) */
++    UINT               told_dpi;      /* NEUTRON live-scale: monitor dpi the visible top-level has its layout for (0 = unset) */
+     HWND               active_prev;   /* NEUTRON activate-prev: the window its queue had active before this one */
+     struct opengl_drawable *current_drawable; /* current GL client surface for this window */
+     struct opengl_drawable *unused_drawable; /* unused GL client surface for this window */
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -3260,6 +3260,29 @@
+     return v;
+ }
+ 
++/* NEUTRON live-scale: the monitor dpi a visible top-level was told last with WM_DPICHANGED, or was shown at; returns the
++ * one before (0: none). The monitor list can change (the user sets a scale) before the window's thread gets to hear of it,
++ * and a move or a second change that comes in between must not scale from a dpi the window never had: 20 quick changes on
++ * GNOME left windows at twice and four times their size. "The current DPI for a window always equals the last DPI sent by
++ * WM_DPICHANGED". Off with the rest of live-scale: NEUTRON_LIVE_SCALE=0. */
++static UINT neutron_told_dpi( HWND hwnd, UINT dpi, BOOL only_unset )
++{
++    static int on = -1;
++    UINT old = 0;
++    WND *win;
++
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_LIVE_SCALE" );
++        on = !e || e[0] != '0';
++    }
++    if (!on || !(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return 0;
++    old = win->told_dpi;
++    if (!only_unset || !old) win->told_dpi = dpi;
++    release_win_ptr( win );
++    return old;
++}
++
+ /* NEUTRON dpichg-skip-unplaced; kill switch NEUTRON_DPICHG_SKIP_UNPLACED=0 (see apply_window_pos). */
+ static BOOL neutron_dpichg_skip_unplaced(void)
+ {
+@@ -3296,8 +3319,11 @@
+     int w = pending.right - pending.left, h = pending.bottom - pending.top;
+     UINT context = get_window_dpi_awareness_context( hwnd );
+     BOOL maximized = get_window_long( hwnd, GWL_STYLE ) & WS_MAXIMIZE;
++    UINT told;
+ 
+-    if (!neutron_dpi_34() || !old_raw || !raw || old_raw == raw) return;
++    if (!neutron_dpi_34() || !old_raw || !raw) return;
++    if ((told = neutron_told_dpi( hwnd, raw, FALSE ))) old_raw = told;   /* NEUTRON live-scale */
++    if (old_raw == raw) return;
+     get_window_rect_rel( hwnd, COORDS_PARENT, &old_rect, get_thread_dpi() );
+     if (neutron_dpichg_skip_unplaced() && IsRectEmpty( &old_rect )) return; /* first placement, not a move (dpichg-skip-unplaced) */
+ 
+@@ -3333,6 +3359,8 @@
+     UINT context = get_window_dpi_awareness_context( hwnd );
+     RECT rect;
+ 
++    get_win_monitor_dpi( hwnd, &raw );   /* the message may be older than the last change */
++
+     if (!NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( context ) || is_iconic( hwnd )) return FALSE;
+     context = NtUserSetThreadDpiAwarenessContext( context );
+     if (get_window_rect( hwnd, &rect, get_thread_dpi() )) pm_move_dpi_changed( hwnd, rect, old_raw, raw, 0 );
+@@ -4010,6 +4038,14 @@
+          * by its first SetWindowPos, as Lightroom Classic creates its dialogs) has not been on any monitor, so
+          * its first placement is not a move between monitors. Announcing 168->96 for it made Lightroom shrink
+          * its Export dialog to the suggested 57% and back. Kill switch NEUTRON_DPICHG_SKIP_UNPLACED=0. */
++        /* NEUTRON live-scale: from the dpi the window was told last, not from what the monitor list says by now */
++        if (!is_child && raw_dpi && !pm_move_dpi_active( hwnd ))
++        {
++            UINT told;
++            if (!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE)) neutron_told_dpi( hwnd, 0, FALSE );
++            else if ((told = neutron_told_dpi( hwnd, raw_dpi, old_raw_dpi == raw_dpi )) && old_raw_dpi != raw_dpi)
++                old_raw_dpi = told;
++        }
+         if (neutron_dpi_34() && !is_child && raw_dpi && old_raw_dpi && raw_dpi != old_raw_dpi &&
+             !pm_move_dpi_active( hwnd ) && /* NEUTRON pm-move-dpi: already sent before the move, see pm_move_dpi_changed */
+             !(neutron_dpichg_skip_unplaced() && IsRectEmpty( &old_rects.window )) &&
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -1094,10 +1094,12 @@
+  * session. On Windows the monitor list always is the current one.
+  * So whoever builds the list writes down, next to it, which outputs it was built from (volatile, it goes away with the
+  * list), and every new desktop process compares that with the outputs the compositor just described; only when they differ
+- * the list is built anew, by the message an output change posts. The comparison is posted to the desktop window when that
+- * window is set (WAYLAND_SetDesktopWindow) and so runs in the desktop's message loop, before the process that started the
+- * desktop process stops waiting for it. Asking for the desktop window earlier, from DllMain or the event thread, waits
+- * for itself.
++ * the list is built anew, through the message an output change sends. The comparison is made at once when the desktop
++ * window is set (WAYLAND_SetDesktopWindow), in its thread. It must not be posted: the process that started the desktop
++ * process waits for its input idle, and that comes from the first of ITS threads that waits for a message, explorer's
++ * clipboard thread, a few ms before the desktop's own message loop. A program that asked for the desktop window early
++ * (GetDC(0)) then showed its first window with the old list (MEASURED: 4 of 4 wrong). Asking for the desktop window
++ * earlier, from DllMain or the event thread, waits for itself.
+  * Not covered: a panel that moved or changed its size in that time (the work area is not compared, the next change of an
+  * output or a panel corrects it). Kill switch NEUTRON_MONITOR_LIST_CHECK=0. */
+ static const char neutron_ml_value[] = "*monitor list built from";   /* no output is called that */
+@@ -1185,12 +1187,15 @@
+ void WAYLAND_SetDesktopWindow(HWND hwnd)
+ {
+     static LONG posted;
+-    DWORD pid = 0;
++    DWORD pid = 0, tid;
+ 
+     if (!process_wayland.initialized || !neutron_monitor_list_check_on()) return;
+-    NtUserGetWindowThread(hwnd, &pid);
++    tid = NtUserGetWindowThread(hwnd, &pid);
+     if (pid != GetCurrentProcessId() || InterlockedExchange(&posted, 1)) return;
+-    NtUserPostMessage(hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, NEUTRON_CHECK_MONITOR_LIST);
++    if (tid == GetCurrentThreadId())
++        WAYLAND_WindowMessage(hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, NEUTRON_CHECK_MONITOR_LIST);
++    else
++        NtUserPostMessage(hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, NEUTRON_CHECK_MONITOR_LIST);
+ }
+ 
+ /***********************************************************************
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -558,6 +558,8 @@
+     DWORD neutron_fs_tick;
+     HMONITOR neutron_fs_left;
+     int neutron_fs_tries;
++    /* NEUTRON live-scale: a maximized window waits for the work area of its monitor's new scale (panel still old) */
++    BOOL neutron_ls_wait;
+     DWORD neutron_app_move_time;        /* NEUTRON app-move: tick of the last app move handled (rate limit) */
+     DWORD neutron_app_move_n;           /* NEUTRON app-move: app moves handled in the last 10 s */
+     /* NEUTRON owned-sendback (wayland_surface.c): an owned toplevel's place as the compositor last showed it while
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -3860,6 +3860,7 @@
+         surface->neutron_mf_mon = mon;
+         surface->neutron_mf_work = work;
+         SetRect(&surface->neutron_mf_over, l, t, r, b);
++        surface->neutron_ls_wait = FALSE;
+     }
+     wayland_win_data_release(data);
+ }
+@@ -3870,7 +3871,7 @@
+ {
+     struct wayland_win_data *data;
+     RECT mon, work, mon0 = {0}, work0 = {0}, over = {0};
+-    BOOL valid = FALSE;
++    BOOL valid = FALSE, wait = FALSE;
+ 
+     if (!neutron_maxfollow_on() || !neutron_maxfollow_monitor(win, &mon, &work)) return FALSE;
+     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+@@ -3888,9 +3889,11 @@
+         mon0 = surface->neutron_mf_mon;
+         work0 = surface->neutron_mf_work;
+         over = surface->neutron_mf_over;
++        wait = surface->neutron_ls_wait;
+     }
+     wayland_win_data_release(data);
+-    if (!valid || !EqualRect(&mon, &mon0) || EqualRect(&work, &work0)) return FALSE;
++    /* NEUTRON live-scale: back at the first scale the work area is the recorded one again, but the window is not in it */
++    if (!valid || !EqualRect(&mon, &mon0) || (EqualRect(&work, &work0) && !wait)) return FALSE;
+     if (!neutron_maxfollow_size_is(&work, cfg_w, cfg_h))
+     {
+         if (neutron_wl_diag())
+@@ -4006,6 +4009,21 @@
+  * untouched. Only the window's own monitor (another monitor is wayland_window_follow_output's case) and only a
+  * configure that is that output's maximized area (the workarea-guard test). TRUE with *out set if it re-placed it.
+  */
++static BOOL neutron_live_scale_on(void);
++static void neutron_live_scale_maximized(HWND hwnd, UINT dpi);
++
++/* NEUTRON live-scale: the size a configure has on the window's monitor with the dpi the monitor list says NOW; the
++ * window's own scale may still be the old one while a scale change is under way */
++static UINT neutron_live_configure_size(HMONITOR mon, int cfg_w, int cfg_h, INT *w, INT *h)
++{
++    UINT x = 0, y = 0;
++
++    if (!neutron_live_scale_on() || !mon || !NtUserGetDpiForMonitor(mon, 0, &x, &y) || !x) return 0;
++    *w = (cfg_w * (int)x + 48) / 96;
++    *h = (cfg_h * (int)x + 48) / 96;
++    return x;
++}
++
+ static BOOL neutron_max_workarea_rect(HWND hwnd, uint32_t id, int cfg_w, int cfg_h, double pref_scale,
+                                       const RECT *win, INT win_w, INT win_h, RECT *out)
+ {
+@@ -4067,6 +4085,9 @@
+ 
+     sent = wayland_report_output_maximized_h_sync(id, cfg_h);
+     if (sent) NtUserGetMonitorInfo(mon, &mi);
++    /* NEUTRON live-scale: win_w x win_h was made with the scale before the change; no match below then, and the window got
++     * the old scale's size beside the work area (MEASURED: 3840x2128 as 6720x3724 at 0,32) */
++    if (sent) neutron_live_configure_size(mon, cfg_w, cfg_h, &win_w, &win_h);
+     /* NEUTRON maxfollow: the re-read work area has the configure's size -> it is the real one (KWin's, any edge) */
+     if (sent && neutron_maxfollow_on() && neutron_maxfollow_size_is(&mi.rcWork, win_w, win_h))
+         measured = mi.rcWork;
+@@ -5025,7 +5046,16 @@
+     /* NEUTRON maxfollow: what this maximized configure left the window as */
+     if ((state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) && !(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+         !reposition_max && window_width > 0 && window_height > 0)
++    {
++        INT now_w = window_width, now_h = window_height;
++        UINT dpi, context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++
++        dpi = neutron_live_configure_size(NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), width, height, &now_w, &now_h);
++        NtUserSetThreadDpiAwarenessContext(context);
+         neutron_maxfollow_record(hwnd);
++        /* NEUTRON live-scale: this configure came after the list's message but was still read with the old scale */
++        if (dpi && (abs(now_w - window_width) > 2 || abs(now_h - window_height) > 2)) neutron_live_scale_maximized(hwnd, dpi);
++    }
+ 
+     /* NEUTRON (Neutron#20): a maximize or fullscreen is placed for win32u's idea of the window's monitor;
+      * check it against the output the compositor actually shows the window on. */
+@@ -8373,30 +8403,58 @@
+ 
+     if (!neutron_maxfollow_on() || !(data = wayland_win_data_get(hwnd))) return;
+     win = data->rects.window;
+-    if (data->wayland_surface && data->wayland_surface->neutron_mf_valid &&
+-        (data->wayland_surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+-        !(data->wayland_surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++    if (data->wayland_surface)
+     {
+         struct wayland_surface *surface = data->wayland_surface;
+-        surface->neutron_mf_cfg_w = w = (surface->current.width * (int)dpi + 48) / 96;
+-        surface->neutron_mf_cfg_h = h = (surface->current.height * (int)dpi + 48) / 96;
+-        over = surface->neutron_mf_over;
+-        ok = TRUE;
++        /* applied to the window but not painted and acked yet: a program that needs seconds for its layout */
++        const struct wayland_surface_config *cfg = surface->processing.serial ? &surface->processing : &surface->current;
++
++        if ((cfg->state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) && !(cfg->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++        {
++            surface->neutron_mf_cfg_w = w = (cfg->width * (int)dpi + 48) / 96;
++            surface->neutron_mf_cfg_h = h = (cfg->height * (int)dpi + 48) / 96;
++            over = surface->neutron_mf_over;
++            /* a window put beside the work area has no usable record: the frame that survived on the left, else none */
++            if (!surface->neutron_mf_valid)
++            {
++                INT frame = over.left >= 0 && over.left <= 64 ? over.left : 0;
++                SetRect(&over, frame, frame, frame, frame);
++            }
++            ok = TRUE;
++        }
+     }
+     wayland_win_data_release(data);
+-    if (!ok || !neutron_maxfollow_monitor(&win, &mon, &work) || !neutron_maxfollow_size_is(&work, w, h)) return;
++    if (!ok || !neutron_maxfollow_monitor(&win, &mon, &work)) return;
++    if (!neutron_maxfollow_size_is(&work, w, h))
++    {
++        ERR("neutron-live-scale: hwnd=%p maximized %s, configure %dx%d at %u dpi, work area still %s: waiting\n", hwnd,
++            wine_dbgstr_rect(&win), w, h, dpi, wine_dbgstr_rect(&work));
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            if (data->wayland_surface) data->wayland_surface->neutron_ls_wait = TRUE;
++            wayland_win_data_release(data);
++        }
++        return;
++    }
+     SetRect(&placed, work.left - over.left, work.top - over.top, work.right + over.right, work.bottom + over.bottom);
+-    if (EqualRect(&placed, &win)) return;
++    if (EqualRect(&placed, &win))
++    {
++        neutron_maxfollow_record(hwnd);
++        return;
++    }
+     ERR("neutron-live-scale: hwnd=%p maximized %s -> %s at %u dpi\n", hwnd, wine_dbgstr_rect(&win),
+         wine_dbgstr_rect(&placed), dpi);
+     neutron_driver_setpos(hwnd, placed, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+     neutron_maxfollow_record(hwnd);
+ }
+ 
+-/* the window's thread */
++/* the window's thread. The message may be old (several changes one after the other, a busy program): what counts is the
++ * monitor's dpi NOW, and win32u compares it with the dpi the window was told last; old_dpi is for a window never told. */
+ static void neutron_live_scale(HWND hwnd, UINT old_dpi, UINT dpi)
+ {
++    struct neutron_live_scale now;
+     struct wayland_win_data *data;
++    UINT context;
+     BOOL toplevel;
+     RECT before;
+ 
+@@ -8405,6 +8463,9 @@
+     before = data->rects.window;
+     wayland_win_data_release(data);
+     if (!toplevel) return;
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    if (neutron_live_scale_get(hwnd, &now)) dpi = now.dpi;
++    NtUserSetThreadDpiAwarenessContext(context);
+     if ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_MAXIMIZE | WS_MINIMIZE)) == WS_MAXIMIZE)
+         neutron_live_scale_maximized(hwnd, dpi);
+     if (neutron_follow_atomic_on()) neutron_follow_hold_set(hwnd, TRUE);   /* no commit at the old size, new scale */
