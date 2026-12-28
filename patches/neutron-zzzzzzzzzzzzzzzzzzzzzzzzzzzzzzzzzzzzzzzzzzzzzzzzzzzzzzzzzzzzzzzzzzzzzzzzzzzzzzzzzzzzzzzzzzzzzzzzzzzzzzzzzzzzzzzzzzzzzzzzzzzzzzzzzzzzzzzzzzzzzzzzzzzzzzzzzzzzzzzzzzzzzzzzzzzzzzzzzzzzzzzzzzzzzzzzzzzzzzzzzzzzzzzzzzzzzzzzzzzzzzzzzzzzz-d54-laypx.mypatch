@@ -1,0 +1,140 @@
+win32u: windows with per-pixel alpha or a window region keep them when their monitor's scale changes
+
+A window drawn with UpdateLayeredWindow (a shadow, a drag picture, a tooltip) of a program that is not per-monitor-aware came out with its transparent
+parts opaque black after a live change of the monitor's scale, and stayed so at 100 % again. The hole of a window region came out gray at 175 -> 125 %.
+Both show only since d53 (scale-state), which gives these windows the right surface for the new scale; before, they kept a wrong one.
+
+1. Another scale gives the window another surface (a scaled one, or the driver's own again). Its pixels were copied, but not the mark that they carry
+alpha: get_window_surface() judged by the surface it had just replaced, and only UpdateLayeredWindow itself sets the mark. The program is told nothing
+and does not call it again. The new surface now gets the picture and the mark (with the constant alpha) before the window gets it, so it is not shown
+without them in between. The same holds for such a window that is moved to a monitor of another scale.
+2. A scaled surface that stays and gets a new target (175 -> 125 %) handed the window's shape on only when the shape itself changed: the new target had
+none. It is handed on with the first flush to a new target.
+
+How it was found: with the two other suspects taken out of d53 (the whole window as valid rect; showing all of the surface) the hole was black all the same.
+How tested (278 = with d53, without this patch). Nested KWin, software rendering, a small program with ten windows that paint once, owned and un-owned: per-pixel
+alpha with a hole and a half-transparent band, constant alpha, color key, window region, plain; each checked in three places against the start.
+First monitor, 100 -> 175 -> 125 -> 100 %: right 40 of 40 (278: 32 of 40), system-aware and unaware, 64 and 32 bit, started at 100 and at 175 %, no window painted
+again. With a frame change after each step: 159 of 160 in four runs (one un-owned window not seen once, not again in three more runs; 278: 32 of 40 in each).
+As with d53: system-aware window on either monitor (size, picture, mouse), owned popup and caption, user32 win tests 64 and 32 bit (the same places fail).
+Not cured (d53's, the same without this patch): on a second monitor whose scale becomes higher than the program's own, small owned windows can stay behind
+when their owner is placed anew, because their new place would count as the first monitor's.
+A move between monitors of 175 and 100 % and back: the per-pixel windows see-through (278: opaque).
+Not tested: a graphics card, a real desk, Premiere.
+Kill switch: NEUTRON_SCALE_LAYERED=0 (both). Needs d53. Files: win32u/{dce,window}.c, win32u_private.h.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -159,8 +159,22 @@
+     UINT dpi_from;
+     UINT dpi_to;
+     UINT neutron_logged;  /* NEUTRON scaled-alpha diag: last path reported (NEUTRON_WL_DIAG=1) */
++    BOOL neutron_new_target; /* NEUTRON scale-layered: the target has not been given the window's shape yet */
+ };
+ 
++/* NEUTRON scale-layered: kill switch NEUTRON_SCALE_LAYERED=0 (see neutron_scale_layered_carry and scaled_surface_flush). */
++static BOOL neutron_scale_layered(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_SCALE_LAYERED" );
++        on = !e || e[0] != '0';
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_SCALE_LAYERED = 0 (environment)\n" );
++    }
++    return on;
++}
++
+ static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
+ {
+     return CONTAINING_RECORD( window_surface, struct scaled_surface, header );
+@@ -454,6 +468,15 @@
+     add_bounds_rect( &surface->target_surface->bounds, &dst );
+     window_surface_unlock( surface->target_surface );
+ 
++    /* NEUTRON scale-layered: the target was replaced (another monitor scale) while this wrapper, and its shape, stayed:
++     * the shape did not change here, but the new target has none (MEASURED: the hole of a window region came out in the
++     * color of the empty surface at 175 -> 125 %) */
++    if (surface->neutron_new_target)
++    {
++        surface->neutron_new_target = FALSE;
++        shape_changed = TRUE;
++    }
++
+     if (shape_changed)
+     {
+         HRGN hrgn = map_dpi_region( window_surface->shape_region, surface->dpi_from, surface->dpi_to );
+@@ -601,6 +624,7 @@
+         struct scaled_surface *surface = get_scaled_surface( previous );
+         BOOL changed = surface->target_surface != driver_surface || surface->dpi_to != monitor_dpi;
+         scaled_surface_set_target( surface, driver_surface, monitor_dpi );
++        if (changed && neutron_scale_layered()) surface->neutron_new_target = TRUE;
+         window_surface_release( driver_surface );
+         /* NEUTRON scale-state: the new target has none of the window's picture, and nobody paints for a new scale: all of
+          * it goes there with the next flush (MEASURED: 175 -> 125 % showed the 175 % picture shrunk) */
+@@ -1750,6 +1774,37 @@
+     window_surface_unlock( surface );
+ }
+ 
++/* NEUTRON scale-layered: a per-pixel-alpha window (UpdateLayeredWindow) of unchanged size gets another surface when its
++ * monitor's scale changes, or when it moves to a monitor of another scale. The application is told nothing and does not call
++ * UpdateLayeredWindow again; on Windows the window keeps its picture and its alpha. The new surface had neither the alpha mark
++ * nor, through the window's DC, a defined copy of the picture: the transparent parts came out black. Both rects are in the
++ * window's dpi. Before the surface is given to the window, so nothing is shown in between. */
++void neutron_scale_layered_carry( struct window_surface *old, struct window_surface *surface )
++{
++    UINT alpha_bits, alpha_mask;
++    COLORREF color_key;
++    HDC hdc_dst, hdc_src;
++
++    if (!neutron_scale_layered() || !old || old == surface || old == &dummy_surface || surface == &dummy_surface) return;
++    if (!old->alpha_mask || surface->alpha_mask) return;
++
++    hdc_dst = NtGdiCreateCompatibleDC( 0 );
++    hdc_src = NtGdiCreateCompatibleDC( 0 );
++    window_surface_lock( old );
++    NtGdiSelectBitmap( hdc_src, old->color_bitmap );
++    NtGdiSelectBitmap( hdc_dst, surface->color_bitmap );
++    NtGdiBitBlt( hdc_dst, 0, 0, min( old->rect.right - old->rect.left, surface->rect.right - surface->rect.left ),
++                 min( old->rect.bottom - old->rect.top, surface->rect.bottom - surface->rect.top ), hdc_src, 0, 0, SRCCOPY, 0, 0 );
++    NtGdiDeleteObjectApp( hdc_dst );
++    NtGdiDeleteObjectApp( hdc_src );
++    color_key = old->color_key;
++    alpha_bits = old->alpha_bits;
++    alpha_mask = old->alpha_mask;
++    window_surface_unlock( old );
++
++    window_surface_set_layered( surface, color_key, alpha_bits, alpha_mask );
++}
++
+ /* NEUTRON dwm-alpha: composite the surface with its pixels' alpha (DwmEnableBlurBehindWindow). */
+ void window_surface_set_dwm_alpha( struct window_surface *surface, BOOL enable )
+ {
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -75,6 +75,7 @@
+ extern void window_surface_set_clip( struct window_surface *surface, HRGN clip_region );
+ extern void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask );
+ extern void window_surface_set_dwm_alpha( struct window_surface *surface, BOOL enable );
++extern void neutron_scale_layered_carry( struct window_surface *old, struct window_surface *surface );
+ 
+ /* defwnd.c */
+ extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -3177,7 +3177,15 @@
+     else if (create_layered || is_layered) needs_surface = TRUE;
+ 
+     if (needs_surface)
++    {
++        struct window_surface *old_layered = is_layered ? new_surface : NULL;
++
++        if (old_layered) window_surface_add_ref( old_layered );
+         create_window_surface( hwnd, create_layered, surface_rect, raw_dpi, window_dpi, &new_surface );
++        /* NEUTRON scale-layered: another surface for the same picture keeps its pixels and their alpha */
++        if (old_layered && new_surface) neutron_scale_layered_carry( old_layered, new_surface );
++        if (old_layered) window_surface_release( old_layered );
++    }
+     else if (new_surface && new_surface != &dummy_surface)
+     {
+         window_surface_release( new_surface );
