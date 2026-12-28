@@ -1,0 +1,220 @@
+winewayland: programs started after a change of the monitors' scale or layout see the new one (monitor-list-check)
+
+A monitor's scale or place was changed while no window of a prefix was open, but the prefix's wineserver still ran (it stays for a while, and
+services keep it for longer). The next programs got the old dpi and the old layout for as long as that wineserver lived: too small or too large on
+the screen, with the mouse beside the picture.
+
+The monitor list is kept in the registry of the wineserver and is built anew only when an output changes while a desktop process is there to see it.
+A new desktop process took the list as it was. Now each build writes down what it was made from (name, place, size, refresh rate, rotation and dpi
+of every output; a volatile value beside the work area's), and a new desktop process compares that with the outputs it sees once its window is set
+(new driver function SetDesktopWindow). If they differ, the list is built through the same message as after a normal output change; the program that
+started the desktop waits for this, so its first window is right. If they are the same nothing is done.
+Not covered: a change of only the panel's size while nothing runs.
+
+How tested: nested KWin, second monitor 100, 125 and 175 %, wineserver alive each time: dpi of the first window right at its creation in 26 of 26 starts
+after a change (11.10-277: 0 of 4 with a dpi other than the stale one, 0 of 4 in a second test), 0 rebuilds in 11 starts where nothing had changed; start of
+a program 0.23 s, with a rebuild 0.30 s (277: 0.25 s). Nested GNOME: 5 of 5 starts at 200 % (277: 0 of 5), second monitor moved below the first and back 8 of 8 (277:
+0 of 2 away from the old layout). Switch off: as 277.
+Not tested: a graphics card, a real desk. Kill switch NEUTRON_MONITOR_LIST_CHECK=0.
+
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -814,7 +814,7 @@
+     return on;
+ }
+ 
+-static HANDLE neutron_wao_open(BOOL create)
++static HANDLE neutron_wao_open_view(BOOL create, ACCESS_MASK view)
+ {
+     static const char path[] = "\\Registry\\Machine\\Software\\Wine\\NeutronWorkAreaOrigin";
+     WCHAR pathW[ARRAY_SIZE(path)];
+@@ -827,12 +827,17 @@
+     nameW.Buffer = pathW;
+     nameW.Length = nameW.MaximumLength = i * sizeof(WCHAR);
+     InitializeObjectAttributes(&attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL);
+-    if (create ? NtCreateKey(&key, KEY_ALL_ACCESS, &attr, 0, NULL, REG_OPTION_VOLATILE, NULL)
+-               : NtOpenKeyEx(&key, KEY_QUERY_VALUE, &attr, 0))
++    if (create ? NtCreateKey(&key, KEY_ALL_ACCESS | view, &attr, 0, NULL, REG_OPTION_VOLATILE, NULL)
++               : NtOpenKeyEx(&key, KEY_QUERY_VALUE | view, &attr, 0))
+         return 0;
+     return key;
+ }
+ 
++static HANDLE neutron_wao_open(BOOL create)
++{
++    return neutron_wao_open_view(create, 0);
++}
++
+ static void neutron_wao_name(const char *name, WCHAR *buf, int len, UNICODE_STRING *str)
+ {
+     int i;
+@@ -1080,6 +1085,114 @@
+     free(modes);
+ }
+ 
++/* NEUTRON monitor-list-check (2026-12-27). The monitor list lives in the wineserver's registry. It is built when a process
++ * finds none, and built anew when the desktop process sees an output change. The desktop process ends with the last window
++ * of the prefix, the wineserver only when its last process is gone -- a second or two later, or much later when services or
++ * an updater keep running. An output change in between (the user sets another scale, moves or swaps monitors) is seen by
++ * nobody, and the next desktop process took the list as it found it: MEASURED (KWin, second monitor 100 % -> 175 % after the
++ * last program closed), every program started after that had 96 dpi there until the wineserver ended, 44 minutes in one
++ * session. On Windows the monitor list always is the current one.
++ * So whoever builds the list writes down, next to it, which outputs it was built from (volatile, it goes away with the
++ * list), and every new desktop process compares that with the outputs the compositor just described; only when they differ
++ * the list is built anew, by the message an output change posts. The comparison is posted to the desktop window when that
++ * window is set (WAYLAND_SetDesktopWindow) and so runs in the desktop's message loop, before the process that started the
++ * desktop process stops waiting for it. Asking for the desktop window earlier, from DllMain or the event thread, waits
++ * for itself.
++ * Not covered: a panel that moved or changed its size in that time (the work area is not compared, the next change of an
++ * output or a panel corrects it). Kill switch NEUTRON_MONITOR_LIST_CHECK=0. */
++static const char neutron_ml_value[] = "*monitor list built from";   /* no output is called that */
++
++static BOOL neutron_monitor_list_check_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_MONITOR_LIST_CHECK", TRUE);
++    return on;
++}
++
++/* the outputs as win32u is told about them; output_mutex held, array arranged */
++static void neutron_monitor_list_describe(struct wl_array *output_info_array, char *buf, size_t size)
++{
++    struct output_info *info;
++    size_t len = 0;
++
++    memset(buf, 0, size);
++    wl_array_for_each(info, output_info_array)
++    {
++        int w = output_info_width(info), h = output_info_height(info), lw = info->output->logical_w;
++
++        if (len < size - 1)
++            len += snprintf(buf + len, size - len, "%s %d,%d %dx%d %d mHz turn %d %d dpi; ", info->output->name, info->x,
++                            info->y, w, h, info->output->current_mode->refresh, info->output->transform,
++                            lw > 0 ? (int)((96.0 * w) / lw + 0.5) : 0);   /* wayland_add_device_source's */
++    }
++}
++
++static void neutron_monitor_list_publish(const char *built_from, size_t size)
++{
++    WCHAR nameW[64];
++    UNICODE_STRING str;
++    HANDLE key;
++
++    if (!(key = neutron_wao_open_view(TRUE, KEY_WOW64_64KEY))) return;
++    neutron_wao_name(neutron_ml_value, nameW, ARRAY_SIZE(nameW), &str);
++    NtSetValueKey(key, &str, 0, REG_BINARY, built_from, size);
++    NtClose(key);
++}
++
++/* desktop process, its message loop */
++BOOL neutron_monitor_list_is_current(void)
++{
++    char now[512], buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(now)] = {0};
++    KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
++    struct wayland_output *output;
++    struct output_info *output_info;
++    struct wl_array output_info_array;
++    WCHAR nameW[64];
++    UNICODE_STRING str;
++    HANDLE key;
++    ULONG len;
++    BOOL known = FALSE;
++
++    wl_array_init(&output_info_array);
++    pthread_mutex_lock(&process_wayland.output_mutex);
++    wl_list_for_each(output, &process_wayland.output_list, link)
++    {
++        if (!output->current.current_mode) continue;
++        if ((output_info = wl_array_add(&output_info_array, sizeof(*output_info)))) output_info->output = &output->current;
++    }
++    output_info_array_arrange_physical_coords(&output_info_array, neutron_kde_primary());
++    neutron_monitor_list_describe(&output_info_array, now, sizeof(now));
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++    wl_array_release(&output_info_array);
++    if (!now[0]) return TRUE;   /* no output at the moment: nothing to build a list from */
++
++    if ((key = neutron_wao_open_view(FALSE, KEY_WOW64_64KEY)))
++    {
++        neutron_wao_name(neutron_ml_value, nameW, ARRAY_SIZE(nameW), &str);
++        known = !NtQueryValueKey(key, &str, KeyValuePartialInformation, info, sizeof(buf), &len) &&
++                info->DataLength == sizeof(now);
++        NtClose(key);
++    }
++    if (known && !memcmp(info->Data, now, sizeof(now))) return TRUE;
++    ERR("neutron-monitor-list-check: the list was built from %s, the outputs are %s: built anew\n",
++        known ? debugstr_a((const char *)info->Data) : "(not known)", debugstr_a(now));
++    return FALSE;
++}
++
++/**********************************************************************
++ *      SetDesktopWindow (WAYLAND.@)
++ */
++void WAYLAND_SetDesktopWindow(HWND hwnd)
++{
++    static LONG posted;
++    DWORD pid = 0;
++
++    if (!process_wayland.initialized || !neutron_monitor_list_check_on()) return;
++    NtUserGetWindowThread(hwnd, &pid);
++    if (pid != GetCurrentProcessId() || InterlockedExchange(&posted, 1)) return;
++    NtUserPostMessage(hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, NEUTRON_CHECK_MONITOR_LIST);
++}
++
+ /***********************************************************************
+  *      UpdateDisplayDevices (WAYLAND.@)
+  */
+@@ -1089,6 +1202,7 @@
+     DWORD state_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE;
+     struct wl_array output_info_array;
+     struct output_info *output_info;
++    char built_from[512];   /* NEUTRON monitor-list-check: neutron_monitor_list_is_current's size */
+ 
+     TRACE("\n");
+ 
+@@ -1123,10 +1237,12 @@
+         wayland_add_device_modes(device_manager, param, output_info);
+         state_flags &= ~DISPLAY_DEVICE_PRIMARY_DEVICE;
+     }
++    neutron_monitor_list_describe(&output_info_array, built_from, sizeof(built_from));
+ 
+     wl_array_release(&output_info_array);
+ 
+     pthread_mutex_unlock(&process_wayland.output_mutex);
++    if (neutron_monitor_list_check_on()) neutron_monitor_list_publish(built_from, sizeof(built_from));
+ 
+     return STATUS_SUCCESS;
+ }
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -1202,6 +1202,10 @@
+ NTSTATUS waylanddrv_unix_sni_run(void *arg);
+ /* NEUTRON workarea-origin (display.c): the Win32 monitor corner's place on screen, device px into the output */
+ BOOL neutron_workarea_origin(const char *name, int *dx, int *dy);
++/* NEUTRON monitor-list-check (display.c): lparam of WM_WAYLAND_INIT_DISPLAY_DEVICES with wparam 0 */
++#define NEUTRON_CHECK_MONITOR_LIST ((LPARAM)1)
++BOOL neutron_monitor_list_is_current(void);
++void WAYLAND_SetDesktopWindow(HWND hwnd);
+ /* NEUTRON workarea-edges (wayland_workarea.c) */
+ BOOL neutron_workarea_edges_on(void);
+ BOOL neutron_workarea_edges(const char *name, int lx, int ly, int lw, int lh, int mode_w, int mode_h, RECT *work);
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -47,6 +47,7 @@
+     .pReleaseKbdTables = WAYLAND_ReleaseKbdTables,
+     .pSetCursor = WAYLAND_SetCursor,
+     .pSetCursorPos = WAYLAND_SetCursorPos,
++    .pSetDesktopWindow = WAYLAND_SetDesktopWindow,   /* NEUTRON monitor-list-check */
+     .pNotifyIcon = WAYLAND_NotifyIcon,       /* NEUTRON sni-tray */
+     .pCleanupIcons = WAYLAND_CleanupIcons,
+     .pSetLayeredWindowAttributes = WAYLAND_SetLayeredWindowAttributes,
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -8179,6 +8179,8 @@
+     switch (msg)
+     {
+     case WM_WAYLAND_INIT_DISPLAY_DEVICES:
++        /* NEUTRON monitor-list-check: a new desktop process; nothing to do when the list it found is the current one */
++        if (!wp && lp == NEUTRON_CHECK_MONITOR_LIST && neutron_monitor_list_is_current()) return 0;
+         /* NEUTRON workarea#1: a non-zero wp is a MEASURED maximized logical height, reported by
+          * whichever process owns the maximized toplevel (see wayland_report_maximized_logical_h).
+          * Record it here, in the desktop process, because that is the only process that builds the
