@@ -3529,3 +3529,7 @@ Nested KWin, small programs, regression set as 278. Kill switches NEUTRON_SCALE_
 ### `...d60-mplug.mypatch` (2026-12-28) — winewayland: windows are where KWin puts them after a monitor was switched off and on again (monitor-plug) — lab scale279 — for a runtime after d58
 KWin restores the windows before Win32's monitor list has the monitor: Win32 kept them on the other one, and the program's own moves were not carried out. 278 has it.
 Nested KWin, small program. Not tested: a real monitor or dock. Kill switch NEUTRON_MONITOR_PLUG=0. Module: winewayland.so, x86_64 and i386.
+
+### `...d61-dansw.mypatch` (2026-12-29) — winewayland: a window that has not answered a scale change yet is told where it is, not asked, and is not cut to size (dpi-answer) — lab card279 — for a runtime after d60; d60 must not ship without it
+A monitor switched off with Photoshop's window on it: d60's read-back asked Photoshop in the middle of its scale change, it answered with a place off the screen and was gone (278 does not have this). After the same read-back the first menu click missed, because the window had moved under a still pointer (d58). Photoshop came back from the monitor switched on again as 1920x1080 instead of 1400x801.
+NVIDIA card, nested KWin, Photoshop 12 of 12 switch-offs in 3 starts right; 278f (d57-d60) lost the window in 4 of 5 starts. Not tested: a real monitor or dock, GNOME, After Effects, Illustrator, Premiere. Kill switch NEUTRON_DPI_ANSWER=0. Module: winewayland.so, x86_64 and i386.
