@@ -3517,3 +3517,7 @@ Nested KWin, small programs, 40 single and 60 burst changes 0 wrong, also with b
 ### `...d57-karea.mypatch` (2026-12-28) — winewayland: the measured place of an output's placement area moves with the output (place-area-corner) — lab scale279 — applies on 11.10-278 by itself
 Second monitor on the LEFT switched on, or its scale changed, while a program runs: the next drag of a window gave Win32 a place off by the outputs' shift (823 or 1920 px); dialogs beside the window opened that far away, an un-maximize made it jump; clicks and menus right. Older than this series: 256, 277 and 278 have it.
 Nested KWin, 6 of 6 runs right. Not tested: a graphics card, a real desk. No kill switch. File: winewayland.drv/window.c. Module: winewayland.so, x86_64 and i386.
+
+### `...d58-dmove.mypatch` (2026-12-28) — winewayland: a window's place is known after a move the desktop made (Meta + drag), after a resize at another scale, and not undone by KWin's own restore (desktop-move, scale-group, setup-restore) — lab scale279 — for a runtime after d57
+Win32 kept the old place after Meta + drag, and the next scale change put the window back; a system-aware program that made itself smaller at 175 % right of monitor 1 lost its monitor; a window its program had moved to monitor 1 leapt back when monitor 2's scale changed. Not covered: moves without the pointer (KWin scripts, shortcuts).
+Nested KWin, small programs, regression set as 278. Kill switches NEUTRON_DESKTOP_MOVE=0, NEUTRON_SETUP_RESTORE=0, NEUTRON_SCALE_STATE=0. Modules: winewayland.so, x86_64 and i386.

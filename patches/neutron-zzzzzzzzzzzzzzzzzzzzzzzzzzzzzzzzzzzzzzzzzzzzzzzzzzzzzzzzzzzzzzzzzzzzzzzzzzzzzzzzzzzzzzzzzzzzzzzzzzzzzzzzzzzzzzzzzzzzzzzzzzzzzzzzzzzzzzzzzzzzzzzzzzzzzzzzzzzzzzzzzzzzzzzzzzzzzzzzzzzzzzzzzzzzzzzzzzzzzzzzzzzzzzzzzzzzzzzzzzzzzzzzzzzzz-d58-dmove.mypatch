@@ -1,0 +1,495 @@
+winewayland: a window's place is known after a move the desktop made, after a resize at another scale, and not undone by KWin's own restore
+
+Three cases where the place Win32 has for a window and the place KWin shows it at came apart, or where the next change of a monitor's scale undid a move.
+1. A move KWin runs itself (Meta + drag anywhere in the window, also with a window dragged out of its maximized state or a tile) is not announced to the
+client. GetWindowRect stayed at the old place (2120,150 while shown at 2520,350) and the next change of the scale put the window back there. The client
+sees the pointer leave the surface and come back at the same point of it: then the place is read, as after a drag at the title bar, and taken when it
+is another one. The pointer's return after a changed size or state counts too, with the placement area measured afresh: a placement made during such a
+drag had measured nonsense. A window that could not follow its monitor's scale (d53, d55) is only read after a real move.
+A move without the pointer (a KWin script, a shortcut that moves the window) is still not seen.
+2. A system-aware or unaware program that makes its own window smaller on a monitor at 175 % right of the first one landed on numbers that count as the
+first monitor's: no later change of the scale reached it. It now gets the numbers it has when that monitor is at the program's own scale, as d53 does
+for a window that cannot follow; the frame stays where it is.
+3. KWin keeps the places of all windows for every setup of the monitors, a changed scale is another setup, and puts them back when a setup returns,
+unless the user has moved the window. A move by the program does not count for KWin: a window that its program had moved to monitor 1 was put back on
+monitor 2 when that one's scale changed, and was not told the dpi. When the frame comes to another output together with a change of the outputs while
+the window's rect still belongs to the output it was put on last, it goes back there. Not when that output is newer than the last placement (a monitor
+connected again): there KWin's restore is wanted. Older than this series, 277 too.
+
+How tested: nested KWin, software rendering, small programs. Meta drag and title bar drag, per-monitor and system-aware, on one monitor and across two
+at 175 and 100 %, off maximized and off a tile, a main window or a dialog of a group: Win32 and KWin agree everywhere at the program's scale; 278 is wrong
+after each Meta drag. Case 2: home at every return to 100 %, system-aware and unaware. Case 3: 0 of 6 leaps, 278 6 of 6. A second monitor on the left right.
+A monitor
+switched off and on again: KWin's restore stays. Regression set and user32 win tests as 278. Not tested: a graphics card, a real desk, GNOME.
+Kill switches: NEUTRON_DESKTOP_MOVE=0 (1), NEUTRON_SCALE_STATE=0 (2, with d53), NEUTRON_SETUP_RESTORE=0 (3).
+Needs d57. Files: winewayland.drv/window.c, waylanddrv.h, wayland_output.c, wayland_pointer.c, wayland_surface.c.
+
+--- a/dlls/winewayland.drv/wayland_output.c
++++ b/dlls/winewayland.drv/wayland_output.c
+@@ -198,6 +198,8 @@
+     free(RB_ENTRY_VALUE(entry, struct wayland_output_mode, entry));
+ }
+ 
++DWORD neutron_output_change;   /* NEUTRON setup-restore */
++
+ static void wayland_output_done(struct wayland_output *output)
+ {
+     struct wayland_output_mode *mode;
+@@ -334,6 +336,7 @@
+     output->pending.logical_x = x;
+     output->pending.logical_y = y;
+     output->pending_flags |= WAYLAND_OUTPUT_CHANGED_LOGICAL_XY;
++    neutron_output_change = NtGetTickCount() | 1;   /* NEUTRON setup-restore: before "done", a window's new output comes between */
+ }
+ 
+ static void zxdg_output_v1_handle_logical_size(void *data,
+@@ -346,6 +349,7 @@
+     output->pending.logical_w = width;
+     output->pending.logical_h = height;
+     output->pending_flags |= WAYLAND_OUTPUT_CHANGED_LOGICAL_WH;
++    neutron_output_change = NtGetTickCount() | 1;   /* NEUTRON setup-restore */
+ }
+ 
+ static void zxdg_output_v1_handle_done(void *data,
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -295,6 +295,7 @@
+ 
+ /* NEUTRON place-readback: the last surface-local pointer position (event thread) */
+ static wl_fixed_t neutron_last_sx, neutron_last_sy;
++static HWND neutron_left_hwnd;   /* NEUTRON desktop-move: the pointer left this one, at neutron_last_sx, sy */
+ 
+ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+ {
+@@ -486,6 +487,7 @@
+                                  wl_fixed_t sx, wl_fixed_t sy)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
++    BOOL carried;
+     HWND hwnd;
+ 
+     InterlockedExchange(&process_wayland.input_serial, serial);
+@@ -500,6 +502,10 @@
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = hwnd;
+     pointer->enter_serial = serial;
++    /* NEUTRON desktop-move: back at the point it left from: the window may have been carried along */
++    carried = neutron_left_hwnd == hwnd && abs(sx - neutron_last_sx) <= wl_fixed_from_int(2) &&
++              abs(sy - neutron_last_sy) <= wl_fixed_from_int(2);
++    neutron_left_hwnd = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+     /* NEUTRON: on KWin this enter is what follows the release of a press on a surface we destroyed */
+@@ -513,6 +519,7 @@
+      * window first appears beneath the pointer and won't get a separate
+      * motion event. */
+     pointer_handle_motion_internal(sx, sy);
++    neutron_kp_pointer_back(hwnd, carried);
+ }
+ 
+ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+@@ -527,6 +534,7 @@
+     TRACE("hwnd=%p\n", wl_surface_get_user_data(wl_surface));
+ 
+     pthread_mutex_lock(&pointer->mutex);
++    neutron_left_hwnd = pointer->focused_hwnd;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1381,6 +1381,9 @@
+         else if (!entered && i < surface->entered_output_count)
+             surface->entered_outputs[i] = surface->entered_outputs[--surface->entered_output_count];
+         post = surface->entered_output_count == 1 && wayland_surface_is_toplevel(surface);
++        if (entered)   /* NEUTRON setup-restore (window.c) */
++            surface->neutron_kp_new_setup = neutron_output_change &&
++                                            (int)(NtGetTickCount() - neutron_output_change) < 1000;
+         across = surface->entered_output_count > 1 && wayland_surface_is_toplevel(surface) && !surface->neutron_kp_drag &&
+                  neutron_readback_output_on();   /* NEUTRON readback-output (a drag is read back at its end) */
+         if (entered && post) neutron_xmon_front_check(data, surface, id);   /* NEUTRON xmon-front */
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -607,6 +607,12 @@
+     /* and the monitor (raw corner, dpi) its frame was placed for last */
+     POINT neutron_scale_corner;
+     UINT neutron_scale_dpi;
++    /* NEUTRON desktop-move: where the frame is as far as we know (logical), and the window's place in its own coordinates then */
++    BOOL neutron_kp_at_known, neutron_kp_check;   /* check: it changed its size or state since the pointer was over it */
++    POINT neutron_kp_at, neutron_kp_at_win;
++    uint32_t neutron_kp_at_out;     /* and the output it is on */
++    uint32_t neutron_kp_at_newest;  /* NEUTRON setup-restore: the newest output there was then */
++    BOOL neutron_kp_new_setup;      /* NEUTRON setup-restore: it entered an output right after the outputs changed */
+     BOOL neutron_sd_due;   /* NEUTRON snap-drag-keep: the in-move read waits for the restore's commit */
+     /* NEUTRON crop-place (window.c): the conversion kwin-place last used for this xdg_toplevel (output, its logical
+      * corner, the Win32 point at that corner and px per logical px; scale 0 = none yet), so a commit that changes the
+@@ -1054,6 +1060,8 @@
+ BOOL neutron_outputs_fit(const uint32_t *ids, int n, int w, int h);   /* NEUTRON dialog-proto fit (wayland_surface.c) */
+ void neutron_tnm_learn(struct wayland_surface *surface, uint32_t out_id, int aw, int ah);   /* NEUTRON tiled-not-max (wayland_surface.c) */
+ BOOL neutron_session_name_nosize_on(void);   /* NEUTRON session-name-nosize (window.c) */
++extern DWORD neutron_output_change;      /* NEUTRON setup-restore (wayland_output.c): tick of the last change of an output */
++void neutron_kp_pointer_back(HWND hwnd, BOOL carried);  /* NEUTRON desktop-move (window.c) */
+ void neutron_kwin_place_pointer(void);  /* NEUTRON kwin-place: any pointer event (wayland_pointer.c) */
+ BOOL neutron_kp_resize_on(void);        /* NEUTRON kwin-place-resize (window.c) */
+ BOOL neutron_crop_place_on(void);       /* NEUTRON crop-place (window.c) */
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -853,6 +853,8 @@
+ static BOOL neutron_follow_own_place_on(void);   /* NEUTRON follow-own-place */
+ static uint32_t neutron_kp_center_output(const RECT *win, double scale);   /* NEUTRON follow-own-place */
+ static void neutron_kp_readback_ex(HWND hwnd, const char *why, BOOL in_move);
++static void neutron_kp_at_set(HWND hwnd, int x, int y, uint32_t out_id);
++static __thread UINT neutron_kp_by_desktop;   /* NEUTRON desktop-move: the read-back below is for one; 2: measure the area too */
+ /* NEUTRON topmost-keepabove, see neutron_topmost_keepabove_on */
+ static BOOL neutron_ka_wanted(HWND hwnd, BOOL fullscreen);
+ static void neutron_ka_check(struct wayland_win_data *data);
+@@ -6269,6 +6271,7 @@
+     }
+     ok = kwin_run_script(script, "move");
+     if (ok) neutron_owned_sendback_moved(hwnd);   /* NEUTRON owned-sendback */
++    if (ok) neutron_kp_at_set(hwnd, lx, ly, pos[i].id);   /* NEUTRON desktop-move */
+     ERR("neutron-kwin-move: hwnd=%p %s: asked KWin to put it at logical %d,%d (Win32 %s on the monitor at %ld,%ld): %s\n",
+         hwnd, debugstr_w(title), lx, ly, wine_dbgstr_rect(win), (long)mi.rcMonitor.left, (long)mi.rcMonitor.top,
+         ok ? "moved" : "NOT possible");
+@@ -7129,6 +7132,32 @@
+     wayland_win_data_release(data);
+ }
+ 
++/* NEUTRON desktop-move: the frame is at this logical place, and the window's rect belongs to it (a refused one's does not) */
++static void neutron_kp_at_set(HWND hwnd, int x, int y, uint32_t out_id)
++{
++    struct wayland_win_data *data;
++    struct wayland_output *output;
++    uint32_t newest = 0;
++    RECT rect = {0};
++
++    NtUserGetWindowRect(hwnd, &rect, NtUserGetDpiForWindow(hwnd));
++    pthread_mutex_lock(&process_wayland.output_mutex);
++    wl_list_for_each(output, &process_wayland.output_list, link) newest = max(newest, output->global_id);
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface)
++    {
++        data->wayland_surface->neutron_kp_at_newest = newest;
++        data->wayland_surface->neutron_kp_at_known = TRUE;
++        data->wayland_surface->neutron_kp_at.x = x;
++        data->wayland_surface->neutron_kp_at.y = y;
++        data->wayland_surface->neutron_kp_at_out = out_id;
++        data->wayland_surface->neutron_kp_at_win.x = rect.left;
++        data->wayland_surface->neutron_kp_at_win.y = rect.top;
++    }
++    wayland_win_data_release(data);
++}
++
+ /* Win32 -> KWin for a mapped toplevel: the frame goes to the Win32 rect (verify: only when it is elsewhere) */
+ static void neutron_kp_place(HWND hwnd, const char *why, BOOL verify)
+ {
+@@ -7217,6 +7246,7 @@
+         }
+     }
+     wayland_win_data_release(data);
++    if (there || ok) neutron_kp_at_set(hwnd, gx, gy, center_out ? center_out : out_id);   /* NEUTRON desktop-move */
+     if (there) return;
+     ERR("neutron-kwin-place: hwnd=%p %s: Win32 %s -> logical %d,%d on output %u: %s\n", hwnd, why,
+         wine_dbgstr_rect(&win), gx, gy, out_id, result);
+@@ -7289,7 +7319,8 @@
+     RECT win = {0}, rect;
+     uint32_t out_id = 0;
+     int n, i, rx = 0, ry = 0, aw, ah, ax, ay, rx2, ry2, wx, wy, cx = 0, cy = 0;
+-    BOOL probed = FALSE, calibrated, placed = FALSE, guess_wrong = FALSE, resizing = FALSE;
++    BOOL probed = FALSE, calibrated, placed = FALSE, guess_wrong = FALSE, resizing = FALSE, at_known = FALSE;
++    POINT at = {0};
+     UINT context, not_normal = 0;
+     struct neutron_cp_conv cp = {0};
+ 
+@@ -7306,6 +7337,8 @@
+         }
+         out_id = neutron_kp_shown_output(surface);
+         placed = surface->neutron_kp_placed;
++        at_known = surface->neutron_kp_at_known;   /* NEUTRON desktop-move */
++        at = surface->neutron_kp_at;
+         probed = out_id && neutron_frame_area(surface, &rx, &ry, &aw, &ah);
+     }
+     else if (surface && surface->neutron_kp_drag &&
+@@ -7347,14 +7380,18 @@
+             "follow's job\n", hwnd, why, out_id);
+         return;
+     }
+-    if (!(calibrated = neutron_kp_area_get(out_id, &ax, &ay)))
++    if (!(calibrated = neutron_kp_area_get(out_id, &ax, &ay)) || neutron_kp_by_desktop == 2)
+     {
++        /* NEUTRON desktop-move, 2: a placement made while the desktop was dragging the window measured nonsense (MEASURED: a
++         * maximized window dragged off with Meta held: area origin 1618,-135 instead of 1920,0) */
++        calibrated = FALSE;
+         /* Win32's work area as the placement area: checked below with one set_position at that place */
+         ax = pos[i].lx + (int)floor((mi.rcWork.left - mi.rcMonitor.left + pos[i].dx) / pos[i].scale + 0.5);
+         ay = pos[i].ly + (int)floor((mi.rcWork.top - mi.rcMonitor.top + pos[i].dy) / pos[i].scale + 0.5);
+     }
+     wx = ax + rx;
+     wy = ay + ry;
++    if (neutron_kp_by_desktop && at_known && abs(wx - at.x) <= 1 && abs(wy - at.y) <= 1) return;   /* where we know it */
+     if (in_move && (!calibrated || !placed))
+     {
+         ERR("neutron-kwin-place: hwnd=%p read back (%s): placement area not measured yet: read back at the release\n",
+@@ -7404,12 +7441,50 @@
+     {
+         ERR("neutron-kwin-place: hwnd=%p read back (%s): KDE shows it at logical %d,%d = Win32 %s already%s\n", hwnd,
+             why, wx, wy, wine_dbgstr_rect(&win), guess_wrong ? " (area origin corrected)" : "");
++        neutron_kp_at_set(hwnd, wx, wy, out_id);
+         return;
+     }
+     ERR("neutron-kwin-place: hwnd=%p read back (%s): KDE shows it at logical %d,%d on output %u: Win32 %s -> %s%s\n",
+         hwnd, why, wx, wy, out_id, wine_dbgstr_rect(&win), wine_dbgstr_rect(&rect),
+         guess_wrong ? " (area origin corrected)" : "");
+     neutron_driver_setpos(hwnd, rect, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
++    neutron_kp_at_set(hwnd, wx, wy, out_id);
++}
++
++/* NEUTRON desktop-move: a move the desktop runs itself (KWin: Meta held and drag anywhere in the window, Alt+F3 "Move") is not
++ * announced to the client, and Win32 kept the old place: every screen coordinate of the program was off by the move, and the
++ * next placement (a changed scale, a changed size) put the window back (MEASURED: 2120,150 while shown at 2520,350). What the
++ * client does see: the pointer leaves the surface when the move starts and is back at the same point of the surface when it
++ * ends -- or at another one, when the drag took the window out of its maximized state or its tile. Then the place is read, and
++ * taken when it is not the one the frame was left at. A move without the pointer (a script)
++ * still is not seen. Windows: GetWindowRect is where the window is. Kill switch NEUTRON_DESKTOP_MOVE=0. */
++void neutron_kp_pointer_back(HWND hwnd, BOOL carried)
++{
++    static int on = -1;
++    struct wayland_win_data *data;
++    HWND root, next;
++    int i;
++
++    if (on < 0) on = neutron_gate("NEUTRON_DESKTOP_MOVE", TRUE);
++    if (!on || !neutron_kwin_place_on()) return;
++    if ((root = NtUserGetAncestor(hwnd, GA_ROOT))) hwnd = root;
++    for (i = 0; hwnd && i < 16; i++, hwnd = next)   /* the pointer may be over a window drawn as a subsurface */
++    {
++        next = 0;
++        if (!(data = wayland_win_data_get(hwnd))) return;
++        if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE)
++            next = data->wayland_surface->toplevel_hwnd;
++        else if (data->wayland_surface && neutron_kp_usable(data->wayland_surface) && !data->wayland_surface->neutron_kp_drag &&
++                 (carried || data->wayland_surface->neutron_kp_check))
++        {
++            BOOL check = data->wayland_surface->neutron_kp_check;
++
++            data->wayland_surface->neutron_kp_check = FALSE;
++            NtUserPostMessage(hwnd, WM_WAYLAND_KWIN_READBACK, 7, check);
++        }
++        wayland_win_data_release(data);
++        if (next == hwnd) return;
++    }
+ }
+ 
+ /* NEUTRON place-readback (gnome2, 12-07; V1-READINESS item 2, his words "Just like on Windows and just like any other native
+@@ -7843,6 +7918,71 @@
+ /* NEUTRON scale-group: the window still is where it could not follow its monitor from (see neutron_scale_state_place), or the
+  * scale of its monitor changed since its frame was placed and WM_WAYLAND_MONITOR_DPI, which says whether it can, is still to come
+  * (MEASURED on a busy machine: 100 -> 175 %, the size commit came first and the frame went from 2000 to 2823) */
++static BOOL neutron_scale_refused(HWND hwnd);
++
++/* NEUTRON scale-group: a program that is not per-monitor-aware gave its window another size and no other place, and with that
++ * size the place counts as another monitor's in its coordinates, where monitors of different scales overlap (MEASURED: 700x500
++ * at 1297,150 is the second monitor's at 175 %, 600x400 the first one's). The frame is where it was, but no change of its
++ * monitor's scale would reach the window any more. So it gets the place it has when that monitor is at the program's own scale,
++ * as a window that could not follow a change does (see neutron_scale_state_place); the frame stays. */
++static BOOL neutron_scale_sized(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    struct neutron_output_pos pos[8];
++    MONITORINFO mi = {.cbSize = sizeof(mi)};
++    UINT context, aware = NtUserGetWindowDpiAwarenessContext(hwnd), dpi = NtUserGetDpiForWindow(hwnd);
++    BOOL known = FALSE, ok;
++    POINT at = {0}, at_win = {0}, place;
++    uint32_t out_id = 0;
++    RECT cur = {0}, rect;
++    HWND prev;
++    int n, i;
++
++    if (!neutron_scale_state_on() || NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE(aware) || !dpi) return FALSE;
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    if (neutron_kp_usable(surface = data->wayland_surface) && surface->neutron_kp_at_known && !surface->neutron_kp_drag)
++    {
++        known = TRUE;
++        at = surface->neutron_kp_at;
++        at_win = surface->neutron_kp_at_win;
++        out_id = neutron_kp_shown_output(surface);
++    }
++    wayland_win_data_release(data);
++    if (!known || !out_id || !NtUserGetWindowRect(hwnd, &cur, dpi) || cur.left != at_win.x || cur.top != at_win.y) return FALSE;
++    n = neutron_output_positions(pos, ARRAY_SIZE(pos));
++    for (i = 0; i < n; i++) if (pos[i].id == out_id) break;
++    if (i == n || pos[i].scale <= 0.0) return FALSE;
++
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    ok = NtUserGetMonitorInfo(pos[i].monitor, &mi);
++    NtUserSetThreadDpiAwarenessContext(aware);
++    if (NtUserMonitorFromRect(&cur, MONITOR_DEFAULTTONEAREST) == pos[i].monitor) ok = FALSE;   /* still its own monitor's */
++    place.x = mi.rcMonitor.left + (int)floor((at.x - pos[i].lx) * dpi / 96.0 + 0.5);
++    place.y = mi.rcMonitor.top + (int)floor((at.y - pos[i].ly) * dpi / 96.0 + 0.5);
++    rect = cur;
++    OffsetRect(&rect, place.x - cur.left, place.y - cur.top);
++    if (ok && NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) != pos[i].monitor) ok = FALSE;
++    if (ok && (data = wayland_win_data_get(hwnd)))
++    {
++        if (data->wayland_surface)
++        {
++            data->wayland_surface->neutron_scale_refused = TRUE;
++            data->wayland_surface->neutron_scale_refused_at = place;
++        }
++        wayland_win_data_release(data);
++        ERR("neutron-scale-state: hwnd=%p sized to %s, another monitor's place: %ld,%ld, the frame stays\n", hwnd,
++            wine_dbgstr_rect(&cur), (long)place.x, (long)place.y);
++        prev = neutron_driver_move;
++        neutron_driver_move = hwnd;
++        NtUserSetWindowPos(hwnd, 0, place.x, place.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
++        neutron_driver_move = prev;
++        neutron_scale_placed(hwnd);
++    }
++    NtUserSetThreadDpiAwarenessContext(context);
++    return ok;
++}
++
+ static BOOL neutron_scale_refused(HWND hwnd)
+ {
+     BOOL aware = NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE(NtUserGetWindowDpiAwarenessContext(hwnd));
+@@ -7918,6 +8058,7 @@
+         struct wayland_surface *surface = data->wayland_surface;
+         first = !surface->neutron_fit_checked;
+         surface->neutron_fit_checked = TRUE;
++        surface->neutron_kp_check = !first;   /* NEUTRON desktop-move */
+         placed = surface->neutron_kp_placed;
+         restored = surface->neutron_session_restored;
+         tiled = !!((surface->current.state | surface->pending.state) & WAYLAND_SURFACE_CONFIG_STATE_TILED);
+@@ -7939,7 +8080,7 @@
+                               placed);
+     }
+     else if (reason == NEUTRON_FIT_RESTORE) neutron_kp_place(hwnd, "restored from maximized", TRUE);
+-    else if (!neutron_scale_refused(hwnd)) neutron_kp_place(hwnd, "size change", TRUE);
++    else if (!neutron_scale_refused(hwnd) && !neutron_scale_sized(hwnd)) neutron_kp_place(hwnd, "size change", TRUE);
+ }
+ 
+ /* the user started a move or resize on Wine's title bar / frame (WAYLAND_SysCommand); win_data locked */
+@@ -8142,6 +8283,59 @@
+     if (ok && owned) neutron_owned_sendback_moved(hwnd);   /* NEUTRON owned-sendback: this is its place now */
+ }
+ 
++/* NEUTRON setup-restore: KWin keeps the places of all windows for every setup of the outputs, and puts them back when a setup
++ * returns -- a changed scale is another setup -- except for a window the USER has moved since. A program's own move does not
++ * count (MEASURED: window on monitor 2 at 175 %, back to 100 %, moved to monitor 1 by its program, 175 % again: KWin put it on
++ * monitor 2, Win32 followed, and it was not told the dpi). Windows: a window stays where its program put it. So when the frame
++ * comes to another output together with a change of the outputs, and the window's rect still belongs to the output the frame was
++ * put on last, the frame goes back there. Two monitors that changed places are not that: the rect belongs to the other one then.
++ * Nor is a monitor that was connected since (it has a new number): KWin puts the windows it had back on it, as it should.
++ * Kill switch NEUTRON_SETUP_RESTORE=0. */
++static BOOL neutron_setup_restore_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_SETUP_RESTORE", TRUE);
++    return on && neutron_kwin_place_on();
++}
++
++static BOOL neutron_setup_restored(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    struct neutron_output_pos pos[8];
++    uint32_t shown = 0, at_out = 0;
++    POINT at_win = {0};
++    RECT win = {0}, cur = {0};
++    HMONITOR win_mon;
++    UINT context;
++    int n, i;
++
++    if (!neutron_setup_restore_on() || !(data = wayland_win_data_get(hwnd))) return FALSE;
++    if (neutron_kp_usable(surface = data->wayland_surface) && surface->neutron_kp_new_setup)
++    {
++        if (surface->neutron_kp_at_known && !surface->neutron_kp_drag && (shown = neutron_kp_shown_output(surface)))
++        {
++            at_out = shown <= surface->neutron_kp_at_newest ? surface->neutron_kp_at_out : 0;
++            at_win = surface->neutron_kp_at_win;
++            win = data->rects.window;
++        }
++        if (surface->entered_output_count == 1) surface->neutron_kp_new_setup = FALSE;
++    }
++    wayland_win_data_release(data);
++    if (!shown || !at_out || shown == at_out || IsRectEmpty(&win)) return FALSE;
++    if (NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_MINIMIZE | WS_MAXIMIZE)) return FALSE;
++    if (!NtUserGetWindowRect(hwnd, &cur, NtUserGetDpiForWindow(hwnd)) || cur.left != at_win.x || cur.top != at_win.y) return FALSE;
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    win_mon = NtUserMonitorFromRect(&win, MONITOR_DEFAULTTONEAREST);
++    NtUserSetThreadDpiAwarenessContext(context);
++    n = neutron_output_positions(pos, ARRAY_SIZE(pos));
++    for (i = 0; i < n; i++) if (pos[i].id == at_out) break;
++    if (i == n || pos[i].monitor != win_mon) return FALSE;
++    ERR("neutron-setup-restore: hwnd=%p the compositor took it to output %u with a change of the outputs, Win32 has it at %s "
++        "on output %u: back there\n", hwnd, shown, wine_dbgstr_rect(&win), at_out);
++    return neutron_kwin_move(hwnd, &win, win_mon);
++}
++
+ /* posted by neutron_app_move_check (see WAYLAND_WindowPosChanged) */
+ static void neutron_app_move(HWND hwnd)
+ {
+@@ -8646,6 +8840,7 @@
+ static void neutron_live_scale_broadcast(struct neutron_live_scale *before, UINT count)
+ {
+     struct neutron_live_scale now;
++    BOOL changed;
+     UINT i, context;
+ 
+     if (!before) return;
+@@ -8661,13 +8856,17 @@
+         }
+     for (i = 0; i < count; i++)
+         if (before[i].changed) break;
+-    if (i < count) neutron_scale_display_change();
++    if ((changed = i < count)) neutron_scale_display_change();
+     for (i = 0; i < count; i++)   /* all windows are placed before the first one is told */
+         if (before[i].changed) before[i].stays = neutron_scale_state_place(before, count, i);
+     for (i = 0; i < count; i++)
+         if (before[i].changed)
+             NtUserPostMessage(before[i].hwnd, WM_WAYLAND_MONITOR_DPI, before[i].dpi,
+                               before[i].changed | (before[i].stays ? NEUTRON_SCALE_STAYS : 0));
++        /* NEUTRON setup-restore: a window on a monitor that stayed as it was may have been moved by the compositor */
++        else if (changed && neutron_live_scale_get(before[i].hwnd, &now) && now.dpi == before[i].dpi &&
++                 now.corner.x == before[i].corner.x && now.corner.y == before[i].corner.y)
++            NtUserPostMessage(before[i].hwnd, WM_WAYLAND_KWIN_PLACE, 2, 0);
+     NtUserSetThreadDpiAwarenessContext(context);
+     free(before);
+ }
+@@ -8875,6 +9074,7 @@
+         wayland_window_scale_refresh(hwnd);
+         return 0;
+     case WM_WAYLAND_FOLLOW_OUTPUT:
++        if (neutron_setup_restored(hwnd)) return 0;
+         wayland_window_follow_output(hwnd);
+         return 0;
+     case WM_SYSTIMER:   /* NEUTRON follow-settle: NEUTRON_DRIVER_TIMER */
+@@ -8889,11 +9089,25 @@
+         neutron_frame_fit(hwnd, (UINT)wp);
+         return 0;
+     case WM_WAYLAND_KWIN_PLACE:
+-        if (wp) neutron_kp_place(hwnd, "moved by the application (check)", TRUE);   /* NEUTRON kwin-place-sync */
++        if (wp == 2)   /* NEUTRON setup-restore */
++        {
++            if (neutron_setup_restore_on() && !neutron_scale_refused(hwnd)) neutron_kp_place(hwnd, "another monitor changed (check)", TRUE);
++        }
++        else if (wp) neutron_kp_place(hwnd, "moved by the application (check)", TRUE);   /* NEUTRON kwin-place-sync */
+         else neutron_kp_place(hwnd, "moved by the application", FALSE);
+         return 0;
+     case WM_WAYLAND_KWIN_READBACK:
+         if (!wp) neutron_follow_settle_released(hwnd);   /* NEUTRON follow-settle */
++        if (wp == 7)   /* NEUTRON desktop-move */
++        {
++            /* only looked after, not dragged: a window that could not follow its monitor's scale keeps the place it goes home to
++             * (MEASURED: a program that sizes itself at WM_DISPLAYCHANGE ended at 1097,0 instead of 2120,150) */
++            if (lp && neutron_scale_refused(hwnd)) return 0;
++            neutron_kp_by_desktop = lp ? 2 : 1;
++            if (!neutron_kp_move_running(hwnd)) neutron_kp_readback(hwnd, "moved by the desktop");
++            neutron_kp_by_desktop = 0;
++            return 0;
++        }
+         if (wp == 5)   /* NEUTRON snap-drag-keep: the restore the user's drag started is committed */
+         {
+             if (neutron_snap_drag_on() && neutron_kp_move_running(hwnd))
