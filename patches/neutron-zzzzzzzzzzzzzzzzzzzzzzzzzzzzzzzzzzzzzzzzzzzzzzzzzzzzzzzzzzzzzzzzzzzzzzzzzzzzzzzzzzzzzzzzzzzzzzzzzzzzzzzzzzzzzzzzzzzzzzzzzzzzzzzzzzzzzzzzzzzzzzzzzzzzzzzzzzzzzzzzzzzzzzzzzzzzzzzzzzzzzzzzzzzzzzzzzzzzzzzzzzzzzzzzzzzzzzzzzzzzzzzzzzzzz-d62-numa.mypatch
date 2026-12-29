@@ -1,0 +1,464 @@
+kernelbase, kernel32: the NUMA functions answer from the processor list instead of failing
+
+A program that starts Intel's OpenMP library from inside a helper process stopped at once:
+  OMP: Error #179: Function GetNumaNodeProcessorMaskEx() failed:
+  OMP: System error #120: Call not implemented.
+Seen with the local models of a photo program on 11.10-278. The library asks which processors belong to a memory node and gives up when the call fails. The function was a stub, although
+GetLogicalProcessorInformationEx has had the answer for long.
+
+Now, written from Microsoft's descriptions, all from the list that GetLogicalProcessorInformationEx( RelationNumaNode ) gives, so that the two cannot disagree:
+  GetNumaHighestNodeNumber            the highest number in the list (was always 0)
+  GetNumaNodeProcessorMask(Ex)        the processors of a node; a node without processors, or a number that is not in use, succeeds with mask 0; a number above the highest: ERROR_INVALID_PARAMETER
+  GetNumaProcessorNode(Ex)            the node of a processor; no such processor: 0xff / 0xffff and ERROR_INVALID_PARAMETER (GetNumaProcessorNode said node 0 for all, the Ex form was a stub)
+  GetNumaAvailableMemoryNode(Ex)      one node: the available memory of the system; several: the free pages of the node (/sys/devices/system/node/nodeN/meminfo)
+  GetNumaProximityNode(Ex)            the same number, if there is such a node. The firmware's own numbers are not visible to us: right for one node, a guess for several
+No node listed at all: node 0 with all processors.
+
+Limits, as before: Wine has one processor group. Of more than 64 processors (32 in a 32-bit program) the rest is in no mask; GetNumaProcessorNode says node 0 for them, as GetSystemCpuSetInformation does.
+Not documented, chosen: NULL for a result fails with ERROR_INVALID_PARAMETER (GetNumaHighestNodeNumber and GetNumaProcessorNode crashed); the error code for a number that is too high (the page only says that the call fails).
+
+How tested. No graphics card, offline. A program compares all answers with each other, the processor list, GetSystemCpuSetInformation, 64 and 32 bit: 278 fails all but GetNumaHighestNodeNumber and GetNumaProcessorNode with error 120, now 0 differences. The same on ten
+simulated machines (an own /sys/devices/system/{cpu,node} mounted in the sandbox): 2 and 4 nodes, numbers 0 and 2, only number 1, a node without processors, no nodes, processors switched off, 64, 96 and 128 processors.
+Three real Intel OpenMP libraries (2021, 2022) with six settings, one and two nodes: start and thread placement the same as on 278; they do not call the function. Wine's tests kernel32 process, virtual, sync and ntdll info, 64 and 32 bit: the
+same results as 278.
+Not tested: the OpenMP version that shows the error and the program itself (not in the lab; a stand-in that makes the same two calls stops on 278 and runs now), a real machine with several nodes, Windows side by side.
+
+Kill switch: NEUTRON_NUMA_API=0 (the old answers). Modules: kernelbase.dll, kernel32.dll, x86_64 and i386.
+
+--- a/dlls/kernel32/process.c
++++ b/dlls/kernel32/process.c
+@@ -771,24 +771,76 @@
+     return TRUE;
+ }
+ 
++BOOL WINAPI GetNumaHighestNodeNumber( ULONG *node );  /* not in our headers */
++
++/* NEUTRON numa-api, see kernelbase/memory.c. Kill switch NEUTRON_NUMA_API=0: the old answers. */
++static BOOL neutron_numa_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        WCHAR env[4];
++        DWORD err = GetLastError();
++        enabled = !(GetEnvironmentVariableW( L"NEUTRON_NUMA_API", env, ARRAY_SIZE(env) ) == 1 && env[0] == '0');
++        SetLastError( err );
++    }
++    return enabled;
++}
++
+ /**********************************************************************
+  *           GetNumaNodeProcessorMask     (KERNEL32.@)
+  */
+ BOOL WINAPI GetNumaNodeProcessorMask(UCHAR node, PULONGLONG mask)
+ {
+-    FIXME("(%c %p): stub\n", node, mask);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    PROCESSOR_NUMBER current;
++    GROUP_AFFINITY affinity;
++
++    TRACE("(%u %p)\n", node, mask);
++
++    if (!neutron_numa_enabled())
++    {
++        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++        return FALSE;
++    }
++    if (!mask)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!GetNumaNodeProcessorMaskEx( node, &affinity )) return FALSE;
++
++    /* only for a node in the group of the calling thread, else 0 */
++    GetCurrentProcessorNumberEx( &current );
++    *mask = affinity.Group == current.Group ? affinity.Mask : 0;
++    return TRUE;
+ }
+ 
+-/**********************************************************************
+- *           GetNumaAvailableMemoryNode     (KERNEL32.@)
+- */
+-BOOL WINAPI GetNumaAvailableMemoryNode(UCHAR node, PULONGLONG available_bytes)
++/* Free memory of one node of several: free pages only, without the file cache, as documented. */
++static BOOL neutron_get_node_free_memory( USHORT node, ULONGLONG *bytes )
+ {
+-    FIXME("(%c %p): stub\n", node, available_bytes);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    WCHAR path[80];
++    char buffer[4096], *p;
++    DWORD size;
++    HANDLE file;
++    BOOL ret;
++
++    swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix\\sys\\devices\\system\\node\\node%u\\meminfo", node );
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ret = ReadFile( file, buffer, sizeof(buffer) - 1, &size, NULL );
++    CloseHandle( file );
++    if (!ret) return FALSE;
++    buffer[size] = 0;
++    if (!(p = strstr( buffer, "MemFree:" )))
++    {
++        SetLastError( ERROR_NOT_SUPPORTED );
++        return FALSE;
++    }
++    for (p += 8; *p == ' '; p++) ;
++    for (*bytes = 0; *p >= '0' && *p <= '9'; p++) *bytes = *bytes * 10 + *p - '0';
++    *bytes *= 1024;
++    return TRUE;
+ }
+ 
+ /**********************************************************************
+@@ -796,36 +848,139 @@
+  */
+ BOOL WINAPI GetNumaAvailableMemoryNodeEx(USHORT node, PULONGLONG available_bytes)
+ {
+-    FIXME("(%hu %p): stub\n", node, available_bytes);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    MEMORYSTATUSEX status;
++    GROUP_AFFINITY affinity;
++    ULONG highest;
++
++    TRACE("(%hu %p)\n", node, available_bytes);
++
++    if (!neutron_numa_enabled())
++    {
++        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++        return FALSE;
++    }
++    if (!available_bytes)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!GetNumaHighestNodeNumber( &highest )) return FALSE;
++    if (node > highest)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (highest)
++    {
++        if (neutron_get_node_free_memory( node, available_bytes )) return TRUE;
++        /* a number that is not in use has no memory */
++        if (GetLastError() != ERROR_PATH_NOT_FOUND && GetLastError() != ERROR_FILE_NOT_FOUND) return FALSE;
++        if (!GetNumaNodeProcessorMaskEx( node, &affinity )) return FALSE;
++        if (affinity.Mask)
++        {
++            SetLastError(ERROR_NOT_SUPPORTED);
++            return FALSE;
++        }
++        *available_bytes = 0;
++        return TRUE;
++    }
++
++    /* one node: the available memory of the system */
++    status.dwLength = sizeof(status);
++    if (!GlobalMemoryStatusEx( &status )) return FALSE;
++    *available_bytes = status.ullAvailPhys;
++    return TRUE;
++}
++
++/**********************************************************************
++ *           GetNumaAvailableMemoryNode     (KERNEL32.@)
++ */
++BOOL WINAPI GetNumaAvailableMemoryNode(UCHAR node, PULONGLONG available_bytes)
++{
++    return GetNumaAvailableMemoryNodeEx( node, available_bytes );
+ }
+ 
+ /***********************************************************************
+- *           GetNumaProcessorNode (KERNEL32.@)
++ *           GetNumaProcessorNodeEx (KERNEL32.@)
+  */
+-BOOL WINAPI GetNumaProcessorNode(UCHAR processor, PUCHAR node)
++BOOL WINAPI GetNumaProcessorNodeEx(PPROCESSOR_NUMBER processor, PUSHORT node_number)
+ {
+-    TRACE("(%d, %p)\n", processor, node);
++    GROUP_AFFINITY affinity;
++    ULONG node, highest;
+ 
+-    if (processor < system_info.NumberOfProcessors)
++    TRACE("(%p, %p)\n", processor, node_number);
++
++    if (!neutron_numa_enabled())
++    {
++        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++        return FALSE;
++    }
++    if (!processor || !node_number)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++
++    if (processor->Number < 8 * sizeof(affinity.Mask))
+     {
+-        *node = 0;
++        if (!GetNumaHighestNodeNumber( &highest )) return FALSE;
++        for (node = 0; node <= highest; node++)
++        {
++            if (!GetNumaNodeProcessorMaskEx( node, &affinity )) return FALSE;
++            if (affinity.Group != processor->Group || !(affinity.Mask & ((KAFFINITY)1 << processor->Number))) continue;
++            *node_number = node;
++            return TRUE;
++        }
++    }
++
++    /* A processor that counts but is in no mask (more processors than a mask has bits, or one of them is switched off) is in node 0,
++     * as in GetSystemCpuSetInformation. */
++    if (!processor->Group && processor->Number < system_info.NumberOfProcessors)
++    {
++        *node_number = 0;
+         return TRUE;
+     }
+ 
+-    *node = 0xFF;
++    *node_number = 0xffff;
+     SetLastError(ERROR_INVALID_PARAMETER);
+     return FALSE;
+ }
+ 
+ /***********************************************************************
+- *           GetNumaProcessorNodeEx (KERNEL32.@)
++ *           GetNumaProcessorNode (KERNEL32.@)
+  */
+-BOOL WINAPI GetNumaProcessorNodeEx(PPROCESSOR_NUMBER processor, PUSHORT node_number)
++BOOL WINAPI GetNumaProcessorNode(UCHAR processor, PUCHAR node)
+ {
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    PROCESSOR_NUMBER number;
++    USHORT node_number;
++    BOOL ret;
++
++    TRACE("(%d, %p)\n", processor, node);
++
++    if (!neutron_numa_enabled())
++    {
++        if (processor < system_info.NumberOfProcessors)
++        {
++            *node = 0;
++            return TRUE;
++        }
++        *node = 0xFF;
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!node)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++
++    /* the number counts within the group of the calling thread */
++    GetCurrentProcessorNumberEx( &number );
++    number.Number = processor;
++    number.Reserved = 0;
++    ret = GetNumaProcessorNodeEx( &number, &node_number );
++    *node = ret ? node_number : 0xFF;
++    return ret;
+ }
+ 
+ /***********************************************************************
+@@ -833,8 +988,23 @@
+  */
+ BOOL WINAPI GetNumaProximityNode(ULONG  proximity_id, PUCHAR node_number)
+ {
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    USHORT node;
++
++    TRACE("(%lu, %p)\n", proximity_id, node_number);
++
++    if (!neutron_numa_enabled())
++    {
++        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++        return FALSE;
++    }
++    if (!node_number)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!GetNumaProximityNodeEx( proximity_id, &node )) return FALSE;
++    *node_number = node;
++    return TRUE;
+ }
+ 
+ /**********************************************************************
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -1576,13 +1576,95 @@
+ }
+ 
+ 
++/*
++ * NEUTRON numa-api: the NUMA functions answer from the same list as GetLogicalProcessorInformationEx( RelationNumaNode ), so that
++ * they cannot disagree with it. OpenMP libraries and the C++ concurrency runtime ask for every node from 0 to the highest number and
++ * some stop the program when one answer fails.
++ * Kill switch NEUTRON_NUMA_API=0 (also read in kernel32/process.c): node 0 only, everything else ERROR_CALL_NOT_IMPLEMENTED, as before.
++ */
++static BOOL neutron_numa_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        WCHAR env[4];
++        DWORD err = GetLastError();
++        enabled = !(GetEnvironmentVariableW( L"NEUTRON_NUMA_API", env, ARRAY_SIZE(env) ) == 1 && env[0] == '0');
++        SetLastError( err );
++    }
++    return enabled;
++}
++
++/* The highest node number, and the processors of one node: mask 0 if the node has none, or if the number is not in use. */
++static BOOL neutron_get_numa_node( USHORT node, ULONG *highest, GROUP_AFFINITY *affinity )
++{
++    LOGICAL_PROCESSOR_RELATIONSHIP relationship = RelationNumaNode;
++    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info, *entry;
++    BOOL found = FALSE;
++    NTSTATUS status;
++    ULONG pos, len = 0;
++
++    *highest = 0;
++    memset( affinity, 0, sizeof(*affinity) );
++
++    status = NtQuerySystemInformationEx( SystemLogicalProcessorInformationEx, &relationship, sizeof(relationship),
++                                         NULL, 0, &len );
++    if (status != STATUS_INFO_LENGTH_MISMATCH || !len)
++    {
++        /* No node is listed (/sys is not readable in full, say). Windows always has at least node 0: all processors are there. */
++        SYSTEM_BASIC_INFORMATION basic;
++
++        if ((status = NtQuerySystemInformation( SystemBasicInformation, &basic, sizeof(basic), NULL )))
++            return set_ntstatus( status );
++        if (!node) affinity->Mask = basic.ActiveProcessorsAffinityMask;
++        return TRUE;
++    }
++
++    if (!(info = HeapAlloc( GetProcessHeap(), 0, len )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    status = NtQuerySystemInformationEx( SystemLogicalProcessorInformationEx, &relationship, sizeof(relationship),
++                                         info, len, &len );
++    for (pos = 0; !status && pos < len; pos += entry->Size)
++    {
++        entry = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((char *)info + pos);
++        if (entry->Relationship != RelationNumaNode) continue;
++        *highest = max( *highest, entry->NumaNode.NodeNumber );
++        if (found || entry->NumaNode.NodeNumber != node) continue;
++        affinity->Mask  = entry->NumaNode.GroupMask.Mask;
++        affinity->Group = entry->NumaNode.GroupMask.Group;
++        found = TRUE;
++    }
++    HeapFree( GetProcessHeap(), 0, info );
++    return set_ntstatus( status );
++}
++
++
+ /**********************************************************************
+  *             GetNumaHighestNodeNumber   (kernelbase.@)
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH GetNumaHighestNodeNumber( ULONG *node )
+ {
+-    FIXME( "semi-stub: %p\n", node );
+-    *node = 0;
++    GROUP_AFFINITY affinity;
++    ULONG highest;
++
++    TRACE_(virtual)( "%p\n", node );
++
++    if (!neutron_numa_enabled())
++    {
++        *node = 0;
++        return TRUE;
++    }
++    if (!node)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!neutron_get_numa_node( 0, &highest, &affinity )) return FALSE;
++    *node = highest;
+     return TRUE;
+ }
+ 
+@@ -1592,19 +1674,63 @@
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH GetNumaNodeProcessorMaskEx( USHORT node, GROUP_AFFINITY *mask )
+ {
+-    FIXME( "stub: %hu %p\n", node, mask );
+-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    GROUP_AFFINITY affinity;
++    ULONG highest;
++
++    TRACE_(virtual)( "%hu %p\n", node, mask );
++
++    if (!neutron_numa_enabled())
++    {
++        SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
++        return FALSE;
++    }
++    if (!mask)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!neutron_get_numa_node( node, &highest, &affinity )) return FALSE;
++    if (node > highest)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    /* a number that is not in use is a node without processors: success, no bit set */
++    *mask = affinity;
++    return TRUE;
+ }
+ 
+ 
+ /***********************************************************************
+  *             GetNumaProximityNodeEx   (kernelbase.@)
++ *
++ * The firmware's proximity numbers are not visible to a Linux program; the kernel numbers its nodes in the order in which it meets them.
++ * So the numbers are taken as the same, which is right for one node and for firmware that counts from 0.
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH GetNumaProximityNodeEx( ULONG proximity_id, USHORT *node )
+ {
+-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    ULONG highest;
++
++    TRACE_(virtual)( "%lu %p\n", proximity_id, node );
++
++    if (!neutron_numa_enabled())
++    {
++        SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
++        return FALSE;
++    }
++    if (!node)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!GetNumaHighestNodeNumber( &highest )) return FALSE;
++    if (proximity_id > highest)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    *node = proximity_id;
++    return TRUE;
+ }
+ 
+ 
