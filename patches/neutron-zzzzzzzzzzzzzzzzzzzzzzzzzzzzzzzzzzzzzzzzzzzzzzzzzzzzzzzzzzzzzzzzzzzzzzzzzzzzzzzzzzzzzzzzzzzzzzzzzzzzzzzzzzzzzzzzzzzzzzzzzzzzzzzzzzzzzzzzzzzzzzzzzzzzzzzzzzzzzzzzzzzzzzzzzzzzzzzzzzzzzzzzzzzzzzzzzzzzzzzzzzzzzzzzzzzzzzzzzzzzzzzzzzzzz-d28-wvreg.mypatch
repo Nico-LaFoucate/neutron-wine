@@ -1,0 +1,106 @@
+dcomp + winewayland: a page's 64th drop-down list is not black, and closed lists give their memory back (dcomp-registry-reuse)
+
+Browsers draw in a process of their own. dcomp writes each frame into a named section and lists the window in a registry section, and a thread of
+winewayland in the process that owns the top-level window draws it. Every list, menu and tooltip a page opens is a new window. The registry has
+64 places that were never given back on Wayland: from the 64th on a list was a black box until the program was started again.
+The thread also never let go of a window: a view of 2 x 4096 x 2304 x 4 bytes (72 MB of address space) stayed for each of them, 63 in the browser process
+and 63 in its GPU process after 80 lists. A 32-bit process had none left after 51 windows. And when a window got the handle of an older one, the thread drew
+the older one's last frame into it.
+
+On Windows DWM forgets what a window showed when the window is destroyed.
+
+Now a new window takes the place of one that no longer exists, as x11-dcomp-reader does on X11, and the reader closes the view and the section
+of a window that is gone, before it looks at the registry. It looks at its own list for that, not at the registry, where the place may have a new
+owner already. The writer has always given its section back (dead-window reap, target release).
+
+How tested: nested desktops, software rendering, no card, WebView2 154 in a program's window. 80 drop-down lists one after the other, a picture of each, this / without:
+KWin: all 80 right in 4 runs / 64 to 80 black in 2 runs, and in 1 with the switch off; GNOME 51: all 80 right in 1 run. The page still updates after the
+80th in all of them. Views at the 80th: browser process 1 / 63, GPU process 5 / 66.
+build/tests/dcomp-registry/regx.c (a program that publishes frames itself), 100 windows, 2 runs / 1 run: 64-bit 0 wrong / wrong from the 65th; 32-bit 0 wrong /
+wrong from the 52nd. A window with the handle of an older one (after 65,534 windows): its own frame in both; without a frame, 32-bit: itself / the old frame.
+Not covered: 64 windows with frames at the same time (a line "neutron-registry: no place" in the log now). The thread in the GPU process still opens and draws
+the frames of windows that another process shows, as before: work without a result.
+Not tested: a real application, a graphics card, a 32-bit browser. Needs x11-dcomp-reader (d25). Kill switch NEUTRON_DCOMP_REGISTRY_REUSE=0.
+
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -240,6 +240,20 @@
+     if (publish && p->x11_reader_event) SetEvent(p->x11_reader_event);
+ }
+ 
++/* NEUTRON dcomp-registry-reuse: the registry's places are given back on Wayland too. winewayland's reader lets go of a
++ * window that no longer exists, so a new window may take its place. Kill switch NEUTRON_DCOMP_REGISTRY_REUSE=0. */
++static BOOL neutron_registry_reuse(void)
++{
++    static int gate = -1;
++
++    if (gate < 0)
++    {
++        char b[8];
++        gate = (GetEnvironmentVariableA("NEUTRON_DCOMP_REGISTRY_REUSE", b, sizeof(b)) && b[0] == '0') ? 0 : 1;
++    }
++    return gate || neutron_x11_reader;
++}
++
+ static void neutron_registry_add(HWND hwnd)
+ {
+     HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+@@ -263,7 +277,7 @@
+             reg->hwnds[reg->count] = (DWORD)(ULONG_PTR)hwnd;
+             InterlockedIncrement(&reg->count);
+         }
+-        else if (i == reg->count && neutron_x11_reader)
++        else if (i == reg->count && neutron_registry_reuse())
+         {
+             /* full: every list a page opens is a new window, take the place of one that is gone */
+             for (i = 0; i < NEUTRON_REG_MAX; i++)
+@@ -272,6 +286,7 @@
+                 if (IsWindow((HWND)(ULONG_PTR)old)) continue;
+                 if (InterlockedCompareExchange((LONG *)&reg->hwnds[i], (DWORD)(ULONG_PTR)hwnd, old) == old) break;
+             }
++            if (i == NEUTRON_REG_MAX) ERR("neutron-registry: no place for window %p, %u windows are listed\n", hwnd, i);
+         }
+         UnmapViewOfFile(reg);
+     }
+--- a/dlls/winewayland.drv/dllmain.c
++++ b/dlls/winewayland.drv/dllmain.c
+@@ -264,6 +264,31 @@
+     }
+ }
+ 
++/* NEUTRON dcomp-registry-reuse: let go of windows that no longer exist. Every list, menu and tooltip of a page is a
++ * window of its own, and each view takes 2 x 4096 x 2304 x 4 bytes of address space (72 MB) for as long as it is kept.
++ * The section is opened by the window's handle, so this also has to happen before a new window can get the same handle.
++ * The registry entry may have gone to another window by now, so look at our own list. Kill switch: see dcomp. */
++static void neutron_consumer_reap(void)
++{
++    static int on = -1;
++    int i;
++
++    if (on < 0)
++    {
++        WCHAR v[4];
++        on = !(GetEnvironmentVariableW(L"NEUTRON_DCOMP_REGISTRY_REUSE", v, ARRAY_SIZE(v)) && v[0] == '0');
++    }
++    if (!on) return;
++    for (i = 0; i < NEUTRON_REG_MAX; i++)
++    {
++        if (!neutron_slots[i].hwnd || IsWindow(neutron_slots[i].hwnd)) continue;
++        neutron_consumer_hide(neutron_slots[i].hwnd);
++        UnmapViewOfFile(neutron_slots[i].view);
++        CloseHandle(neutron_slots[i].map);
++        memset(&neutron_slots[i], 0, sizeof(neutron_slots[i]));
++    }
++}
++
+ /* NEUTRON 2026-11-11 (Ableton Live Learn View): this consumer runs on its own thread, in the process-default DPI
+  * awareness. Live sets its process DPI-unaware and makes only its UI thread per-monitor aware, so GetClientRect here
+  * returned the 96-dpi (logical) size of the per-monitor-aware Intermediate D3D Window -- 295x1081 for 516x1892 at
+@@ -411,6 +436,7 @@
+         {
+             LONG n = reg->count, i;
+             if (n > NEUTRON_REG_MAX) n = NEUTRON_REG_MAX;
++            neutron_consumer_reap();
+             for (i = 0; i < n; i++)
+             {
+                 HWND hwnd = (HWND)(ULONG_PTR)reg->hwnds[i];

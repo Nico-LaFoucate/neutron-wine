@@ -1,0 +1,244 @@
+winewayland, win32u: a window that keeps its pixel size gets the right size on a monitor of another scale, and stops flipping between two (follow-settle)
+
+A program that does not resize itself on WM_DPICHANGED (most small tools) was dragged to a monitor of another scale: about one time in six it kept
+the size on screen of the monitor before, with the mouse beside the picture, until it painted again. And while such a window lay across the border it
+changed from one monitor to the other and back without end, thousands of times a second, also with the mouse button released.
+
+Two causes. follow-output tells Win32 the new monitor, but the surface got its new size on screen only with the next commit, and a program that kept
+its size has nothing to paint. Now the driver commits the new size itself after a follow, once, when the program kept its size (a program that
+resizes itself commits its own frame as before: one size change, no extra commit).
+The flipping is a loop: with the dpi the size on screen changes, the compositor picks the window's output by its middle, and the new size puts the
+middle back on the other output. Now the way straight back (within 500 ms, window kept its pixel size) is held, and tried again after 0.6, 1.2 and
+2.4 s and when the drag ends; while it is held the window keeps the dpi, size and mouse of the monitor it has, which agree with each other.
+Also: the hold of follow-atomic compared times without a sign and could end at once when the stored time lay 1 ms ahead.
+Known limit: a window left lying across the border can keep the scale of the monitor that has the smaller part of it. A program that asks for its
+layout every time is not touched.
+
+How tested: nested KWin, 100 and 175 %, windows of 2300x1200 and 1200x700, mouse drags to the other monitor and back: program that keeps its size 104 of
+104 right (11.10-277: 75 of 88), dpi changes per drag 1 (277: medians of 175 to 551, up to 1139); program that obeys WM_DPICHANGED 48 of 48 (277 the same), with one
+size change as with 277; program that resizes itself 150 ms late: 3 sizes in a drag (277: more than 59). At rest across the border: still after at most 4
+changes (277: about 9000 in 3 s, without end). Nested GNOME, 100 and 200 %: 16 of 16 and 16 of 16, as with 277, which does not flip there.
+Places, sweeps, tiles, full screen on both desktops and user32 win tests (64 and 32 bit): as with 277.
+Not tested: a graphics card, three monitors. Kill switches NEUTRON_FOLLOW_COMMIT=0 (the commit), NEUTRON_FOLLOW_SETTLE=0 (the hold).
+
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -4344,6 +4344,11 @@
+             case SYSTEM_TIMER_TRACK_MOUSE:
+                 update_mouse_tracking_info( msg->hwnd );
+                 return 0;
++
++            case SYSTEM_TIMER_NEUTRON_DRIVER: /* NEUTRON follow-settle: once per NtUserSetSystemTimer */
++                NtUserKillSystemTimer( msg->hwnd, SYSTEM_TIMER_NEUTRON_DRIVER );
++                user_driver->pWindowMessage( msg->hwnd, WM_SYSTIMER, msg->wParam, 0 );
++                return 0;
+         }
+     }
+ 
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -35,6 +35,7 @@
+ enum system_timer_id
+ {
+     SYSTEM_TIMER_TRACK_MOUSE = 0xfffa,
++    SYSTEM_TIMER_NEUTRON_DRIVER = 0xfff9,   /* NEUTRON follow-settle: set by the user driver (NEUTRON_DRIVER_TIMER) */
+     SYSTEM_TIMER_CARET = 0xffff,
+ };
+ 
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -550,6 +550,11 @@
+     uint32_t neutron_followed_output;   /* NEUTRON follow-once: the output follow-output-normal last settled on */
+     DWORD neutron_follow_time;          /* NEUTRON app-move: tick of the last follow-output-normal move (the user's) */
+     DWORD neutron_follow_hold;          /* NEUTRON follow-atomic: tick while a follow's move + WM_DPICHANGED run (no commit) */
++    /* NEUTRON follow-settle: the last follow the application answered by keeping its size in pixels: its tick (0: none)
++     * and the Win32 monitor it left; how often the held-back follow was tried again */
++    DWORD neutron_fs_tick;
++    HMONITOR neutron_fs_left;
++    int neutron_fs_tries;
+     DWORD neutron_app_move_time;        /* NEUTRON app-move: tick of the last app move handled (rate limit) */
+     DWORD neutron_app_move_n;           /* NEUTRON app-move: app moves handled in the last 10 s */
+     /* NEUTRON owned-sendback (wayland_surface.c): an owned toplevel's place as the compositor last showed it while
+@@ -772,7 +777,7 @@
+ static inline BOOL neutron_follow_held(const struct wayland_surface *surface)
+ {
+     return surface->neutron_follow_hold && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
+-           NtGetTickCount() - surface->neutron_follow_hold < 1000;
++           (int)(NtGetTickCount() - surface->neutron_follow_hold) < 1000;   /* signed: the stored tick is rounded up to odd */
+ }
+ 
+ BOOL neutron_resize_trace(void);                                  /* NEUTRON resize-trace */
+@@ -1206,6 +1211,8 @@
+ #define NEUTRON_CHECK_MONITOR_LIST ((LPARAM)1)
+ BOOL neutron_monitor_list_is_current(void);
+ void WAYLAND_SetDesktopWindow(HWND hwnd);
++/* NEUTRON follow-settle: win32u's SYSTEM_TIMER_NEUTRON_DRIVER, delivered once as WM_SYSTIMER to WAYLAND_WindowMessage */
++#define NEUTRON_DRIVER_TIMER 0xfff9
+ /* NEUTRON workarea-edges (wayland_workarea.c) */
+ BOOL neutron_workarea_edges_on(void);
+ BOOL neutron_workarea_edges(const char *name, int lx, int ly, int lw, int lh, int mode_w, int mode_h, RECT *work);
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -5202,8 +5202,121 @@
+     if (data->wayland_surface) data->wayland_surface->neutron_follow_hold = hold ? (NtGetTickCount() | 1) : 0;
+     wayland_win_data_release(data);
+ }
++
++/* NEUTRON follow-commit (2026-12-27): the follow above moved the window to a monitor of another dpi with nothing
++ * committed, and "the next commit" was left to whoever comes: a program that resizes on WM_DPICHANGED paints, and KWin
++ * mostly sends a configure for the new scale, whose ack commits. When that configure had been handled before the follow
++ * and the program kept its size, nobody did: the window stayed at the old scale (2300 px shown as 2292 points on the 175 %
++ * monitor instead of 1310, the mouse up to 419 px beside the picture) until its next paint. The window has its size and its
++ * content; only the viewport is of the old scale, so it is set and committed here. A window whose size changed is left to
++ * its paint: the old content at the new size is the flicker follow-atomic removed. Kill switch NEUTRON_FOLLOW_COMMIT=0. */
++static void neutron_follow_commit(HWND hwnd, const RECT *before)
++{
++    static int on = -1;
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    int dw, dh, w, h;
++
++    if (on < 0) on = neutron_gate("NEUTRON_FOLLOW_COMMIT", TRUE);
++    if (!on || !(data = wayland_win_data_get(hwnd))) return;
++    w = data->rects.window.right - data->rects.window.left;
++    h = data->rects.window.bottom - data->rects.window.top;
++    if ((surface = data->wayland_surface) && surface->wl_surface && wayland_surface_is_toplevel(surface) &&
++        surface->current.serial && surface->content_width > 0 && w == before->right - before->left &&
++        h == before->bottom - before->top)
++    {
++        dw = surface->neutron_rt_dw;
++        dh = surface->neutron_rt_dh;
++        wayland_win_data_get_config(data, &surface->window);
++        if (wayland_surface_reconfigure(surface) && (surface->neutron_rt_dw != dw || surface->neutron_rt_dh != dh))
++        {
++            neutron_surface_commit(surface);
++            wl_display_flush(process_wayland.wl_display);
++            ERR("neutron-follow-commit: hwnd=%p %dx%d px kept its size: shown at scale %.4f as %dx%d (was %dx%d)\n", hwnd, w,
++                h, surface->window.scale, surface->neutron_rt_dw, surface->neutron_rt_dh, dw, dh);
++        }
++    }
++    wayland_win_data_release(data);
++}
++
+ static __thread BOOL neutron_follow_force;   /* NEUTRON app-move fallback: follow even onto an output followed before */
+ 
++/* NEUTRON follow-settle (2026-12-27). A window that keeps its size in pixels when its dpi changes (a program that ignores
++ * WM_DPICHANGED) changes its size on SCREEN with every follow: 1200 px are 1200 points on the 100 % monitor and 686 on the
++ * 175 % one. The compositor takes the window's output from where its middle is, and the middle moves with that size: near
++ * the border the window at 1200 points has its middle on the second monitor and at 686 points on the first, each follow
++ * asks for the next one. MEASURED (KWin): 280 to 700 dpi changes in one drag across the border, and a window left standing
++ * there never stopped: about 3000 dpi changes a second for as long as it was open. On Windows a window's rect does not
++ * depend on the monitor's dpi and there is one change per crossing.
++ * So a follow back to the monitor such a window just left (within NEUTRON_FS_MS) is not made: the window stays where it is,
++ * complete at that monitor's scale. It is tried again a little later, NEUTRON_FS_TRIES times with a growing pause (the
++ * user may really have gone back, or dragged on), and at the release of the user's drag; every output event of the
++ * compositor after the pause is followed as before. A program that resizes for the new dpi keeps its size on screen and is
++ * not affected. Kill switch NEUTRON_FOLLOW_SETTLE=0. */
++#define NEUTRON_FS_MS 500
++#define NEUTRON_FS_TRIES 3
++static __thread BOOL neutron_fs_timer;   /* the check runs from the timer */
++
++static BOOL neutron_follow_settle_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_FOLLOW_SETTLE", TRUE);
++    return on;
++}
++
++/* window thread, a follow onto monitor `to` is about to be made: TRUE when it is held back */
++static BOOL neutron_follow_settle(HWND hwnd, HMONITOR to)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    BOOL held = FALSE;
++    int tries = 0;
++
++    if (neutron_follow_force || !neutron_follow_settle_on() || !(data = wayland_win_data_get(hwnd))) return FALSE;
++    if ((surface = data->wayland_surface))
++    {
++        held = surface->neutron_fs_tick && surface->neutron_fs_left == to &&
++               (int)(NtGetTickCount() - surface->neutron_fs_tick) < NEUTRON_FS_MS;
++        if (held) tries = surface->neutron_fs_tries++;
++        else if (!neutron_fs_timer) surface->neutron_fs_tries = 0;
++    }
++    wayland_win_data_release(data);
++    if (!held) return FALSE;
++    if (tries < NEUTRON_FS_TRIES) NtUserSetSystemTimer(hwnd, NEUTRON_DRIVER_TIMER, (NEUTRON_FS_MS + 100) << tries);
++    ERR("neutron-follow-settle: hwnd=%p kept its size in pixels and just left the monitor the compositor now has it on: "
++        "stays, %s\n", hwnd, tries < NEUTRON_FS_TRIES ? "tried again later" : "settled");
++    return TRUE;
++}
++
++/* the user's drag is over: a follow held back during it is tried again, with a full count */
++static void neutron_follow_settle_released(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    BOOL again = FALSE;
++
++    if (!neutron_follow_settle_on() || !(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface && (again = data->wayland_surface->neutron_fs_tries != 0))
++        data->wayland_surface->neutron_fs_tries = 0;
++    wayland_win_data_release(data);
++    if (again) NtUserPostMessage(hwnd, WM_WAYLAND_FOLLOW_OUTPUT, 0, 0);
++}
++
++/* the follow is done: did the application keep its size in pixels? */
++static void neutron_follow_settle_done(HWND hwnd, HMONITOR left, const RECT *before, const RECT *after)
++{
++    struct wayland_win_data *data;
++    BOOL kept = after->right - after->left == before->right - before->left &&
++                after->bottom - after->top == before->bottom - before->top;
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface)
++    {
++        data->wayland_surface->neutron_fs_tick = kept ? (NtGetTickCount() | 1) : 0;
++        data->wayland_surface->neutron_fs_left = left;
++    }
++    wayland_win_data_release(data);
++}
++
+ static uint32_t neutron_followed_output(HWND hwnd, BOOL set, uint32_t id)
+ {
+     struct wayland_win_data *data;
+@@ -5438,6 +5551,11 @@
+         NtUserPostMessage(hwnd, WM_WAYLAND_APP_MOVE, 0, 0);
+         return;
+     }
++    if (neutron_follow_settle(hwnd, out_mon))   /* NEUTRON follow-settle */
++    {
++        NtUserSetThreadDpiAwarenessContext(context);
++        return;
++    }
+     if (out_scale > 0.0 && cur_scale > 0.0) r = out_scale / cur_scale;
+     nw = min((LONG)floor(w * r + 0.5), out_mi.rcWork.right - out_mi.rcWork.left);
+     nh = min((LONG)floor(h * r + 0.5), out_mi.rcWork.bottom - out_mi.rcWork.top);
+@@ -5491,6 +5609,8 @@
+         }
+         ERR("neutron-follow-atomic: hwnd=%p moved and resized for the new dpi before its next commit: %s\n", hwnd,
+             wine_dbgstr_rect(&done));
++        neutron_follow_settle_done(hwnd, win_mon, &win, &done);   /* NEUTRON follow-settle */
++        neutron_follow_commit(hwnd, &win);   /* NEUTRON follow-commit */
+     }
+     neutron_in_follow = FALSE;
+ }
+@@ -8235,6 +8355,11 @@
+     case WM_WAYLAND_FOLLOW_OUTPUT:
+         wayland_window_follow_output(hwnd);
+         return 0;
++    case WM_SYSTIMER:   /* NEUTRON follow-settle: NEUTRON_DRIVER_TIMER */
++        neutron_fs_timer = TRUE;
++        wayland_window_follow_output(hwnd);
++        neutron_fs_timer = FALSE;
++        return 0;
+     case WM_WAYLAND_APP_MOVE:
+         neutron_app_move(hwnd);
+         return 0;
+@@ -8246,6 +8371,7 @@
+         else neutron_kp_place(hwnd, "moved by the application", FALSE);
+         return 0;
+     case WM_WAYLAND_KWIN_READBACK:
++        if (!wp) neutron_follow_settle_released(hwnd);   /* NEUTRON follow-settle */
+         if (wp == 5)   /* NEUTRON snap-drag-keep: the restore the user's drag started is committed */
+         {
+             if (neutron_snap_drag_on() && neutron_kp_move_running(hwnd))

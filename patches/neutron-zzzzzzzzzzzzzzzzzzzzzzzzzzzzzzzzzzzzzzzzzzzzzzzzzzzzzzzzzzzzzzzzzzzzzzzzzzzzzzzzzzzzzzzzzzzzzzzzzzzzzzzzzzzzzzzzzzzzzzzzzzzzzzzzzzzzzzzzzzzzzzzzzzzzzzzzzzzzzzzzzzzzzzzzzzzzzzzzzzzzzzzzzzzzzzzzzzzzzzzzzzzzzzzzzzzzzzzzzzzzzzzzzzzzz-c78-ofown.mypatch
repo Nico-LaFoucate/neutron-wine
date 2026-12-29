@@ -1,0 +1,212 @@
+winewayland: an owned window shown while its owner is off screen is a toplevel, not a subsurface (GitHub neutron-wine#12)
+
+Reported (QuickBooks Desktop Pro 2020 QBooks/setup.exe, 11.10-260): "only the 160x31 proxy appears; the 701x398
+dialog is completely invisible". setup.exe minimizes a task-bar proxy owner, then shows its installer dialog
+(style 84080044 = WS_POPUP|WS_CLIPSIBLINGS|WS_SYSMENU, no caption; ex 00010000; 701x398) owned by it. With
+NEUTRON_OWNED_SUBSURFACE=0 the dialog maps as a toplevel and works. The 160x31 is Win32's minimized rect
+(-32000,-32000 160x31), not the proxy's own size.
+
+Mechanism. The owned-subsurface rule (zzzzzzzzzzm) makes an owned, managed window a wl_subsurface of its owner when
+the owner is "visible" -- and a minimized window is WS_VISIBLE. A subsurface is on screen only while its parent is,
+so the dialog of a minimized owner is invisible until the owner is restored. The same rule loses a second case: an
+owner that is hidden or never shown leaves the dialog a toplevel (visible), but when the owner is then shown the
+dialog's next WindowPosChanged re-roles the MAPPED dialog into a subsurface; re-roling recreates the surface and
+the new subsurface stayed empty (dialog gone while Win32 has it WS_VISIBLE).
+
+Windows. An owned window is on screen exactly while it is WS_VISIBLE. The owner's state reaches it only through
+Win32: minimizing the owner from its system menu or the task bar hides its visible popups (ShowOwnedPopups FALSE,
+WM_SHOWWINDOW SW_PARENTCLOSING), restoring shows them again (SW_PARENTOPENING). A window shown while its owner is
+minimized, hidden or not yet shown is on screen on its own, and the owner coming back later does not move, hide or
+re-show it.
+
+Fix (Win32 state only, no geometry test):
+ 1. When the window is shown, the owner is a subsurface parent only if it is ON SCREEN: WS_VISIBLE and not
+    WS_MINIMIZE, and if the owner is itself a subsurface, its parent likewise. Otherwise the window is a toplevel
+    (an xdg child of the owner, as every owned toplevel already is).
+ 2. A window shown as a toplevel for that reason stays a toplevel while it stays shown; the owner's restore/show
+    does not re-role it. The next Win32 show (e.g. after SC_MINIMIZE/SC_RESTORE of the owner) decides afresh, and an
+    owner that is on screen by then gets it as a subsurface again.
+ 3. A window that is already a subsurface keeps that role when its owner is minimized later: it disappears and
+    returns with the owner, as Windows hides the owned windows of a minimized owner. An owner that becomes hidden
+    still releases it, as before.
+ 4. DefWindowProc's SC_RESTORE / SC_MAXIMIZE of an iconic window shows its owned popups (ShowOwnedPopups TRUE,
+    SW_PARENTOPENING) BEFORE it restores the window itself: they are shown because the owner is opening. An iconic
+    owner inside that system command counts as on screen (marked in WAYLAND_SysCommand, cleared by the owner's
+    first WindowPosChanged without WS_MINIMIZE), so a minimize/restore cycle brings the popups back as the
+    subsurfaces they were. Without rule 4 (first lab cut) every SC_RESTORE re-showed them as sticky toplevels.
+Kill switch NEUTRON_OWNED_OFFSCREEN_OWNER=0 (= 11.10-262 behavior). One neutron-ownedsub line per show when rule 1
+declines.
+
+Not covered. win32u hides owned popups only for SC_MINIMIZE (as upstream Wine); an application's own
+ShowWindow(owner, SW_MINIMIZE) leaves them WS_VISIBLE, so a toplevel from rule 1 stays on screen through that call
+(a subsurface goes with the owner). An SC_RESTORE the application refuses (WM_QUERYOPEN FALSE) leaves the rule-4 mark
+until the owner's next WindowPosChanged. Whether Windows hides owned windows for a programmatic SW_MINIMIZE is open:
+probe ownmin.exe ("min swfirst") answers it on Windows.
+
+Also not covered (lab, SOLID n=2): an owned window that rule 1 made a toplevel, whose owner the APPLICATION then
+minimizes and restores with ShowWindow (ownmin.exe "min swfirst" / "hidden swfirst", phases 4-5): it disappears with
+the owner and does not come back at the owner's SW_RESTORE (Win32 keeps it WS_VISIBLE) until Win32 next shows it.
+The owned-TOPLEVEL path has this on 262 too (NEUTRON_OWNED_SUBSURFACE=0, "hidden": lost at SW_MINIMIZE, not back at
+SW_RESTORE); the owner is restored as a new xdg_toplevel and nothing re-maps its owned toplevels.
+
+Lab (team/i12, nested KWin 175% + 200%, probe ownmin.exe, magenta-pixel count 1.5 s after each phase; the dialog is
+shown 1.5 s after the owner is set up; 7 phases: dialog shown, owner restored/shown, dialog moved, owner SC_MINIMIZE,
+SC_RESTORE, ShowWindow SW_MINIMIZE, SW_RESTORE). One runtime (262 + this winewayland.so), fix vs
+NEUTRON_OWNED_OFFSCREEN_OWNER=0, n=2 per variant, every run identical to its pair:
+  min / min2 / tool (owner minimized before the dialog): dialog shown  fix 6/6 visible, kill 0/6 (= 262, the report)
+  hidden / hide (owner never shown / hidden): after the owner is shown  fix 8/8 visible, kill 0/8 (262 re-role)
+  vis (owner on screen, the owned-subsurface case): fix = kill in all 7 phases (subsurface, unchanged)
+  SC_MINIMIZE hides / SC_RESTORE re-shows the dialog in every arm; after SC_RESTORE it is a SUBSURFACE again (rule 4)
+  swfirst orders: fix visible at phases 1-3 where kill loses it; phase 5 see "Also not covered" above.
+First cut without rule 4: phase 5 logged the dialog re-shown as a TOPLEVEL with owner style 34cf0000 (seen, n=1).
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -925,6 +925,8 @@
+     BOOL xmon_frame;      /* NEUTRON owned-frame: xmon_owner was declined because this window is an application frame */
+     BOOL xmon_parent;     /* NEUTRON owned-parent: xmon_owner is nevertheless this toplevel's xdg parent */
+     HWND neutron_oft_owner; /* NEUTRON owned-framed-toplevel: made a toplevel (not a subsurface) of this owner while mapped */
++    HWND neutron_offowner;  /* NEUTRON owned-offscreen-owner: shown as a toplevel because this owner was not on screen;
++                             * stays one while it is shown (#12) */
+     /* NEUTRON frame-fit: the Win32 window rect the last time frame-fit saw this window shown and normal (valid: seen);
+      * kept across hide/show and maximize, so a restore or re-show can tell whether the application placed it since */
+     RECT neutron_fit_seen;
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -2246,6 +2246,102 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON owned-offscreen-owner (GitHub neutron-wine#12). Kill switch NEUTRON_OWNED_OFFSCREEN_OWNER=0 (= 11.10-262).
++ *
++ * WHAT WAS SEEN. QuickBooks Desktop 2020's setup.exe minimizes a task-bar proxy window (Win32 gives an iconic window
++ * the 160x31 minimized rect) and then shows its 701x398 installer dialog (style 84080044, no caption) owned by it:
++ * "only the 160x31 proxy appears; the 701x398 dialog is completely invisible", and NEUTRON_OWNED_SUBSURFACE=0 shows
++ * it. The owned-subsurface rule made the dialog a wl_subsurface of the MINIMIZED owner, and a subsurface is on screen
++ * only while its parent is. Lab (ownmin.exe min / min2 / tool, 262): 0 dialog pixels until the owner is restored.
++ * Same rule, second loss: an owner that was hidden or never shown made the dialog a toplevel (visible), and when the
++ * owner was then shown, the dialog's next WindowPosChanged re-roled the MAPPED dialog into a subsurface -- destroyed
++ * and recreated -- which stayed empty: gone while Win32 had it visible (ownmin.exe hidden / hide, 262).
++ *
++ * WINDOWS. An owned window is on screen exactly while it is WS_VISIBLE. The owner's state reaches it only through
++ * Win32: minimizing the owner from its system menu or the task bar hides the owner's visible popups (ShowOwnedPopups
++ * FALSE, WM_SHOWWINDOW SW_PARENTCLOSING) and restoring it shows them again (SW_PARENTOPENING). A window shown while
++ * its owner is minimized, hidden or not yet shown is on screen on its own, and the owner coming back later does not
++ * move, hide or re-show it.
++ *
++ * SO. (1) When the window is shown, its owner is used as a subsurface parent only if the owner is ON SCREEN: visible
++ * and not minimized, and, if the owner is itself a subsurface, its parent likewise (Win32 state; no geometry test).
++ * Otherwise the window is a toplevel of its own (an xdg child of the owner, as every owned toplevel). (2) A window
++ * shown as a toplevel for that reason STAYS a toplevel while it stays shown: the owner's restore or show does not
++ * re-role it (Windows does nothing to it, and re-roling a mapped surface recreates it). The next time Win32 shows it
++ * (after SC_MINIMIZE / SC_RESTORE of the owner, or the application's own hide and show) the rule decides afresh and
++ * an owner that is on screen by then gets it as a subsurface again. (3) A window that is ALREADY a subsurface keeps
++ * that role when its owner is minimized later: it disappears with the owner, as Windows hides the owned windows of a
++ * minimized owner, and comes back with it. An owner that becomes hidden still releases it, as before.
++ *
++ * (4) DefWindowProc's SC_RESTORE / SC_MAXIMIZE of an iconic window shows its owned popups (ShowOwnedPopups TRUE,
++ * SW_PARENTOPENING) BEFORE it restores the window itself: they are shown BECAUSE the owner is opening. An iconic owner
++ * inside that system command counts as on screen, so the popups come back as the subsurfaces they were; the mark is
++ * set in WAYLAND_SysCommand and cleared by the owner's first WindowPosChanged without WS_MINIMIZE.
++ *
++ * NOT COVERED. win32u hides owned popups only for SC_MINIMIZE (as upstream Wine); an application's own
++ * ShowWindow(owner, SW_MINIMIZE) leaves them WS_VISIBLE. A toplevel from rule (1) therefore stays on screen through
++ * that call, where a subsurface would have gone with the owner. An SC_RESTORE that the application refuses
++ * (WM_QUERYOPEN FALSE) leaves the mark until the owner's next WindowPosChanged. Called with the win_data lock held. */
++static BOOL neutron_offowner_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_OWNED_OFFSCREEN_OWNER", TRUE);
++    return on;
++}
++
++static HWND neutron_offowner_opening;   /* rule 4: an iconic window inside its SC_RESTORE / SC_MAXIMIZE */
++
++static BOOL neutron_owner_on_screen(HWND owner)
++{
++    struct wayland_win_data *owner_data;
++    DWORD style;
++    int i;
++
++    for (i = 0; owner && i < NEUTRON_OWNER_CHAIN_MAX; i++)
++    {
++        style = NtUserGetWindowLongW(owner, GWL_STYLE);
++        if (!(style & WS_VISIBLE)) return FALSE;
++        if ((style & WS_MINIMIZE) && owner != neutron_offowner_opening) return FALSE;   /* rule 4 */
++        if (!(owner_data = wayland_win_data_get_nolock(owner)) || !owner_data->wayland_surface ||
++            owner_data->wayland_surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE)
++            return TRUE;
++        owner = owner_data->wayland_surface->toplevel_hwnd;   /* role checked: the union member is the parent */
++    }
++    return TRUE;
++}
++
++/* TRUE: hwnd must not become a subsurface of gwowner now (rules 1 and 2 above) */
++static BOOL neutron_offowner_keep_toplevel(struct wayland_win_data *data, HWND gwowner, DWORD style)
++{
++    struct wayland_surface *surface = data->wayland_surface;
++
++    if (!neutron_offowner_on()) return FALSE;
++    if (data->neutron_offowner != gwowner) data->neutron_offowner = NULL;
++    if (!gwowner || gwowner == data->hwnd) return FALSE;
++    /* rule 2: shown as a toplevel because of this owner and still a toplevel; its hide is no reason to re-role it
++     * either, and after the hide the next show decides afresh */
++    if (data->neutron_offowner && surface && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
++    {
++        if (!(style & WS_VISIBLE)) data->neutron_offowner = NULL;
++        return TRUE;
++    }
++    if (!(style & WS_VISIBLE)) data->neutron_offowner = NULL;
++    /* rule 3: already a subsurface of this owner */
++    if (surface && surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE && surface->toplevel_hwnd == gwowner) return FALSE;
++    /* rule 1 */
++    if (neutron_owner_on_screen(gwowner)) return FALSE;
++    if ((style & WS_VISIBLE) && !data->neutron_offowner)
++    {
++        data->neutron_offowner = gwowner;
++        ERR("neutron-ownedsub: hwnd=%p (style=%08x ex=%08x) shown as a TOPLEVEL, not a subsurface of owner=%p "
++            "(owner style=%08x): the owner is not on screen (minimized, hidden or not shown), and a subsurface "
++            "is seen only with its parent\n", data->hwnd, (unsigned)style,
++            (unsigned)NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE), gwowner,
++            (unsigned)NtUserGetWindowLongW(gwowner, GWL_STYLE));
++    }
++    return TRUE;
++}
++
+ /* NEUTRON fs-client: kill switch NEUTRON_FS_CLIENT=0 (see neutron_fullscreen_client). */
+ static BOOL neutron_fs_client_on(void)
+ {
+@@ -2343,6 +2439,10 @@
+     /* NEUTRON fs-client: a framed window the size of its monitor is not fullscreen, see neutron_fullscreen_client */
+     if (fullscreen && !neutron_fullscreen_client(hwnd, new_rects)) fullscreen = FALSE;
+ 
++    /* NEUTRON owned-offscreen-owner rule 4: the owner's restore is done, its popups are shown */
++    if (neutron_offowner_opening == hwnd && !(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE))
++        neutron_offowner_opening = NULL;
++
+     /* Get the managed state with win_data unlocked, as is_window_managed
+      * may need to query win_data information about other HWNDs and thus
+      * acquire the lock itself internally. */
+@@ -2490,7 +2590,9 @@
+             /* WS_EX_DLGMODALFRAME is the discriminator for the freeze (bug B): a modal dialog
+              * that becomes a subsurface and never presents leaves the app in its modal loop
+              * forever. Caption-less windows are unaffected by this test and keep their fix. */
+-            if (gwowner && gwowner != hwnd && NtUserIsWindowVisible( gwowner ) &&
++            if (gwowner && gwowner != hwnd &&
++                !neutron_offowner_keep_toplevel( data, gwowner, st ) &&   /* NEUTRON owned-offscreen-owner (#12) */
++                NtUserIsWindowVisible( gwowner ) &&
+                 !((NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_DLGMODALFRAME) &&
+                   !neutron_owned_subsurface_modal()) &&
+                 (!(st & WS_CAPTION) || neutron_owned_subsurface_captioned()) &&
+@@ -7224,6 +7326,11 @@
+     TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
+           (long)command, hwnd, (long)wparam, lparam);
+ 
++    /* NEUTRON owned-offscreen-owner rule 4: DefWindowProc shows this iconic window's owned popups before restoring it */
++    if ((command == SC_RESTORE || command == SC_MAXIMIZE) && neutron_offowner_on() &&
++        (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE))
++        neutron_offowner_opening = hwnd;
++
+     pthread_mutex_lock(&process_wayland.pointer.mutex);
+     if (process_wayland.pointer.focused_hwnd == hwnd)
+         button_serial = process_wayland.pointer.button_serial;

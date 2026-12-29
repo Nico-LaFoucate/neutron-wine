@@ -1,0 +1,480 @@
+kernelbase, ntdll: a crashed process ends, whatever locks its threads hold (crash-exit)
+
+Applies after c99-ldrr and d00-sehd (it uses neutron_switch_off()).
+
+A program that crashed inside the heap stayed on the screen, frozen, forever (GitHub Neutron#82). The log had one "Unhandled
+page fault ... starting debugger..." and then only heap lock timeouts. No debugger was ever started. Two causes:
+
+1. UnhandledExceptionFilter() starts winedbg from the thread that crashed, with HeapAlloc() and CreateProcessW(). Both use the
+   process heap, and CreateProcessW() also takes the PEB lock and the loader lock.
+   - Heap damaged: the HeapAlloc() in start_debugger() crashed as well, the nested exception came back to
+     start_debugger_atomic() and waited for the event that only this same thread could set. The threads that crashed later
+     waited for the same event, and those that owned a lock kept it. This is the state in the report.
+   - One of the three locks held by another thread: the starting thread waited for it. If the owner had crashed too, it was
+     waiting for the debugger, a cycle.
+   The debugger is now started without the heap and without a lock of the process: memory from NtAllocateVirtualMemory(), a
+   copy of the environment taken without the PEB lock, the executable looked up with NtQueryAttributesFile(), the process
+   created with NtCreateUserProcess(). A debugger given in AeDebug by a bare name that is in neither system directory, or by
+   a relative path, still goes through CreateProcessW().
+   With AeDebug\Auto = 0 (not the default) the question box still runs user32 in the crashed process, as before.
+   If starting the debugger crashes all the same, the process is terminated instead of waiting for itself. A debugger that
+   ends without signaling the event no longer leaves the other threads waiting.
+
+2. The debugger learns that it is attached from a break-in thread in the crashed process, and that thread ran the DLL
+   notifications: it needs the heap and the loader lock. With either one held, winedbg waited its 10 seconds
+   and gave up without a backtrace. The thread is now created with THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH, and a thread
+   with that flag no longer takes the loader lock once the process has started (a 32-bit process still takes the one of
+   the 64-bit loader, which its own code cannot hold).
+
+No time limit was added. A program's own SetUnhandledExceptionFilter() handler runs before all of this, as before, and a program
+that is being debugged never gets here.
+
+Unchanged: winedbg shows its crash dialog when there is a display, and the process ends when the dialog is closed.
+Not measured on Windows: which flags its break-in thread has.
+
+Test: build/tests/crash-exit (console programs, no display). Runs that hung (25 s limit), runtime 270 / with this patch, 5 each:
+heap damaged 5/0, heap lock held by a crashed thread 5/0, by a sleeping thread 5/0, loader lock the same 5/0 and 5/0, PEB lock
+5/0, five threads crash and one has the heap lock 5/0. Heap or loader lock held by the thread that crashed: 10 s without a
+backtrace, now 0.3 s with one. No lock, five threads without a lock, own handlers, debugged programs: the same before and after.
+A 32-bit program: the same, except that a damaged heap ended it before as well, without a backtrace.
+Wine's kernel32 debugger tests (64-bit): no difference; the one failure needs a display.
+No live proof in an Adobe app yet.
+
+Kill switch NEUTRON_CRASH_EXIT=0 (read when the process crashes, and by the debugger): as before.
+
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -35,6 +35,7 @@
+ 
+ #include "wine/exception.h"
+ #include "wine/asm.h"
++#include "wine/condrv.h"
+ #include "kernelbase.h"
+ #include "wine/debug.h"
+ 
+@@ -543,6 +544,199 @@
+ }
+ 
+ 
++/* NEUTRON: starting the debugger from a crashed process (Neutron#82).
++ *
++ * The thread that crashed can be inside the process heap, and other threads can hold the heap, loader or PEB lock
++ * and never give it back, because they have crashed as well and wait below for the debugger. start_debugger() used
++ * HeapAlloc() and CreateProcessW(), which need all three. With a damaged heap it crashed again in its own HeapAlloc(),
++ * came back here and waited for the event that only it could set; with a lock held elsewhere it waited for that lock.
++ * Either way no debugger was started and the process stayed forever. On Windows the crashed process closes.
++ *
++ * So nothing here uses the heap or takes a lock of the process: memory comes from NtAllocateVirtualMemory(), the
++ * environment is copied without the PEB lock, and the process is created with NtCreateUserProcess() directly.
++ * The memory is not freed: a process starts its debugger at most once.
++ * Kill switch NEUTRON_CRASH_EXIT=0: as before. */
++
++static DWORD debugger_starting_tid;  /* the thread that is in start_debugger() */
++
++static void *crash_alloc( SIZE_T size )
++{
++    void *ptr = NULL;
++
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &ptr, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
++        return NULL;
++    return ptr;
++}
++
++/* a copy of the environment block, or an empty one when the block in the process has no end */
++static WCHAR *crash_get_environment(void)
++{
++    const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters->Environment, *end, *p;
++    MEMORY_BASIC_INFORMATION info;
++    WCHAR *ret;
++
++    if (env && !NtQueryVirtualMemory( GetCurrentProcess(), env, MemoryBasicInformation, &info, sizeof(info), NULL ) &&
++        info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
++    {
++        end = (const WCHAR *)((char *)info.BaseAddress + info.RegionSize);
++        for (p = env; p < end && *p; p++) while (p < end && *p) p++;
++        if (p < end && (ret = crash_alloc( (p + 1 - env) * sizeof(WCHAR) )))
++        {
++            memcpy( ret, env, (p - env) * sizeof(WCHAR) );
++            return ret;
++        }
++    }
++    return crash_alloc( 2 * sizeof(WCHAR) );
++}
++
++static BOOL crash_exit_enabled( const WCHAR *env )
++{
++    static const WCHAR name[] = L"NEUTRON_CRASH_EXIT=";
++
++    for ( ; *env; env += lstrlenW(env) + 1)
++        if (!wcsnicmp( env, name, ARRAY_SIZE(name) - 1 )) return env[ARRAY_SIZE(name) - 1] != '0';
++    return TRUE;
++}
++
++/* find an executable given with its full path, or by name in the system directories; path receives the NT name */
++static BOOL crash_find_image( const WCHAR *name, SIZE_T len, WCHAR *path, SIZE_T size )
++{
++    const WCHAR *dirs[] = { system_dir, windows_dir };
++    BOOL full = len > 3 && name[1] == ':' && (name[2] == '\\' || name[2] == '/'), has_ext = FALSE;
++    FILE_BASIC_INFORMATION info;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    unsigned int i, ext;
++    SIZE_T pos, j;
++
++    if (!len || len + MAX_PATH > size) return FALSE;
++    for (j = 0; j < len; j++)
++    {
++        if (name[j] == '\\' || name[j] == '/' || name[j] == ':')
++        {
++            if (!full) return FALSE;
++            has_ext = FALSE;
++        }
++        else if (name[j] == '.') has_ext = TRUE;
++    }
++
++    for (i = 0; i < (full ? 1 : ARRAY_SIZE(dirs)); i++)
++    {
++        lstrcpyW( path, L"\\??\\" );
++        if (!full)
++        {
++            lstrcatW( path, dirs[i] );
++            lstrcatW( path, L"\\" );
++        }
++        pos = lstrlenW( path );
++        for (j = 0; j < len; j++) path[pos + j] = name[j] == '/' ? '\\' : name[j];
++        pos += len;
++        for (ext = has_ext ? 1 : 0; ext < 2; ext++)
++        {
++            lstrcpyW( path + pos, ext ? L"" : L".exe" );
++            RtlInitUnicodeString( &str, path );
++            InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL );
++            if (!NtQueryAttributesFile( &attr, &info ) && !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++                return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* what CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, startup, info ) does;
++ * returns FALSE when the executable is not at one of the places that crash_find_image() knows */
++static BOOL crash_create_process( const WCHAR *cmdline, WCHAR *env, const STARTUPINFOW *startup,
++                                  PROCESS_INFORMATION *info, NTSTATUS *status )
++{
++    const RTL_USER_PROCESS_PARAMETERS *cur = NtCurrentTeb()->Peb->ProcessParameters;
++    const SIZE_T path_size = 2 * MAX_PATH;
++    SIZE_T len = lstrlenW( cmdline );
++    struct
++    {
++        RTL_USER_PROCESS_PARAMETERS params;
++        WCHAR path[2 * MAX_PATH];
++        WCHAR cmdline[1];
++    } *data;
++    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[2] ) / sizeof(ULONG_PTR)];
++    PS_ATTRIBUTE_LIST *attr = (PS_ATTRIBUTE_LIST *)buffer;
++    OBJECT_ATTRIBUTES process_attr, thread_attr;
++    RTL_USER_PROCESS_PARAMETERS *params;
++    PS_CREATE_INFO create_info;
++    CLIENT_ID id = { 0 };
++    const WCHAR *p;
++    BOOL quote = FALSE;
++
++    if (!(data = crash_alloc( sizeof(*data) + (len + 2) * sizeof(WCHAR) ))) return FALSE;
++
++    if (cmdline[0] == '"' && (p = wcschr( cmdline + 1, '"' )))
++    {
++        if (!crash_find_image( cmdline + 1, p - cmdline - 1, data->path, path_size )) return FALSE;
++    }
++    else for (p = cmdline;; p++)  /* word by word, as CreateProcessW() does */
++    {
++        while (*p && *p != ' ' && *p != '\t') p++;
++        if (crash_find_image( cmdline, p - cmdline, data->path, path_size )) break;
++        if (!*p) return FALSE;
++        quote = TRUE;
++    }
++    if (quote) swprintf( data->cmdline, len + 3, L"\"%.*s\"%s", (int)(p - cmdline), cmdline, p );
++    else lstrcpyW( data->cmdline, cmdline );
++
++    params = &data->params;
++    params->AllocationSize   = sizeof(*params);
++    params->Size             = sizeof(*params);
++    params->Flags            = PROCESS_PARAMS_FLAG_NORMALIZED;
++    params->ConsoleFlags     = cur->ConsoleFlags;
++    params->ConsoleHandle    = cur->ConsoleHandle ? cur->ConsoleHandle : CONSOLE_HANDLE_ALLOC;
++    params->ProcessGroupId   = cur->ProcessGroupId;
++    params->hStdInput        = cur->hStdInput  == INVALID_HANDLE_VALUE ? NULL : cur->hStdInput;
++    params->hStdOutput       = cur->hStdOutput == INVALID_HANDLE_VALUE ? NULL : cur->hStdOutput;
++    params->hStdError        = cur->hStdError  == INVALID_HANDLE_VALUE ? NULL : cur->hStdError;
++    params->dwFlags          = startup->dwFlags;
++    params->wShowWindow      = startup->wShowWindow;
++    params->Environment      = env;
++    params->CurrentDirectory.DosPath = cur->CurrentDirectory.DosPath;
++    RtlInitUnicodeString( &params->ImagePathName, data->path + 4 /* \??\ */ );
++    RtlInitUnicodeString( &params->CommandLine, data->cmdline );
++    RtlInitUnicodeString( &params->WindowTitle, data->path + 4 );
++    RtlInitUnicodeString( &params->Desktop, startup->lpDesktop );
++    RtlInitUnicodeString( &params->ShellInfo, L"" );
++
++    attr->Attributes[0].Attribute    = PS_ATTRIBUTE_IMAGE_NAME;
++    attr->Attributes[0].Size         = lstrlenW( data->path ) * sizeof(WCHAR);
++    attr->Attributes[0].ValuePtr     = data->path;
++    attr->Attributes[0].ReturnLength = NULL;
++    attr->Attributes[1].Attribute    = PS_ATTRIBUTE_CLIENT_ID;
++    attr->Attributes[1].Size         = sizeof(id);
++    attr->Attributes[1].ValuePtr     = &id;
++    attr->Attributes[1].ReturnLength = NULL;
++    attr->TotalLength = offsetof( PS_ATTRIBUTE_LIST, Attributes[2] );
++
++    InitializeObjectAttributes( &process_attr, NULL, 0, NULL, NULL );
++    InitializeObjectAttributes( &thread_attr, NULL, 0, NULL, NULL );
++    *status = NtCreateUserProcess( &info->hProcess, &info->hThread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
++                                   &process_attr, &thread_attr, PROCESS_CREATE_FLAGS_INHERIT_HANDLES,
++                                   THREAD_CREATE_FLAGS_CREATE_SUSPENDED, params, &create_info, attr );
++    if (!*status)
++    {
++        info->dwProcessId = HandleToUlong( id.UniqueProcess );
++        info->dwThreadId  = HandleToUlong( id.UniqueThread );
++        NtResumeThread( info->hThread, NULL );
++    }
++    return TRUE;
++}
++
++/* process heap, or memory of our own when the heap cannot be used */
++static void *debugger_alloc( BOOL no_heap, SIZE_T size )
++{
++    return no_heap ? crash_alloc( size ) : HeapAlloc( GetProcessHeap(), 0, size );
++}
++
++static void debugger_free( BOOL no_heap, void *ptr )
++{
++    if (!no_heap) HeapFree( GetProcessHeap(), 0, ptr );
++}
++
+ /******************************************************************
+  *		start_debugger
+  *
+@@ -557,12 +751,17 @@
+     DWORD autostart = TRUE;
+     PROCESS_INFORMATION	info;
+     STARTUPINFOW startup;
+-    BOOL ret = FALSE;
++    BOOL ret = FALSE, no_heap;
++    NTSTATUS status;
+     char buffer[256];
+ 
+     format_exception_msg( epointers, buffer, sizeof(buffer) );
+     MESSAGE( "wine: %s (thread %04lx), starting debugger...\n", buffer, GetCurrentThreadId() );
+ 
++    env = crash_get_environment();
++    no_heap = env && crash_exit_enabled( env );
++    if (no_heap) debugger_starting_tid = GetCurrentThreadId();
++
+     InitializeObjectAttributes( &attr, &nameW, 0, 0, NULL );
+     if (!NtOpenKey( &dbg_key, KEY_READ, &attr ))
+     {
+@@ -573,11 +772,11 @@
+         if (NtQueryValueKey( dbg_key, &nameW, KeyValuePartialInformation,
+                              NULL, 0, &format_size ) == STATUS_BUFFER_TOO_SMALL)
+         {
+-            char *data = HeapAlloc( GetProcessHeap(), 0, format_size );
++            char *data = debugger_alloc( no_heap, format_size );
+             NtQueryValueKey( dbg_key, &nameW, KeyValuePartialInformation,
+                              data, format_size, &format_size );
+             info = (KEY_VALUE_PARTIAL_INFORMATION *)data;
+-            format = HeapAlloc( GetProcessHeap(), 0, info->DataLength + sizeof(WCHAR) );
++            format = debugger_alloc( no_heap, info->DataLength + sizeof(WCHAR) );
+             memcpy( format, info->Data, info->DataLength );
+             format[info->DataLength / sizeof(WCHAR)] = 0;
+ 
+@@ -585,13 +784,24 @@
+             {
+                 WCHAR *tmp;
+ 
+-                format_size = ExpandEnvironmentStringsW( format, NULL, 0 );
+-                tmp = HeapAlloc( GetProcessHeap(), 0, format_size * sizeof(WCHAR));
+-                ExpandEnvironmentStringsW( format, tmp, format_size );
+-                HeapFree( GetProcessHeap(), 0, format );
++                if (no_heap)  /* with an explicit environment this takes no lock */
++                {
++                    SIZE_T len = 0;
++
++                    RtlExpandEnvironmentStrings( env, format, lstrlenW(format), NULL, 0, &len );
++                    tmp = crash_alloc( len * sizeof(WCHAR) );
++                    RtlExpandEnvironmentStrings( env, format, lstrlenW(format), tmp, len, &len );
++                }
++                else
++                {
++                    format_size = ExpandEnvironmentStringsW( format, NULL, 0 );
++                    tmp = HeapAlloc( GetProcessHeap(), 0, format_size * sizeof(WCHAR));
++                    ExpandEnvironmentStringsW( format, tmp, format_size );
++                }
++                debugger_free( no_heap, format );
+                 format = tmp;
+             }
+-            HeapFree( GetProcessHeap(), 0, data );
++            debugger_free( no_heap, data );
+         }
+ 
+         RtlInitUnicodeString( &nameW, L"Auto" );
+@@ -614,13 +824,13 @@
+     if (format)
+     {
+         size_t format_size = lstrlenW( format ) + 2*20;
+-        cmdline = HeapAlloc( GetProcessHeap(), 0, format_size * sizeof(WCHAR) );
++        cmdline = debugger_alloc( no_heap, format_size * sizeof(WCHAR) );
+         swprintf( cmdline, format_size, format, GetCurrentProcessId(), HandleToLong(event) );
+-        HeapFree( GetProcessHeap(), 0, format );
++        debugger_free( no_heap, format );
+     }
+     else
+     {
+-        cmdline = HeapAlloc( GetProcessHeap(), 0, 80 * sizeof(WCHAR) );
++        cmdline = debugger_alloc( no_heap, 80 * sizeof(WCHAR) );
+         swprintf( cmdline, 80, L"winedbg --auto %ld %ld", GetCurrentProcessId(), HandleToLong(event) );
+     }
+ 
+@@ -645,7 +855,7 @@
+     }
+ 
+     /* make WINEDEBUG empty in the environment */
+-    env = GetEnvironmentStringsW();
++    if (!no_heap) env = GetEnvironmentStringsW();
+     if (!TRACE_ON(winedbg))
+     {
+         for (p = env; *p; p += lstrlenW(p) + 1)
+@@ -667,8 +877,11 @@
+     startup.lpDesktop = (WCHAR*)L"WinSta0";
+     startup.dwFlags = STARTF_USESHOWWINDOW;
+     startup.wShowWindow = SW_SHOWNORMAL;
+-    ret = CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &startup, &info );
+-    FreeEnvironmentStringsW( env );
++    if (no_heap && crash_create_process( cmdline, env, &startup, &info, &status ))
++        ret = set_ntstatus( status );
++    else
++        ret = CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &startup, &info );
++    if (!no_heap) FreeEnvironmentStringsW( env );
+ 
+     if (ret)
+     {
+@@ -678,13 +891,15 @@
+         handles[0] = event;
+         handles[1] = info.hProcess;
+         WaitForMultipleObjects( 2, handles, FALSE, INFINITE );
++        /* a debugger that ended without telling us must not leave the other threads waiting */
++        if (no_heap) NtSetEvent( event, NULL );
+         CloseHandle( info.hProcess );
+     }
+     else ERR( "Couldn't start debugger %s (%ld)\n"
+               "Read the Wine Developers Guide on how to set up winedbg or another debugger\n",
+               debugstr_w(cmdline), GetLastError() );
+ exit:
+-    HeapFree(GetProcessHeap(), 0, cmdline);
++    debugger_free( no_heap, cmdline );
+     return ret;
+ }
+ 
+@@ -702,6 +917,14 @@
+ {
+     static HANDLE once;
+ 
++    if (debugger_starting_tid == GetCurrentThreadId())
++    {
++        /* starting the debugger crashed as well; waiting below would be waiting for ourselves */
++        MESSAGE( "wine: thread %04lx crashed again while starting the debugger, terminating the process\n",
++                 GetCurrentThreadId() );
++        NtTerminateProcess( GetCurrentProcess(), epointers->ExceptionRecord->ExceptionCode );
++    }
++
+     if (once == 0)
+     {
+ 	OBJECT_ATTRIBUTES attr;
+@@ -717,6 +940,7 @@
+ 	    /* ok, our event has been set... we're the winning thread */
+ 	    BOOL ret = start_debugger( epointers, once );
+ 
++	    debugger_starting_tid = 0;
+ 	    if (!ret)
+ 	    {
+ 		/* so that the other threads won't be stuck */
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4648,7 +4648,7 @@
+ }
+ 
+ /* NEUTRON: is a default-on switch set to 0? Only for process start, where taking the PEB lock is safe. */
+-static BOOL neutron_switch_off( const WCHAR *name )
++BOOL neutron_switch_off( const WCHAR *name )
+ {
+     UNICODE_STRING str, value;
+     WCHAR buf[4];
+@@ -4673,6 +4673,7 @@
+     UNICODE_STRING staging_event_string;
+     HANDLE staging_event;
+     static int attach_done;
++    static BOOL process_started;
+     NTSTATUS status;
+     ULONG_PTR cookie, port = 0;
+     WINE_MODREF *wm;
+@@ -4681,6 +4682,17 @@
+ 
+     if (NtCurrentTeb()->SkipLoaderInit) return;
+ 
++#ifndef __arm64ec__
++    /* NEUTRON: a thread that skips the DLL notifications has nothing to do under the loader lock once the process has
++     * started. The debugger's break-in thread is one (DbgUiIssueRemoteBreakin): it must be able to run in a process
++     * that crashed with the loader lock held. A 32-bit process still needs init_wow64() in the 64-bit loader. */
++    if (process_started && NtCurrentTeb()->SkipThreadAttach
++#ifdef _WIN64
++        && !NtCurrentTeb()->WowTebOffset
++#endif
++        ) return;
++#endif
++
+     RtlEnterCriticalSection( &loader_section );
+ 
+     if (!imports_fixup_done)
+@@ -4829,6 +4841,7 @@
+ 
+         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
+         if (port) process_breakpoint();
++        process_started = TRUE;
+     }
+     else
+     {
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -81,6 +81,7 @@
+ extern void set_native_thread_name( DWORD tid, const char *name );
+ 
+ /* init routines */
++extern BOOL neutron_switch_off( const WCHAR *name );
+ extern void loader_init( CONTEXT *context, void **entry );
+ extern void version_init(void);
+ extern void debug_init(void);
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -726,9 +726,15 @@
+     HANDLE handle;
+     NTSTATUS status;
+     OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    ULONG flags = 0;
++
++    /* NEUTRON: without the DLL notifications the thread needs neither the heap nor the loader lock of the process.
++     * A process that crashed while a thread held one of them never reached the breakpoint, and winedbg gave up after
++     * 10 seconds without a backtrace. Kill switch NEUTRON_CRASH_EXIT=0 (in the debugger's environment). */
++    if (!neutron_switch_off( L"NEUTRON_CRASH_EXIT" )) flags = THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH;
+ 
+     status = NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, &attr, process,
+-                               DbgUiRemoteBreakin, NULL, 0, 0, 0, 0, NULL );
++                               DbgUiRemoteBreakin, NULL, flags, 0, 0, 0, NULL );
+ #ifdef _WIN64
+     /* FIXME: hack for debugging 32-bit wow64 process without a 64-bit ntdll */
+     if (status == STATUS_INVALID_PARAMETER)
+@@ -736,7 +742,7 @@
+         ULONG_PTR wow;
+         if (!NtQueryInformationProcess( process, ProcessWow64Information, &wow, sizeof(wow), NULL ) && wow)
+             status = NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, &attr, process,
+-                                       (void *)0x7ffe1000, NULL, 0, 0, 0, 0, NULL );
++                                       (void *)0x7ffe1000, NULL, flags, 0, 0, 0, NULL );
+     }
+ #endif
+     if (!status) NtClose( handle );

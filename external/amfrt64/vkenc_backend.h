@@ -17,6 +17,8 @@
 #ifndef NEUTRON_VKENC_BACKEND_H
 #define NEUTRON_VKENC_BACKEND_H
 
+#include <stdio.h>
+#include <stdlib.h>
 #include "vkenc.h"
 
 #ifdef __cplusplus
@@ -71,6 +73,19 @@ void vaenc_destroy(struct vaenc *enc);
  * defaults it falls back to when the driver reports no HEVC block sizes. Every slice header gets an
  * rbsp_slice_trailing_bits so that a parser can read it. Needs no GPU. Returns 0 or negative. */
 int  vaenc_dump_packed_headers(const vkenc_params *params, unsigned int frames, const char *path);
+
+/* NEUTRON_AMF_GPU=vendor:device (hexadecimal PCI ids as lspci -nn shows them, for example 1002:15bf) limits
+ * encoding to that GPU, for a machine with two AMD GPUs of which one cannot encode (Neutron#91). False only for
+ * another GPU of the vendor it names. In the header because libmfx64-gen (Intel) builds vaenc.c without encoder.c. */
+static inline int vkenc_gpu_wanted(uint32_t vendor_id, uint32_t device_id)
+{
+    const char *env = getenv("NEUTRON_AMF_GPU");
+    unsigned int vendor, device;
+    char rest;
+
+    if (!env || sscanf(env, "%x:%x%c", &vendor, &device, &rest) != 2) return 1;
+    return vendor != vendor_id || device == device_id;
+}
 
 /* For amfrt64's status file: the backend vkenc_query_caps picked for the codec, "vulkan", "vaapi" or
  * "none". Probes (and caches) like vkenc_query_caps. */

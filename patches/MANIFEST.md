@@ -239,8 +239,10 @@ Fills in `win32k.sys` exports that were `stub`s (`RtlLookupFunctionEntry`, `RtlV
 `RtlCopyMemoryNonTemporal`) as forwards to `ntoskrnl.exe`, arch-gated `-arch=!i386`. Touches:
 `dlls/win32k.sys/win32k.sys.spec`.
 
-### `neutron-jsonobject-homescreen.mypatch`
-UXP home-screen locale/i18n fix (storage-based loader) so the Premiere home screen loads.
+### `neutron-jsonobject-homescreen.mypatch` — RETIRED in 11.10-266 (moved to patches/retired/)
+UXP home-screen locale/i18n fix (storage-based loader) so the Premiere home screen loads. It answered JsonObject's
+IMap<HSTRING, IJsonValue> IID with the backing PropertySet's untyped IMap<HSTRING, IInspectable>. Superseded by
+`windows-web-zjson-collections.mypatch` (a real typed IMap on JsonObject, same key order); its ERR lines are gone.
 
 ### `windows-web-jsonobjectstatics.mypatch`
 Supporting JSONObject statics fix (pairs with the home-screen fix).
@@ -1625,7 +1627,7 @@ Kill switch: NEUTRON_CUDA_D3D_ANY_ADAPTER=1. Lab: fx49 under an emulated hybrid;
 Kill switch: NEUTRON_DCOMP_DIAG_PERIODIC=1. Lab: integ186; 186rc 2 gate / 3 reg lines per 123 s 5/5 vs switch 116/116 (= 185). Lab candidate 11.10-186rc (team integ186): 17 patches apply clean, each fix 2/2 vs its kill switch, Adobe 9 apps vs 185rc no regression (LrC panel-edge strip = pre-existing startup race on 185rc and 186rc, team lrstrip).
 ### patch 174 — `…z×174-user32-endtask-lindobe-0100` (user32 EndTask (Acrobat installer). Adopted from LinDobe patch 0100, credited in its header (his C215/C216); win.c hunk placed by hand) — his C221 (11-09, 186 instead of 185) — SHIPPED in 11.10-187 (via 186, never published)
 Kill switch: no switch. Lab: acrobat-adopt (185ad); 186rc Acrobat 26.002 installs rc 0. Lab candidate 11.10-186rc (team integ186): 17 patches apply clean, each fix 2/2 vs its kill switch, Adobe 9 apps vs 185rc no regression (LrC panel-edge strip = pre-existing startup race on 185rc and 186rc, team lrstrip).
-### patch 173 — `…z×173-mspatcha-pa19-lindobe-0097` (Acrobat update MSP: mspatcha PA19 PE-transform deltas (Setup Interrupted before). Adopted from LinDobe patch 0097, credited; PROVENANCE: its own header says its spec came from a study that decompiled Windows' mspatcha and that it is not a clean-room process (his C216: ship it credited, provenance stated). Supersedes our black-box acrobat-msp work (3526/3544)) — his C221 (11-09, 186 instead of 185) — SHIPPED in 11.10-187 (via 186, never published)
+### patch 173 — REPLACED in 11.10-260 by patch 181 mspatcha-pa19-cleanroom (external PR #8, lab r260); entry kept for history — `…z×173-mspatcha-pa19-lindobe-0097` (Acrobat update MSP: mspatcha PA19 PE-transform deltas (Setup Interrupted before). Adopted from LinDobe patch 0097, credited; PROVENANCE: its own header says its spec came from a study that decompiled Windows' mspatcha and that it is not a clean-room process (his C216: ship it credited, provenance stated). Supersedes our black-box acrobat-msp work (3526/3544)) — his C221 (11-09, 186 instead of 185) — SHIPPED in 11.10-187 (via 186, never published)
 Kill switch: no switch. Lab: acrobat-adopt (185ad); 186rc Acrobat 26.002 installs rc 0. Lab candidate 11.10-186rc (team integ186): 17 patches apply clean, each fix 2/2 vs its kill switch, Adobe 9 apps vs 185rc no regression (LrC panel-edge strip = pre-existing startup race on 185rc and 186rc, team lrstrip).
 ### patch 172 — `…z×172-msi-patch-media-lindobe-0098` (Acrobat update MSP: patch media/cabinet handling. Adopted from LinDobe patch 0098, credited in its header (his C215/C216)) — his C221 (11-09, 186 instead of 185) — SHIPPED in 11.10-187 (via 186, never published)
 Kill switch: no switch. Lab: acrobat-adopt (185ad); 186rc Acrobat 26.002 installs rc 0. Lab candidate 11.10-186rc (team integ186): 17 patches apply clean, each fix 2/2 vs its kill switch, Adobe 9 apps vs 185rc no regression (LrC panel-edge strip = pre-existing startup race on 185rc and 186rc, team lrstrip).
@@ -1686,79 +1688,162 @@ Kill switch: NEUTRON_UAH_MENU=0. Lab: smoke183 2/2, 185rc 2/2. Lab candidate 11.
 > 227-z level and sort by a two-digit step: `…z×227-aNN-short`. MANIFEST calls them 227aNN. A future level 228 is not possible; keep adding aNN
 > (then bNN) at level 227. check-patch-order.py verifies the order under every collation.
 
-### patch 228c61 — `…z×228-c61-ptrmon.mypatch` — winewayland + win32u: a Premiere panel dragged by its TAB to the other monitor lands under the pointer — Premiere floating window series, lab prpanel + r256 (12-14/12-15) — IN 11.10-256 (release-256 69fc919, LOCAL)
+> (release-245 note: the 227c25..227c35 entries live on main, where each c-patch is folded after its release; this branch adds only c36 and c37.)
+
+> (release-246 note: 246 = released 245 (v11.10-245, edac848) + c38 only.)
+
+> (r260 note: 260 = published pre-release 259 (v11.10-259, 583403e) + external dxvk-dxgi 0008 / dxvk-stock 0005 singleton-retry (lab i78, GitHub Neutron#78) + c69 winhttp-gzip-strip-content-encoding, c70 taskschd triggers/principal, c71 advapi32 label-info (external PR #9) + c72 opencl rusticl-intel (external PR #7 cl1) + c73 mshtml file-script-onload (external PR #9 c70-msh, updated version) + mspatcha pa19-cleanroom (external PR #8, replaces lindobe-0097) + c74 clang-pe-compat (external PR #11) + c75 a16 WoW64 check (GitHub neutron-wine#10), lab r260. External patches by Randy Northrup (RandyNorthrup). LOCAL test build, unpublished. Supersedes i78's local 260.)
+
+> (i78 note, superseded by the r260 note above: i78's local 260 = 259 (v11.10-259, 583403e, lab r259) + external dxvk-dxgi 0008 / dxvk-stock 0005 singleton-retry (DXVK util_singleton.h), lab i78. GitHub Neutron#78 (Premiere 2025 crashes at launch on an Intel + Quadro RTX 3000 laptop). LOCAL test build, unpublished.)
+
+> (r259 note: 259 = published pre-release 258 (v11.10-258, 8297d73) + c67 vpbuf (win32u + winewayland, external PR #6 by Randy Northrup, present-failure part reworked) + c68 winhttp-gzip-partial-read (winhttp, hunks 1 and 3 of external PR #9's c66-wh by Randy Northrup), lab r259. LOCAL test build, unpublished. This commit also moves the i77-258 note out of the winepulse entry, where 258's commit had inserted it mid-sentence.)
+
+> (i77-258 note: 258 = 257 (v11.10-257, 625a24b) + c66 xproc-dpi-awareness (server + win32u, lab i77). GitHub Neutron#77 (Photoshop 2027 CEP panel, clicks land up-left of the arrow at 105% with Neutron at 100%). LOCAL test build, unpublished.)
+
+> (c2tip-257 note: 257 = 256 (release-256, 69fc919) + c62 x11-decor-client (winex11, lab cinn, the patch file used as delivered, sha256 644e585d..., with the house header lines added on top) + c63 il-overlay-alpha (comctl32 imagelist) + c64 lv-smallcol (comctl32 listview, returns FALSE since the c2tip2 rebuild) + c65 lv-group-newitem (comctl32 listview, lab c2tip2), c63/c64 lab c2tip. Construct 2 tester feedback 12-13. LOCAL test build, unpublished.)
+
+> (release-256 note: 256 = 255 (release-255, 133c593) + c59 follow-own-place (winewayland) + c61 pointer-monitor-virt / grab-output-unmapped (winewayland + win32u), both from lab prpanel, the patch files used as delivered (sha256-checked). c60 (dpichg-hold) is NOT included: Premiere 2026 never gets WM_DPICHANGED. LOCAL test build, unpublished.)
+
+> (release-255 note: 255 = 254 (release-254, feaa8ba) + c58 only (winewayland, from lab prnarrow; the patch file used as delivered, sha256-checked, and 254 + c58 is byte-identical to prnarrow's final sources). The release CANDIDATE that replaces Latest 247 (carries c42-c58). LOCAL only, unpublished; folds into main after the owner approves publishing.)
+
+> (release-254 note: 254 = 253 (release-253, 885d12a) + c57 only (winewayland, from lab prjump; the patch file used as delivered, sha256-checked, and 253 + c57 is byte-identical to prjump's final sources). LOCAL test build, unpublished.)
+
+> (release-253 note: 253 = 252 (release-252, 3143fec) + c55 + c56 (both winewayland, from lab prleft; the two patch files used as delivered, sha256-checked, and 252 + c55 + c56 is byte-identical to prleft's final sources). LOCAL test build, unpublished.)
+
+> (release-252 note: 252 = 251 (release-251, 09bc05b) + c50 + c51 + c52 + c53 + c54 (all winewayland, one ordered series from labs prfix (c50, c51) and prfix2 (c52, c53, c54; c50 ORDERING line fixed there); the five patch files used as delivered, sha256-checked, and 251 + c50..c54 is byte-identical to prfix2's 251p3 sources). LOCAL test build, unpublished.)
+
+> (release-251 note: 251 = 250 (release-250, acf0d2c, = published pre-release v11.10-250) + c49 only (winewayland, lab prrest; refolded by lab r251 as a diff -u of 250's winewayland files, round trip identical). LOCAL test build, unpublished.)
+
+> (release-250 note: 250 = 249 (release-249, 2ae01b1, = published pre-release v11.10-249) + c48 only (winewayland, lab i75; refolded by lab r250 as a diff -u of 249's three files). LOCAL test build, unpublished.)
+
+> (release-249 note: 249 = 248 (release-248, 1f0e6e7: 247 + c42 + c43 + c44) + c45 + c46 + c47 (all dlls/opencl, one ordered series refolded by lab r249 from team d73d's d73a/d73b and team rusticl's a74). LOCAL test build, unpublished; replaces 248 for the owner, who had not installed 248.)
+
+> (release-248 note: 248 = 247 (v11.10-247, 175bcc2) + c42 + c43 + c44. LOCAL test build, unpublished; rebuilt 12-11 with c43, again with c44 after Windows round 93 (the owner had not installed any 248).)
+
+> (release-247 note: 247 = 246 (release-246, 417e311) + c39 + c40 + c41. LOCAL test build, unpublished; rebuilt 12-10 after Windows round 89, again after round 90 (c39 only), and again with c41 (wheel clicks in whole notches; the owner had installed the round-90 build).)
+
+### patch 228c69 — `…z×228-c69-whce.mypatch` — winhttp: Content-Encoding goes too when winhttp decodes the body itself — external PR #9 c66-wh hunk 2 + its test (Randy Northrup, GitHub RandyNorthrup), labs prrev2 + r260 (12-17) — IN 11.10-260 (r260, LOCAL test build, unpublished)
+dlls/winhttp/request.c (init_gzip_stream, inside the NEUTRON_WINHTTP_GZIP_HEADERS block: every Content-Encoding header removed from the parsed array and from raw_headers, as Content-Length already is), tests/winhttp.c (test_gzip_decompression_local + /gzip_multi server path). Windows: Microsoft's .NET WinHttpHandler states WinHTTP drops Content-Length and Content-Encoding when it decompresses (WinHttpResponseParser.cs); not measured on Windows (INFERRED). Kill switch NEUTRON_WINHTTP_GZIP_HEADERS=0 (shared; with NEUTRON_WINHTTP_GZIP_FILL=0 too = pre-c68 exactly). Lab r260 (gzc3, n=2): body fnv 0ce51619 unchanged vs 259, CE gone from query and raw headers; HEADERS=0 and both switches 0 identical to 259 with the same switches. The PR's NEUTRON_WINHTTP_GZIP_DECOMPRESS is not taken (hunks 1+3 = our c68).
+
+### patch 228c70 — `…z×228-c70-tsk.mypatch` — taskschd: ITimeTrigger, IBootTrigger, IPrincipal properties and XML — external PR #9 c67-tsk (Randy Northrup, GitHub RandyNorthrup), labs prrev2 + r260 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+Their report: Adobe Genuine Service (AdobeGCClient) task registration fails on TASK_TRIGGER_TIME / IPrincipal::put_GroupId stubs. Kill switch NEUTRON_TASKSCHD_PRINCIPAL=0. Lab r260: Wine taskschd tests 259 575/0, 260 610/0, switch 0 575/0 (= 259). No AGS run in the lab.
+
+### patch 228c71 — `…z×228-c71-adv.mypatch` — advapi32: LABEL_SECURITY_INFORMATION in Set/Get[Named]SecurityInfo — external PR #9 c68-adv (Randy Northrup, GitHub RandyNorthrup), labs prrev2 + r260 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+Their report: AGS installer's SetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) on AdobeGCInfo fails with access denied. Kill switch NEUTRON_ADVAPI32_LABEL_INFO=0. Lab r260: Wine advapi32 security 259 18 failures, 260 16 (the two new label tests pass), switch 0 18 with the same lines as 259.
+
+### patch 228c72 — `…z×228-c72-cl1.mypatch` — opencl: Mesa Rusticl on Intel GPUs presented as Intel OpenCL — external PR #7 c63-cl1 (Randy Northrup, GitHub RandyNorthrup), labs prrev + prrev2 + r260 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+dlls/opencl/pe_wrappers.c. Their report: Premiere Pro 2027 GPUSniffer rejects Rusticl on Intel UHD 617 (Gen9.5, no Intel NEO driver for it). Acts only on a Rusticl device with PCI vendor 0x8086 when the host has no Intel platform. Kill switch NEUTRON_CL_PRESENT_INTEL=0; lab test switch NEUTRON_CL_PRESENT_INTEL_TEST=1 (off unless set). The contributor's Mesa fixes are their own Mesa patches awaiting upstream review (not part of Neutron); their cl2/cl3 parts are not taken. Lab r260: NVIDIA OpenCL device list identical to 259 (n=2); Rusticl llvmpipe: default unchanged, TEST=1 presents Intel UHD 617 / 0x8086 / 24 CU. No Intel hardware in the lab.
+
+### patch 181 — `…z×181-mspatcha-pa19-cleanroom.mypatch` — mspatcha: clean-room PA19 PE32 normalization, rifts, NormalizeFileForPatchSignature — external PR #8 (Randy Northrup, GitHub RandyNorthrup), labs prrev + prrev2 + r260 — REPLACES patch 173 lindobe-0097 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+Written from public sources (stock Wine, PatchAPI docs, PE/COFF spec, MIT-licensed jlevere/msdelta with its notice kept in pa19.c); their header states 0097 was not inspected. Kill switch NEUTRON_MSPATCHA_PA19=0 (= stock Wine). Lab r260: our Windows ground-truth probe 7 (his Windows run 11-08) -- every case equal to Windows and the whole report byte-identical to 0097's (n=2 each; the two cases that differed in prrev2 now match: NO_REBASE transform, FAIL_IF_EXACT 0xc00e4105). Wine mspatcha tests 2165/0 (0097: 7 of the PR's new Normalize tests fail), switch 0 2145/0. Not re-checked: Acrobat MSP deltas (none in the lab).
+
+### patch 229c76 — `…z×229-c76-rpshr.mypatch` — winewayland: a resize step that SHRANK the window paints its pending update region before the next step (Photoshop 2027 shrink drag: right dock cut off + vertical trail lines between canvas and dock) — kill switch NEUTRON_RESIZE_PAINT_SHRINK=0 — lab pstrail — IN 11.10-261 (LOCAL test build, unpublished)
+### patch 228c73 — `…z×228-c73-msh.mypatch` — mshtml: script onload fires for synchronous file:// bindings — external PR #9 c70-msh, updated head 50274f3 (Randy Northrup, GitHub RandyNorthrup), labs prrev2 + r260 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+dlls/mshtml/script.c + htmlscript.h; every change gated on scripts bound with URL_SCHEME_FILE. Their report: Adobe Unified Installer / CC Desktop local HTML bootstrapper stalls (script.onload for a file:// script never fires in IE11/Edge mode). Kill switch NEUTRON_MSHTML_FILE_SCRIPT_ONLOAD=0. Lab r260: their repro in Wine iexplore: 259 "pending" x2, 260 "onload:true" x2, switch 0 "pending" x2; Wine mshtml tests, all 10, n=2 per arm + switch-0 arm: failure lines identical to 259 in every test, asyncscriptload.js passes (the earlier version failed :95 every run, prrev2). events/htmldoc hit the 300 s cap in every arm including 259 (tails not covered). Adobe's installer not run.
+
+### patch 228c74 — `…z×228-c74-clpe.mypatch` — d2d1, ntdll: two Clang PE compile fixes — external PR #11 (Randy Northrup, GitHub RandyNorthrup), lab r260 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+d2d1 device.c: d2d_device_context_push_layer_stencil takes the geometric mask + mask transform instead of a D2D1_LAYER_PARAMETERS pointer (PushLayer passed a D2D1_LAYER_PARAMETERS1 *; GCC 16.2 warned, Clang errors). ntdll sync.c: DECLSPEC_ALIGN(16) before the type. No behavior change intended, no kill switch. Lab r260 (MinGW GCC 16.2, release CFLAGS): sync.o byte-identical, ntdll.dll .text identical; Wine d2d1 tests identical before/after (17129 tests, same lines). No Clang toolchain in the lab.
+
+### patch 228c75 — `…z×228-c75-a16w.mypatch` — winewayland: the a16 reader shortcut is skipped under new-style WoW64 — GitHub neutron-wine#10 (reported by Randy Northrup, GitHub RandyNorthrup), lab r260 — IN 11.10-260 (r260, LOCAL test build, unpublished)
+dlls/winewayland.drv/dllmain.c. On a pure-WoW64 build, THREAD_CREATE_FLAGS_SKIP_LOADER_INIT skips Wow64LdrpInitialize and a 32-bit reader thread runs i386 code in 64-bit mode. A 32-bit winewayland.drv now checks for a 64-bit loader in its process (64-bit PEB LdrData, reached through TEB WowTebOffset) and then uses CreateThread, with one ERR line; old-style biarch (ours), plain 32-bit and 64-bit processes keep the a16 shortcut. Kill switch NEUTRON_WAYLAND_READER_WOW64CHECK=0 (= 259). Not run on a new-style WoW64 build (none in the lab).
+
+### external: dxvk-dxgi `0008-neutron-singleton-retry.patch` + dxvk-stock `0005-neutron-singleton-retry.patch` — a DXVK instance that failed to start is not counted, so a later CreateDXGIFactory / Direct3DCreate9 does not get a null instance — GitHub Neutron#78, lab i78 (12-16) — IN 11.10-260 (i78 local build, then r260, LOCAL test build, unpublished)
+src/util/util_singleton.h (x64 + x86 dxgi.dll, x64 + x86 d3d9.dll). Reporter: "Premiere crashes on launch" / "definitely crashing :)" (Adobe crash reporter over the Premiere 2025 splash; Intel UHD 630 + Quadro RTX 3000 laptop, niri). Mechanism (SOLID: their minidump symbolized against the unstripped build of the same dxgi.dll, their log, and the lab probe): the launch's hybrid device filter "NVIDIA" matched no device (Vulkan name "Quadro RTX 3000"; CLI fix on branch i78-nvidia-filter-name), new DxvkInstance threw "Failed to initialize DXVK.", CreateDxgiFactory returned E_FAIL -- but Singleton::acquire had already counted the user (`if (!(m_useCount++)) m_object = new T()`), so the next CreateDXGIFactory (Premiere's dvamachinelearning.dll) got a null instance: AV reading 0x20 at dxgi.dll+0x14d3a8 = dxvk::Config::getOptionValue (this 0x8, "dxgi.customVendorId"). Windows: a failed factory creation leaves nothing behind. Fix: count a user only once the object exists. Kill switch NEUTRON_DXVK_SINGLETON_RETRY=0 (listed in dxgi_switches and as a marker of the four DLLs in build-external.sh). Lab (probe dxgitwice.exe, filter matching no device): 256 crash at dxgi.dll+0x14d3a8 2/2; patched E_FAIL x3 + D3D11CreateDevice E_FAIL, exit 0, 2/2; kill switch crash 2/2; no filter / "NVIDIA" unchanged. Premiere 2025 A/B: see lab i78 NOTES. Not covered: why the filter matched nothing (CLI), DxgiFactory constructors that throw after acquire() (count kept, object alive, harmless).
+
+### patch 228c67 — `…z×228-c67-vpbuf.mypatch` — win32u, winewayland: every wp_viewport source stays inside the buffer it applies to — external PR #6 (Randy Northrup, GitHub RandyNorthrup), labs pr6 + r259 (12-16) — IN 11.10-259 (r259, LOCAL test build, unpublished)
+dlls/win32u/vulkan.c (win32u_vkQueuePresentKHR), dlls/winewayland.drv/wayland_surface.c (px overlay source from the attached buffer's size; client crop endpoints clamped in wl_fixed_t; set_source refuses a source past the buffer; detach / no-toplevel / early returns unset or clamp it). Their report: Premiere Pro 2027 Export workspace / panel resizes at scale 2 ended the client with "wp_viewport: error 2 (out_of_buffer)". Changed vs the PR: a size-changing present keeps setting the new buffer size BEFORE the present (the PR's transient 0 let the resize-client-sync late-child check skip the child and moved every crop one commit late); a FAILED present restores the old size and re-runs client_surface_update() before client_surface_present commits. KWin 6.8.4 and mutter 51 never raise out_of_buffer (lab probe). Kill switch NEUTRON_VPBUF=0 (= 258 in all three places). Lab: team/pr6 + team/r259 NOTES.md.
+
+### patch 228c68 — `…z×228-c68-whgzfl.mypatch` — winhttp: a gzip/deflate refill appends after unread bytes; each encoding decoded only when its flag is set — external PR #9 c66-wh hunks 1 + 3 (Randy Northrup, GitHub RandyNorthrup), labs prrev + r259 (12-16) — IN 11.10-259 (r259, LOCAL test build, unpublished)
+dlls/winhttp/request.c (gzip_fill_buffer offset = buf->size; per-flag WINHTTP_DECOMPRESSION_FLAG_GZIP / _DEFLATE check). Mechanism (SOLID, lab gzip probe): read_data_stream() refills while unread decompressed bytes remain and inflate wrote over them from offset 0 -- right length, wrong content (300000-byte body read 100 B then 64 KiB: checksum ffdd205d on 256/258, 0ce51619 expected). NOT taken: the PR's hunk 2 (deleting Content-Encoding), which also changed what "Zj winhttp-gzip-stale-content-length" and NEUTRON_WINHTTP_GZIP_HEADERS=0 report. Kill switch NEUTRON_WINHTTP_GZIP_FILL=0. Lab: team/prrev + team/r259 NOTES.md.
+
+### patch 228c66 — `…z×228-c66-xdpiaw.mypatch` — server, win32u: GetProcessDpiAwareness answers for another process — GitHub #77 Coolorus CEP panel in Photoshop 2027, lab i77 (12-16) — IN 11.10-258 (i77-258, LOCAL test build, unpublished)
+server/protocol.def + process.[ch] (set_process_dpi_context / get_process_dpi_context; the build's make_requests regenerates the protocol headers), dlls/win32u/sysparams.c. Reporter: "[Adobe Photoshop] Extensions (legacy) works but cursor point incorrecly". Mechanism (SOLID): CEPHtmlEngine goes per-monitor aware only when GetProcessDpiAwarenessInternal(host process) says per-monitor; Wine answered unaware for any other process, so CEF ran system aware inside Photoshop 2027's per-monitor panel and its windows came out 1.05x the panel wherever monitor dpi != system dpi. Windows: the awareness of the process the handle names. Kill switch NEUTRON_XPROC_DPI_AWARE=0. Lab: team/i77 NOTES.md.
+
+### patch 228c62 — `…z×228-c62-x11dc.mypatch` — winex11: no window-manager title bar over a maximized window that draws its own caption — Construct 2 on Cinnamon/X11, lab cinn (12-15) — IN 11.10-257 (c2tip-257, LOCAL test build, unpublished)
+dlls/winex11.drv/window.c only. X11 driver only (Wayland processes do not load winex11.so). Kill switch NEUTRON_X11_DECOR_CLIENT=0. Details and A/B: the patch message and team/cinn NOTES.md.
+
+### patch 228c63 — `…z×228-c63-lvovl.mypatch` — comctl32: an image list draws the overlay over an image with an alpha channel too — Construct 2 Add event, lab c2tip (12-15) — IN 11.10-257 (c2tip-257, LOCAL test build, unpublished)
+dlls/comctl32/imagelist.c (il_alpha_blend_overlay on both alpha paths of ImageList_DrawIndirect). Tester: "the green icon showcasing their unique status doesn't display in the Add event window". Mechanism (SOLID): items with LVIS_OVERLAYMASK 0x100/0x200 over 32-bit icons; the alpha path returned before the overlay step. Windows: the overlay is drawn over any image (ILD_OVERLAYMASK). Kill switch NEUTRON_IL_OVERLAY_ALPHA=0. Reference read, not copied: Stained Glass OS 6254 (LGPL-2.1+). Lab: team/c2tip NOTES.md.
+
+### patch 228c64 — `…z×228-c64-lvcolw.mypatch` — comctl32: in small icon view the program's column width is the cell width — Construct 2 Add event, labs c2tip + c2tip2 (12-15) — IN 11.10-257 (c2tip2-257 rebuild, LOCAL test build, unpublished)
+dlls/comctl32/listview.c (LISTVIEW_SetColumnWidth stores cx in small icon view and returns FALSE; LISTVIEW_CalculateItemWidth uses it). Needs c24. Tester: "the events there are placed with variable distance between each other, not like on Windows with fixed one". Mechanism (SOLID): Construct 2 sends LVM_SETCOLUMNWIDTH(0, 200 DIP) after LVM_SETVIEW(SMALLICON) + group view; Wine refused it, cells stayed font-sized (156 px at 168 dpi) and long names spanned 2-3 cells. Windows (SOLID, lvprobe6 on the owner's box, 216 dpi): returns 0, LVM_GETCOLUMNWIDTH stays 0, small spacing 192x33 -> 450x33. Rebuild 12-15: return FALSE (was TRUE in 52cfbfb). Kill switch NEUTRON_LV_SMALLCOL=0. Lab: team/c2tip + team/c2tip2 NOTES.md.
+
+### patch 228c65 — `…z×228-c65-lvgnew.mypatch` — comctl32: an item inserted in icon-like group view goes under its group header — Construct 2 Add event, lab c2tip2 (12-15) — IN 11.10-257 (c2tip2-257 rebuild, LOCAL test build, unpublished)
+dlls/comctl32/listview.c (set_main_item: no immediate group layout for an item being inserted into an icon-like view; LISTVIEW_InsertItemT lays the groups out after the new item's position slot exists). Needs c24. Mechanism (SOLID, +listview trace + code): the layout ran inside set_main_item before hdpaPosX/Y had the new slot, the slot insert shifted every later position one index, the new item kept its plain-grid spot (lvprobe6: last appended item at y 27, above the 31 px header) and the layout counted as current. Windows (SOLID, lvprobe6, 216 dpi): all items under the 43 px header. Kill switch NEUTRON_LV_GROUP_NEWITEM=0. Lab: team/c2tip2 NOTES.md.
+
+### patch 228c61 — `…z×228-c61-ptrmon.mypatch` — winewayland + win32u: a Premiere panel dragged by its TAB to the other monitor lands under the pointer — Premiere floating window series, lab prpanel + r256 (12-14/12-15) — IN 11.10-256 (release-256, LOCAL test build, unpublished)
 dlls/winewayland.drv/wayland_surface.c (grab-output-unmapped: the implicit grab on a toplevel whose xdg_toplevel is gone (hidden while the button is held) or a role-less surface is converted by the output the point is on, from its last Win32 place); dlls/win32u/message.c + sysparams.c + win32u_private.h (pointer-monitor-virt: point_phys_to_win_virt maps a mouse/keyboard/pointer message point OUTSIDE a non-per-monitor-aware window like GetCursorPos does, through the monitor under it). The owner on 255: "the panel docking regressed. I couldn't move the panel to the other monitor when I undocked it." Mechanism (SOLID, lab prpanel relay + diag builds): Premiere 2026 is system-aware 168; a tab drag hides the floating panel and re-hosts it in a new framed toplevel; the grab stayed on the hidden surface and was scaled by its own 1.75 (raw 5076,875 for a pointer at raw 4545,602), and win32u mapped the message point through the WINDOW's monitor (in the hole between the two 168-virtual monitor rects), so Premiere's drop SetWindowPos landed on the 175% monitor. Windows: MSG.pt / GetMessagePos and GetCursorPos are the same point in the caller's space. Kill switches NEUTRON_GRAB_OUTPUT_UNMAPPED=0, NEUTRON_POINTER_MONITOR_VIRT=0. Needs c59 for KWin to show the panel where Win32 has it. Lab (real Premiere 2026, his workspace, his layout): tab drop at logical 2900,532 -> 255 KWin 1652,300 on the 175% monitor 14/14; 255 + c59 + c61 2891,501 on the 100% monitor 3/3 and a further tab move 3291,701 3/3; kills == 255 3/3; each part alone fails (n=1 each); without c59 the frame is teleported 6/6. Not covered: a system-aware window spanning two monitors keeps one transform for points over it; monitors above/below only by the same code; other compositors without kwin-place. Lab: team/prpanel + team/r256 NOTES.md.
 
-### patch 228c59 — `…z×228-c59-ownp.mypatch` — winewayland: an output change that kwin-place's own placement causes is not followed (follow-own-place) — Premiere floating window series, lab prpanel + r256 (12-14/12-15) — IN 11.10-256 (release-256 69fc919, LOCAL)
+### patch 228c59 — `…z×228-c59-ownp.mypatch` — winewayland: an output change that kwin-place's own placement causes is not followed (follow-own-place) — Premiere floating window series, lab prpanel + r256 (12-14/12-15) — IN 11.10-256 (release-256, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c (neutron_kp_center_output; follow-output-normal skips an output change caused by our own placement; kwin-place sends the application's step when the frame is shown on the centre's output, and during a button drag onto the other output; app-move leaves such a window to kwin-place). The owner on 255: "the panel docking regressed. I couldn't move the panel to the other monitor when I undocked it." Mechanism (SOLID, his 255 + 252 logs, lab probe): KWin puts a frame on the output under its centre (logical), win32u on the monitor with the larger part; in the band between, kwin-place's own placement changed the compositor's output and follow-output-normal teleported the panel to the far edge of the other monitor and blocked the application's moves for 2 s (since 252, c50). Windows: a window the application moves is where the application put it. Kill switch NEUTRON_FOLLOW_OWN_PLACE=0 (255 behavior). Probe A/B: 255/254/253 and the kill arm 3/3 each teleported; with c59 3/3 0 follows. Not covered: Wine title-bar drags keep the c53 path; other compositors unchanged; inside the band Win32 and KWin name different monitors. Lab: team/prpanel + team/r256 NOTES.md.
 
-### patch 228c58 — `…z×228-c58-edge.mypatch` — winewayland: a move that changes only the frame-spill crop's SIZE (not its origin) commits it at once; Premiere's un-maximized main window (larger than its monitor) kept its old frame width after a drop near the monitor edge until the next paint, so its own minimize/restore changed the width by 7 logical px (narrower after a drop back to the edge) — Premiere floating window series, lab prnarrow + r255 (12-13/12-14) — IN 11.10-255 (release-255 133c593, LOCAL)
+### patch 228c58 — `…z×228-c58-edge.mypatch` — winewayland: a move that changes only the frame-spill crop's SIZE (not its origin) commits it at once; Premiere's un-maximized main window (larger than its monitor) kept its old frame width after a drop near the monitor edge until the next paint, so its own minimize/restore changed the width by 7 logical px (narrower after a drop back to the edge) — Premiere floating window series, lab prnarrow + r255 (12-13/12-14) — IN 11.10-255 (release-255, LOCAL release candidate, unpublished)
 dlls/winewayland.drv/window.c + wayland_surface.c + waylanddrv.h (wayland_surface_attach_shm records the applied crop size neutron_ce_w/h; neutron_crop_edge_stale next to c57's neutron_crop_origin_stale; WAYLAND_WindowPosChanged exposes at once on a MOVE whose crop size changes). Follow-up of c57; the owner on 253: "I would move the window and it would jump to the side after a little while"; on 254: "tested 254, no more jumps". Mechanism (SOLID, lab prnarrow): both crops start at the same origin (12,12), so c57's origin check did not fire and KWin kept the old frame size until the next paint (any paint: a focus flip did the same); pre-existing since c51 (253 shows the same stale size). Windows: a restored window comes back at exactly its normal placement. Move-only (a resize's own buffer commit applies the crop; an f1 build without that check flushed the old buffer at the new size once while Photoshop maximized itself). Kill switch NEUTRON_CROP_EDGE=0 (254 behavior); also off with NEUTRON_CROP_PLACE=0. A/B (prnarrow, 254 + c58, 6 sessions default / 4 kill): default main 12/12 drops at the new size at once + 12/12 own minimize/restores keep the width, Home 12/12; kill main 6/6 stale + 6/6 restores change the width, Home 3/3 stale. Not covered: compositors without kwin-place keep the deferred crop until the next paint; interactive resize with a right/bottom crop (c57, unchanged); Plasma only. Lab: team/prnarrow + team/r255 NOTES.md.
 
-### patch 228c57 — `…z×228-c57-crop.mypatch` — winewayland: kwin-place counts the frame-spill crop origin (KWin's frame origin = Win32 window.left/top + crop origin) and a commit that changes the crop origin moves the frame with it in the same commit; Premiere's main and Home windows (larger than the monitor) shifted 12 device px sideways at the next repaint after a move across the monitor's left edge — Premiere floating window series, lab prjump + r254 (12-13) — IN 11.10-254 (release-254 feaa8ba, LOCAL)
+### patch 228c57 — `…z×228-c57-crop.mypatch` — winewayland: kwin-place counts the frame-spill crop origin (KWin's frame origin = Win32 window.left/top + crop origin) and a commit that changes the crop origin moves the frame with it in the same commit; Premiere's main and Home windows (larger than the monitor) shifted 12 device px sideways at the next repaint after a move across the monitor's left edge — Premiere floating window series, lab prjump + r254 (12-13) — IN 11.10-254 (release-254, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c + wayland_surface.c + waylanddrv.h (neutron_kp_target, neutron_kp_place, neutron_kp_readback_ex, set_window_surface_contents, WAYLAND_WindowPosChanged). The owner (12-13, testing 253): "tested 253, docking works now. Noticed a few resizing jumps in premiere when a floating window is around full screen size. Happened on the main window and the overlay welcome window. I would move the window and it would jump to the side after a little while". Mechanism (SOLID, his log + lab prjump): a normal window larger than its monitor is cropped to its frame-spill crop (c51), and the xdg geometry KWin places is the cropped surface, so KWin's frame origin is window.left + the crop origin; kwin-place ignored the crop (first map at logical -7 instead of 0; read-backs 12 device px off while cropped), and the crop was recomputed only at the next window-surface commit, where KWin kept the frame origin, so the window shifted by (old crop - new crop) "after a little while". KWin's edge snapping of the 2201-px frame on the 2194-px monitor toggles the crop at every move near the left edge (c51 made it repeat, c50 gave the Home its own moves). Windows: a window the user moved stays where it was dropped. Kill switch NEUTRON_CROP_PLACE=0 (253 behavior). A/B (prjump, 253 + c57, 3 sessions per arm): default main 12/12 + Home 12/12 no later shift; kill main 12/12 + Home 12/12 shifted 12 px at the repaint. Not covered: whole-logical-px positions (within 1 device px); an interactive resize's size does not count a right/bottom crop (read-back corrects it, unchanged); Plasma only. Lab: team/prjump + team/r254 NOTES.md.
 
-### patch 228c56 — `…z×228-c56-grab.mypatch` — winewayland: pointer and pen positions outside the pressed window, on an output of another scale, use that output's scale (implicit grab / drag); a Premiere panel dragged from the 175% monitor onto the 100% monitor landed ~405 px right of the release point — Premiere floating window series, lab prleft + r253 (12-13) — IN 11.10-253 (release-253 885d12a, LOCAL)
+### patch 228c56 — `…z×228-c56-grab.mypatch` — winewayland: pointer and pen positions outside the pressed window, on an output of another scale, use that output's scale (implicit grab / drag); a Premiere panel dragged from the 175% monitor onto the 100% monitor landed ~405 px right of the release point — Premiere floating window series, lab prleft + r253 (12-13) — IN 11.10-253 (release-253, LOCAL test build, unpublished)
 dlls/winewayland.drv/wayland_surface.c (wayland_surface_mixed_scale_point). The owner (12-13, testing 252): "it's better. I did notice the issue of the panel targeting wrong after trying to bring a panel back from the other monitor and trying to dock it". Mechanism (SOLID, lab prleft dock flow): during the implicit grab the compositor reports motion relative to the pressed surface also on another output; Wine converted it with the pressed window's own scale (1.75), so the cursor ran (1.75 - 1) x the distance into the 100% monitor ahead of the pointer and Premiere dropped its tab-drag ghost there (release logical 2747,532 = Win32 4392,602; panel at Win32 4797,821). Windows: the cursor is where the pointer is on the virtual screen, whichever window has the capture. Kill switch NEUTRON_GRAB_OUTPUT_SCALE=0 (252 behavior). Not covered: without kwin-place the surface origin's compositor position is taken from Win32's; pen not exercised (same function); residual up to 3 logical px. Lab: team/prleft + team/r253 NOTES.md.
 
-### patch 228c55 — `…z×228-c55-sdkeep.mypatch` — winewayland: snap-drag's read during the user's move never clears the move's mark; when the compositor's un-maximize is not committed yet the read runs at its commit (both Premiere windows jumped ~+143,-38 at the restore after a drag off maximized) — Premiere floating window series, lab prleft + r253 (12-13) — IN 11.10-253 (release-253 885d12a, LOCAL)
+### patch 228c55 — `…z×228-c55-sdkeep.mypatch` — winewayland: snap-drag's read during the user's move never clears the move's mark; when the compositor's un-maximize is not committed yet the read runs at its commit (both Premiere windows jumped ~+143,-38 at the restore after a drag off maximized) — Premiere floating window series, lab prleft + r253 (12-13) — IN 11.10-253 (release-253, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c + wayland_surface.c + waylanddrv.h (neutron_kp_readback_ex, WM_WAYLAND_KWIN_READBACK wp 5, neutron_frame_fit_committed). The owner (12-12): "in Pr floating the window is broken on the welcome screen"; leftover after c50-c54. Mechanism (SOLID, lab prleft b1/b2): the in-move read found the window still MAXIMIZED (configure acked, commit a moment later) and cleared surface->neutron_kp_drag; frame-fit "restored from maximized" then made kwin-place place the window during KWin's interactive move and measured the placement-area origin off the pointer (143,-6 instead of 0,32), shifting both windows at the next restore. Base rate 5 of 9 drag-off-maximized runs on 251p2..252. Windows: a window dragged off its maximized state is where the drag puts it. Kill switch NEUTRON_SNAP_DRAG_KEEP=0 (252 behavior). A/B: default 5 of 5 no jump (race hit 3), kill 3 of 3 wrong origin. Not covered: compositor-started moves (Meta+drag) have no mark; Plasma only. Lab: team/prleft + team/r253 NOTES.md.
 
-### patch 228c54 — `…z×228-c54-kpdrag.mypatch` — winewayland: kwin-place sends but does not count the application's placements while the left mouse button is down (the 10-in-10 s guard stopped Premiere's floating panel mid-drag when it became a toplevel) — Premiere floating window series, lab prfix2 + r252 (12-13) — IN 11.10-252 (release-252 3143fec, LOCAL)
+### patch 228c54 — `…z×228-c54-kpdrag.mypatch` — winewayland: kwin-place sends but does not count the application's placements while the left mouse button is down (the 10-in-10 s guard stopped Premiere's floating panel mid-drag when it became a toplevel) — Premiere floating window series, lab prfix2 + r252 (12-13) — IN 11.10-252 (release-252, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c (neutron_kp_place). The owner (12-12, Premiere 2026, KDE Wayland, 175% + 100%): "in Pr floating the window is broken on the welcome screen". Mechanism (SOLID, lab prfix2 dM log + hold shots): during a tab drag Premiere makes the floating panel layered and moves it under the pointer with one SetWindowPos per step; as a toplevel (c50/c52) each step is a kwin-place placement and the guard logged "placed 10 times in 10 s: left where it is from now on" (3x per docking run), leaving the ghost mid-drag and the dragged-out panel 574 logical px off its Win32 place. Windows: nothing limits an application moving its window during a drag. Kill switch NEUTRON_KP_BUTTON_DRAG=0. Not covered: an application fighting the compositor while the button is held is not stopped until the release; Plasma only. Lab: team/prfix2 + team/r252 NOTES.md.
 
-### patch 228c53 — `…z×228-c53-dkeep.mypatch` — winewayland: the output follow during the user's own drag (neutron_kp_move_running) moves the window to the new monitor without cutting it to that monitor's work area — Premiere floating window series, lab prfix2 + r252 (12-13) — IN 11.10-252 (release-252 3143fec, LOCAL)
+### patch 228c53 — `…z×228-c53-dkeep.mypatch` — winewayland: the output follow during the user's own drag (neutron_kp_move_running) moves the window to the new monitor without cutting it to that monitor's work area — Premiere floating window series, lab prfix2 + r252 (12-13) — IN 11.10-252 (release-252, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c (neutron_follow_output_normal). The owner (12-12): "in Pr floating the window is broken on the welcome screen". Mechanism (SOLID, lab prfix2 wide.exe w2/w3): with c51 a window wider than its monitor reaches the follow path; neutron_follow_constrain() cut a 4000x1200 window dragged onto the 100% monitor to (3840,164)-(5760,1244), which put most of it back over the first monitor and a second follow left it 1097x617 logical. Windows: the size after a cross-dpi drag is the application's WM_DPICHANGED answer; nothing cuts it to the monitor. Kill switch NEUTRON_DRAG_FOLLOW_KEEPSIZE=0. Not covered: compositor-started moves (Alt+drag, Meta+Shift+Arrow) are still cut; after the follow the release read-back re-places the window at 168 dpi (not where it was dropped, at 96 dpi); Plasma only; default arm n=1. Lab: team/prfix2 + team/r252 NOTES.md.
 
-### patch 228c52 — `…z×228-c52-oftmax.mypatch` — winewayland: a framed owned window is its own toplevel also when its owner is WS_MAXIMIZE (owned-framed-toplevel no longer returns early for a maximized owner) — Premiere Pro 2027 Home window (opens maximized), Premiere floating window series, lab prfix2 + r252 (12-13) — IN 11.10-252 (release-252 3143fec, LOCAL)
+### patch 228c52 — `…z×228-c52-oftmax.mypatch` — winewayland: a framed owned window is its own toplevel also when its owner is WS_MAXIMIZE (owned-framed-toplevel no longer returns early for a maximized owner) — Premiere Pro 2027 Home window (opens maximized), Premiere floating window series, lab prfix2 + r252 (12-13) — IN 11.10-252 (release-252, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c (neutron_owner_on_other_monitor). The owner (12-12): "in Pr floating the window is broken on the welcome screen". Mechanism (SOLID, lab prfix2 v1/v2 vs vk1): the WS_MAXIMIZE early return (ownedsub same-monitor rule 11-16, a position-only argument) kept the Home window of a maximized Premiere a subsurface, carried along by the first drag that un-maximized the main window. Windows: an owned window is a top-level window in every state of its owner (his Windows box, round 94). Kill switch NEUTRON_OFT_MAXIMIZED_OWNER=0 (c50 behavior). Not covered: a caption-less monitor-sized (fullscreen) owner keeps subsurfaces; a live subsurface is not re-roled; DLGMODALFRAME dialogs unchanged; Plasma only. Lab: team/prfix2 + team/r252 NOTES.md.
 
-### patch 228c51 — `…z×228-c51-spill.mypatch` — winewayland: the frame-spill crop cuts each edge by at most its frame width and only where the window passes the monitor edge (was: the whole intersection with the monitor, content included) — Premiere 2026 main window wider than his 3840 px monitor cropped on every drag, Premiere floating window series, lab prfix + r252 (12-13) — IN 11.10-252 (release-252 3143fec, LOCAL)
+### patch 228c51 — `…z×228-c51-spill.mypatch` — winewayland: the frame-spill crop cuts each edge by at most its frame width and only where the window passes the monitor edge (was: the whole intersection with the monitor, content included) — Premiere 2026 main window wider than his 3840 px monitor cropped on every drag, Premiere floating window series, lab prfix + r252 (12-13) — IN 11.10-252 (release-252, LOCAL test build, unpublished)
 dlls/winewayland.drv/wayland_surface.c (wayland_surface_get_frame_spill_rect). The owner (12-12): "in Pr floating the window is broken on the welcome screen". Mechanism (SOLID, lab prfix wide.exe w1/w2 + Premiere s1): any normal toplevel bigger than its monitor was cropped to its intersection with the monitor; dragged 300 logical px past the left edge the content shifted 525 px (crop origin) and the crop-origin change re-placed owned subsurfaces (Home screen snapped away). Windows: a window dragged partly off a monitor or across monitors keeps its content at its rect. Self-maximized windows (frame off every edge) are cropped as before. Kill switch NEUTRON_SPILL_FRAME_ONLY=0. Not covered: the few-px sizing border on the side that passes its own monitor is still cropped; maximized and owned crops unchanged; a window dragged mostly onto the next monitor now reaches the follow path (c53). Lab: team/prfix + team/r252 NOTES.md.
 
-### patch 228c50 — `…z×228-c50-oftop.mypatch` — winewayland: on Plasma, an owned window with a caption or sizing border (not a child, not modal-framed) whose owner is a normal window is its own xdg_toplevel with the owner as xdg parent, placed by kwin-place at its Win32 rect; it no longer rides along with its owner as a subsurface — Premiere Pro 2026 Home ("Welcome") window, lab prfix + prfix2 + r252 (12-13) — IN 11.10-252 (release-252 3143fec, LOCAL)
+### patch 228c50 — `…z×228-c50-oftop.mypatch` — winewayland: on Plasma, an owned window with a caption or sizing border (not a child, not modal-framed) whose owner is a normal window is its own xdg_toplevel with the owner as xdg parent, placed by kwin-place at its Win32 rect; it no longer rides along with its owner as a subsurface — Premiere Pro 2026 Home ("Welcome") window, lab prfix + prfix2 + r252 (12-13) — IN 11.10-252 (release-252, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c + waylanddrv.h (neutron_is_framed_owned, neutron_oft_owner; joins owned-frame in neutron_owner_on_other_monitor). The owner (12-12, Premiere 2026, KDE Wayland, 3840x2160 at 175% + 1920x1080 at 100%): "in Pr floating the window is broken on the welcome screen". Mechanism (SOLID, lab prfix f1/f2 vs k1/k2, prfix2 h1/h2 vs hk1 in his own workspace): Premiere's Home window is an owned WS_POPUP|WS_CAPTION|WS_THICKFRAME tool window ("DroverLord - Window Class", 96cc0000/00000180); as a subsurface the compositor moved it with every drag of the main window while its Win32 rect stayed put, and any re-place from Win32 (crop resync, owned-restore) then threw it off the window. Windows (his Windows box, Premiere 2025, round 94): the Home window is not over the main window, does not move when the main window moves, and moves/resizes on its own. Undocked Premiere panels are the same class and are toplevels too; docking works (prfix2 dU/dM, n=1 per arm). Kill switch NEUTRON_OWNED_FRAMED_TOPLEVEL=0 (251). Not covered: Plasma only (other compositors keep subsurfaces); the Home window is wider than the monitor, so its sizing borders are the cropped spill frame; the main client the Home window no longer covers is black (Premiere's own unpainted area; Windows not measured); a pre-existing kwin-place snap-drag calibration ("placement area origin 136,-6", 2 of 5 runs) can shift both windows at the next restore. Lab: team/prfix + team/prfix2 + team/r252 NOTES.md.
 
-### patch 227c49 — `…z×227-c49-ownrst.mypatch` — winewayland: when a toplevel is restored from minimized (first buffer attached away from the -32000,-32000 parking position), its owned subsurfaces are placed again against the restored window rect — Premiere Pro 2026/2027 Home screen BLACK after its own minimize button + restore when the window is not maximized, lab prrest + r251 (12-12) — IN 11.10-251 (release-251 09bc05b, LOCAL)
+### patch 227c49 — `…z×227-c49-ownrst.mypatch` — winewayland: when a toplevel is restored from minimized (first buffer attached away from the -32000,-32000 parking position), its owned subsurfaces are placed again against the restored window rect — Premiere Pro 2026/2027 Home screen BLACK after its own minimize button + restore when the window is not maximized, lab prrest + r251 (12-12) — IN 11.10-251 (release-251, LOCAL test build, unpublished)
 dlls/winewayland.drv/wayland_surface.c + waylanddrv.h. Lab finding (r250, nested KWin, pre-existing back to 245); the owner on his desktop (12-12, Pr 2026, 249, maximized): "Couldn't replicate the black screen on Pr 2026 but the title bar did come up invisible after I restored the window the first time. It came back after a few seconds". Mechanism (SOLID, lab prrest probe + A/B): Premiere's Home screen is an OWNED POPUP ("DroverLord - Window Class") made a wl_subsurface of the main window and placed only when the owned window changes; SC_RESTORE runs ShowOwnedPopups(TRUE) before ShowWindow(SW_RESTORE) (as Windows), so the popup is placed while its owner still sits at (-32000,-32000) -> +32000,+32053 off-screen, and nothing places it again; a SetWindowPos of the popup to its same rect brings the Home screen back. A maximized owner escapes by accident (frame-spill crop-origin resync re-places owned subsurfaces). Windows: an owned window keeps its screen position while its owner is minimized and restored. Kill switch NEUTRON_OWNED_RESTORE_REPLACE=0 (no re-place, as before). Not covered: an owned window kept visible while its owner is minimized via ShowWindow(SW_MINIMIZE) disappears with the owner surface; owned subsurfaces still follow a compositor (interactive) move of the owner; the owner's "title bar invisible for a few seconds" (maximized, 175% + 100%) is not explained by this patch and was not reproduced in the lab. Lab: team/prrest + team/r251 NOTES.md.
 
-### patch 227c48 — `…z×227-c48-minonce.mypatch` — winewayland: set_minimized is sent ONCE per Win32 minimize (per xdg_toplevel, `neutron_min_sent`), not at every later update while the window has WS_MINIMIZE — GitHub Neutron#75 (Photoshop 2027, KDE Plasma 6.8.4 Wayland), lab i75 + r250 (12-12) — IN 11.10-250 (release-250 acf0d2c, LOCAL)
+### patch 227c48 — `…z×227-c48-minonce.mypatch` — winewayland: set_minimized is sent ONCE per Win32 minimize (per xdg_toplevel, `neutron_min_sent`), not at every later update while the window has WS_MINIMIZE — GitHub Neutron#75 (Photoshop 2027, KDE Plasma 6.8.4 Wayland), lab i75 + r250 (12-12) — IN 11.10-250 (release-250, LOCAL test build, unpublished)
 dlls/winewayland.drv/window.c (update_state_toplevel) + waylanddrv.h + wayland_surface.c (reset when the toplevel is destroyed). Reporter's words: "If I minimize photoshop I cannot un-minimize it". Mechanism (SOLID, lab i75 WAYLAND_DEBUG + GDI probe minre.exe): a taskbar click / Alt+Tab un-minimizes and activates the toplevel (configure [ACTIVATED]); Photoshop answers the activation of its still-iconic window with an exstyle change + SetWindowPos, Wine re-sent set_minimized at that update, KWin minimized it again and the configure Wine processed carried no ACTIVATED -> a30's ack-only path; Win32 stayed iconic. A race (base 244/247/249: stuck 9/12). Windows: an already-minimized window is not minimized again by SetWindowPos or a style change. Kill switch NEUTRON_MINIMIZE_ONCE=0 (every update, as before). Not covered: a compositor un-minimize without activation leaves Win32 iconic until the next activation; Alt+Tab stayed minimized 1/5 with the fix in lab i75 (cause not found); GNOME/Mutter, Hyprland and the real plasmashell task manager not run. Lab: team/i75 + team/r250 NOTES.md.
 
-### patch 227c47 — `…z×227-c47-rclamd.mypatch` — opencl: Mesa's Rusticl on an AMD GPU is presented the way AMD's OpenCL presents it (platform/vendor, chip codename, board name, GFXIP, topology, cl_amd_device_attribute_query) when no AMD platform (ROCm) exists, and a Rusticl program's source gets a `#pragma clang diagnostic warning "-Wincompatible-pointer-types"` + `#line 1` first line so Premiere's Transfer\Memory.cl builds — GitHub Neutron#74 (RX 570 Polaris, no ROCm), lab polaris + rusticl + rusticl2 + r249 (12-11) — IN 11.10-249 (release-249 2ae01b1, LOCAL)
+### patch 227c47 — `…z×227-c47-rclamd.mypatch` — opencl: Mesa's Rusticl on an AMD GPU is presented the way AMD's OpenCL presents it (platform/vendor, chip codename, board name, GFXIP, topology, cl_amd_device_attribute_query) when no AMD platform (ROCm) exists, and a Rusticl program's source gets a `#pragma clang diagnostic warning "-Wincompatible-pointer-types"` + `#line 1` first line so Premiere's Transfer\Memory.cl builds — GitHub Neutron#74 (RX 570 Polaris, no ROCm), lab polaris + rusticl + rusticl2 + r249 (12-11) — IN 11.10-249 (release-249, LOCAL test build, unpublished)
 dlls/opencl/pe_wrappers.c (presenter) + unix_wrappers.c (wrap_clCreateProgramWithSource) + make_opencl/unix_thunks.c/unix_private.h (clCreateProgramWithSource moved to the hand-written unix wrappers; generated files = make_opencl output). Reporter's words: "No graphics processor suitable for GPU-accelerated render". Mechanism (SOLID, lab): Premiere's GPUSniffer accepts an OpenCL platform only by an AMD/NVIDIA/Intel vendor name ("CL_PLATFORM_VENDOR check failed! Vendor Name found: Mesa/X.org", result 14) and reads an AMD device's family only through cl_amd_device_attribute_query; Rusticl's clang then fails Memory.cl with -D GF_OPENCL_SUPPORTS_16F (incompatible-pointer-types, the #44 program) and rejects every -W build option. Windows: AMD's own runtime ("AMD Accelerated Parallel Processing", "Advanced Micro Devices, Inc.", 0x1002, codename device name, GFXIP). Kill switch NEUTRON_CL_PRESENT_AMD=0 (both parts). LAB ONLY NEUTRON_CL_PRESENT_AMD_TEST=1 (any Rusticl device presented as an RX 570); never for users. Not covered: no AMD GPU in the lab (nothing ran on radeonsi; compute-unit minimum, rendering correctness and memory limits there unchecked); mixed AMD + non-AMD Rusticl platform presented as AMD's; CL_PROGRAM_SOURCE returns the prefixed source. Lab: team/rusticl, team/rusticl2, team/r249 NOTES.md.
 
-### patch 227c46 — `…z×227-c46-clnfy.mypatch` — opencl: the application's clCreateContext/clCreateContextFromType pfn_notify reaches the driver (was dropped, FIXME); host messages are queued and delivered on a PE thread ("wine_opencl_notify", unix call notify_wait), as Windows drivers keep and call it — Discussion #73 (Strix Halo gfx1151, ROCm), lab d73d + r249 (12-11) — IN 11.10-249 (release-249 2ae01b1, LOCAL)
+### patch 227c46 — `…z×227-c46-clnfy.mypatch` — opencl: the application's clCreateContext/clCreateContextFromType pfn_notify reaches the driver (was dropped, FIXME); host messages are queued and delivered on a PE thread ("wine_opencl_notify", unix call notify_wait), as Windows drivers keep and call it — Discussion #73 (Strix Halo gfx1151, ROCm), lab d73d + r249 (12-11) — IN 11.10-249 (release-249, LOCAL test build, unpublished)
 dlls/opencl/unix_wrappers.c + pe_wrappers.c + make_opencl/unix_thunks.c/unixlib.h/unix_private.h. Reporter's words: "Mercury stayed 'Software Only' even though the GPU is visible." Parity and a diagnostic channel, NOT the #73 fix by itself: ROCm (clr) never stores or calls the callback; NVIDIA 615 and Rusticl did not call it for the lab's error cases. Kill switch NEUTRON_CL_NOTIFY=0 (old FIXME behavior). Not covered: clBuildProgram's pfn_notify still dropped; a 16-byte record per context with a callback lives for the context's life. Lab: team/d73d NOTES.md (+ team/r249 for 249).
 
-### patch 227c45 — `…z×227-c45-cltr.mypatch` — opencl: every generated thunk (and clGetPlatformInfo, clGetDeviceInfo, clCreateContext/FromType) traces its result under +opencl ("returning %d" / "returning %p, errcode %d") — Discussion #73 (the reporter's +opencl trace could not show which call failed), lab d73c + d73d + r249 (12-11) — IN 11.10-249 (release-249 2ae01b1, LOCAL)
+### patch 227c45 — `…z×227-c45-cltr.mypatch` — opencl: every generated thunk (and clGetPlatformInfo, clGetDeviceInfo, clCreateContext/FromType) traces its result under +opencl ("returning %d" / "returning %p, errcode %d") — Discussion #73 (the reporter's +opencl trace could not show which call failed), lab d73c + d73d + r249 (12-11) — IN 11.10-249 (release-249, LOCAL test build, unpublished)
 dlls/opencl/make_opencl + pe_thunks.c (make_opencl output from the pinned cl-514965312a65... XML, byte-identical to the patch's file, lab r249) + pe_wrappers.c + pe_d3d11.c. Diagnostics only (TRACE), no kill switch. Not covered: clReleaseContext, clReleaseMemObject and the D3D11 sharing entry points still trace arguments only. Lab: team/d73d NOTES.md.
 
-### patch 227c44 — `…z×227-c44-dwpwhl.mypatch` — win32u: DefWindowProc passes a child's WM_MOUSEWHEEL / WM_MOUSEHWHEEL to the parent and returns 0 (was the parent's answer), as Windows does — LrC left sidebar: one notch over a list row moved the panel 5-7 steps on 248-c43 where a header moves 1, GitHub #69 follow-up, lab lvwalk + dwpret (12-11) — IN 11.10-249 (release-249 2ae01b1, LOCAL; first built as 248, release-248 1f0e6e7, never published)
+### patch 227c44 — `…z×227-c44-dwpwhl.mypatch` — win32u: DefWindowProc passes a child's WM_MOUSEWHEEL / WM_MOUSEHWHEEL to the parent and returns 0 (was the parent's answer), as Windows does — LrC left sidebar: one notch over a list row moved the panel 5-7 steps on 248-c43 where a header moves 1, GitHub #69 follow-up, lab lvwalk + dwpret (12-11) — IN 11.10-248 (release-248, LOCAL test build, unpublished; rebuilt 12-11 with c44)
 dlls/win32u/defwnd.c (default_window_proc) + dlls/user32/tests/win.c (test_defwindowproc_wheel_return). His words (reporter, LrC 16.0.1): "whole Presets and Collections boxes eat the scroll still but some boxes let me scroll the left sidebar". Owner's Windows LrC (12-11, by hand): one notch over a preset row moves the left column the same distance as one notch over the Presets header. Mechanism (lvwalk, SOLID: hook trace on 248-c43, n=2): LrC's router (ui rva 77080) offers the wheel to the list, then each parent, stopping at the first 0; six AfxWnd parents end in DefWindowProcW, which forwards up to the panel's scroll view (returns 1); Wine returned the parent's 1 at each, so the scroll view was reached 7 times per notch. Windows (owner, 10.0.26200, round 93 dwpwheel.exe): child DefWindowProcW/A, WM_MOUSEWHEEL and WM_MOUSEHWHEEL, parent answers 0/1/2/7/-1, also 3 nested: parent gets it once, child returns 0; top-level 0; LrC-style list leaf v5/v6: offers "1:1 2:0", scroll view reached once. Fix: forwarding unchanged, result 0. Kill switch NEUTRON_DEFWND_WHEEL_RET=0. Not covered: DefDlgProc/DefMDIChildProc/DefFrameProc not measured on Windows (they fall back to DefWindowProc, so they return 0 too); controls with their own wheel handlers untouched. Lab: team/dwpret/NOTES.md + READY.md.
 
-### patch 227c43 — `…z×227-c43-lvwheel.mypatch` — comctl32: a list view that takes WM_MOUSEWHEEL itself returns 1 (was 0), as Windows' 5.82 and 6.16 do — LrC left sidebar "whole Presets and Collections boxes eat the scroll", GitHub #69 follow-up, lab i69b + lvret (12-11) — IN 11.10-249 (release-249 2ae01b1, LOCAL; first built as 248, release-248 1f0e6e7, never published)
+### patch 227c43 — `…z×227-c43-lvwheel.mypatch` — comctl32: a list view that takes WM_MOUSEWHEEL itself returns 1 (was 0), as Windows' 5.82 and 6.16 do — LrC left sidebar "whole Presets and Collections boxes eat the scroll", GitHub #69 follow-up, lab i69b + lvret (12-11) — IN 11.10-248 (release-248, LOCAL test build, unpublished; rebuilt 12-11 with c43)
 dlls/comctl32/listview.c (LISTVIEW_MouseWheel; comctl32.dll and comctl32_v6.dll) + tests/listview.c (test_mouse_wheel_return, v5 + v6). His words (reporter, LrC 16.0.1, 247): "I see though that for example whole Presets and Collections boxes eat the scroll still but some boxes let me scroll the left sidebar." Mechanism (i69b, SOLID: static RE of ui.dll + lrhook trace + +listview trace): LrC's left-panel lists are SysListView32 (report + LVS_NOSCROLL + owner data + owner draw, 5600740d, sized to all rows); AgViewWinListCtrl (ui rva 85ab0) sends the wheel to the main window and returns FALSE -> MFC calls comctl32's list view -> Wine returned 0; LrC's router (rva 77080) offers the wheel to the window under the pointer then each parent and stops at the first 0 -> the panel never scrolled. Windows (owner, 10.0.26200, round 92 lvwheel.exe): 13 cases x 2 versions, without Ctrl the list view returns 1 every time and the parent never gets the wheel (it scrolls itself only when it can: 40-row report top 0 -> 1 with lines 1); Ctrl: 0 + parent gets it (= Wine). Fix: return 1 from LISTVIEW_MouseWheel. Kill switch NEUTRON_LISTVIEW_WHEEL_RET=0. Not covered: Shift + wheel and WM_MOUSEHWHEEL (not measured, unchanged); icon view that fits shows a vertical scroll bar on Windows, not on Wine (not touched). Lab: team/lvret/NOTES.md + READY.md.
 
-### patch 227c42 — `…z×227-c42-psshape.mypatch` — powershell: run the PowerShell real callers send, with PowerShell's semantics (if/exit, pipelines, Where/ForEach, Win32_Process .Path, Start-Process -Verb RunAs, ...); a command outside the subset runs nothing and exits 1 (was 0) — Native Access 2 installer "Native Access is running" loop, lab p2fna (12-03) + nafix (12-10) — IN 11.10-249 (release-249 2ae01b1, LOCAL; first built as 248, release-248 1f0e6e7, never published)
+### patch 227c42 — `…z×227-c42-psshape.mypatch` — powershell: run the PowerShell real callers send, with PowerShell's semantics (if/exit, pipelines, Where/ForEach, Win32_Process .Path, Start-Process -Verb RunAs, ...); a command outside the subset runs nothing and exits 1 (was 0) — Native Access 2 installer "Native Access is running" loop, lab p2fna (12-03) + nafix (12-10) — IN 11.10-248 (release-248, LOCAL test build, unpublished)
 programs/powershell/main.c + Makefile.in (IMPORTS + shell32 user32 advapi32). Owner: "yes start those three" (12-10; Native Access = Discussion #42 part 2). Cause (p2fna, SOLID): electron-builder's NSIS check `powershell -C if ((Get-CimInstance -ClassName Win32_Process | ? {$_.Path -and $_.Path.StartsWith('<install dir>', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }` was UNSUPPORTED -> no output, exit 0 = "running" -> "Native Access is running. Click OK to close it." forever. Fix: a PowerShell language subset evaluated with PowerShell's semantics (statements, if/elseif/else, exit N, assignments, Get-CimInstance/Get-WmiObject, Where-Object, ForEach-Object, Select-Object, Format-*/Out-String/Out-Null, Stop-Process, Start-Process via ShellExecuteEx (RunAs = shell32's admin token), Write-Output/Host, Add-Type -AssemblyName, Get-PSDrive, Get-ItemProperty (registry), native programs as whole statements; members with types.ps1xml alias properties; string methods; comparison/logical operators; a few .NET statics); -Command takes the rest of the line; first non-parameter argument starts the command (sudo-prompt); -EncodedCommand; -File; stdin. Exit code as PowerShell -Command. Whole script checked before anything runs; unsupported -> nothing run, ERR "neutron-ps: UNSUPPORTED command", one stderr line, exit 1. Old served shapes still go through try_run_pipeline() (same bytes; -Namespace now honored). Census of lab callers in the patch header (Captioneer, SoundFlow, Native Access systeminformation, electron-builder). Kill switch NEUTRON_PS_LEGACY=1. Not covered: Get-ChildItem/Get-Date/Remove-Item, hashtables, functions/loops/try, native programs inside pipelines, PowerShell's table views. Lab: team/nafix/NOTES.md + READY.md.
 
-### patch 227c41 — `…z×227-c41-whlntch.mypatch` — winewayland: a wheel's clicks reach Windows apps in whole notches (WHEEL_DELTA), every app, by default; smooth scrolling (touchpad, TrackPoint) unchanged — LrC "you can not scroll while hovering over a slider after clicking a slider", lab lrsl + notch (12-10) — IN 11.10-247 (release-247 175bcc2, LOCAL)
+### patch 227c41 — `…z×227-c41-whlntch.mypatch` — winewayland: a wheel's clicks reach Windows apps in whole notches (WHEEL_DELTA), every app, by default; smooth scrolling (touchpad, TrackPoint) unchanged — LrC "you can not scroll while hovering over a slider after clicking a slider", lab lrsl + notch (12-10) — IN 11.10-247 (release-247, LOCAL test build, unpublished; rebuilt 12-10 with c41)
 dlls/winewayland.drv/wayland_pointer.c. Owner: "yes" (12-10). His words (LrC 15.4.1, Adobe2026, 247, KDE Wayland, MX Master 2S): "you can not scroll while hovering over a slider after clicking a slider" / "Nothing happens"; Windows (ordinary mouse): "clicking on a slider makes that slider adjustable by scrolling. Hovering off of it restores control to the panel". Mechanism (lrsl, SOLID at the message level): a clicked LrC slider holds focus + capture until the pointer leaves it; its focused OnMouseWheel adds trunc(delta/120) per WM_MOUSEWHEEL and returns TRUE; his hi-res wheel arrives as axis_value120 fragments (15/30/60/75), one WM_MOUSEWHEEL each, each truncates to 0. Fix: pointer_send_wheel takes a `click` flag; clicks (axis_value120 / axis_discrete) go through neutron_wheel_accumulate by default (one +-120 per whole notch); the smooth path (wl_pointer.axis without clicks, Neutron#31) is untouched; NEUTRON_WHEEL_NOTCH=1 still snaps both paths as before. Carry/reset = the accumulator's: remainder per axis per process kept across messages, frames, pauses and windows; a direction change drops it; axis_stop does not touch it. Kill switch NEUTRON_WHEEL_CLICK_NOTCH=0. Not covered: a lost/bounced fragment shifts the notch boundary until the next direction change; free-spin = one notch per 120 units; apps wanting hi-res fractions now get whole notches (as from a standard wheel on Windows). Lab + injection method: team/notch/READY.md.
 
-### patch 227c40 — `…z×227-c40-edwheel.mypatch` — user32 + comctl32_v6 edit: a single-line edit passes the wheel to its parent; a multi-line edit keeps it and scrolls only with WS_VSCROLL; 6.16 shares one remainder across edits (Windows 11 26200, probes wheelctl r87, tbwheel r88, tbwheel2 r89) — GitHub Neutron#69 follow-up, lab whl2 (12-10) — IN 11.10-247 (release-247 175bcc2, LOCAL)
+### patch 227c40 — `…z×227-c40-edwheel.mypatch` — user32 + comctl32_v6 edit: a single-line edit passes the wheel to its parent; a multi-line edit keeps it and scrolls only with WS_VSCROLL; 6.16 shares one remainder across edits (Windows 11 26200, probes wheelctl r87, tbwheel r88, tbwheel2 r89) — GitHub Neutron#69 follow-up, lab whl2 (12-10) — IN 11.10-247 (release-247, LOCAL test build, unpublished; rebuilt 12-10 after r89)
 dlls/user32/edit.c (classic / 5.82 edit), dlls/comctl32_v6/edit.c (6.16) + tests user32/tests/edit.c, comctl32/tests/edit.c. Owner: "yes" (12-10). Wine's edit kept every WM_MOUSEWHEEL; a single-line field in a scrolling panel stopped the panel. Windows: single-line -> DefWindowProc (parent gets it, ret 0); multi-line keeps it (ret 1) and scrolls iff WS_VSCROLL (ES_AUTOVSCROLL irrelevant); 6.16: one remainder for all edits, edits without WS_VSCROLL add to it (-60, -120 no-vscroll, -120 vscroll = 2 lines); user32: per control (1 line). Fix: both window procedures follow these rules. Kill switch NEUTRON_EDIT_WHEEL=0. Not covered: direction-change reset kept from Wine (unmeasured), focus changes do not reset the 6.16 remainder (unmeasured), combo box edit now hands the wheel to the combo (unmeasured). LrC Metadata/Keyword Tags fields (multi-line, no WS_VSCROLL): keep the wheel (= Windows), no longer scroll their own text; LrC Keyword List "Filter Keywords" (single-line) now lets the panel scroll. Lab + tests: team/whl2/READY.md.
 
-### patch 227c39 — `…z×227-c39-tbwheel.mypatch` — comctl32 trackbar: the trackbar under the wheel moves its own thumb (5.82: 1 per notch; 6.16: (max-min)/50, at least 1), one WM_xSCROLL TB_THUMBPOSITION, parent gets nothing; one unused-notch remainder shared by all trackbars, 6.16 a second one for HWHEEL (Windows 11 26200, probes wheelctl r87, tbwheel r88, tbwheel2 r89, tbwheel3 r90) — GitHub Neutron#69 follow-up, lab whl2 + whl4 (12-10) — IN 11.10-247 (release-247 175bcc2, LOCAL)
+### patch 227c39 — `…z×227-c39-tbwheel.mypatch` — comctl32 trackbar: the trackbar under the wheel moves its own thumb (5.82: 1 per notch; 6.16: (max-min)/50, at least 1), one WM_xSCROLL TB_THUMBPOSITION, parent gets nothing; one unused-notch remainder shared by all trackbars, 6.16 a second one for HWHEEL (Windows 11 26200, probes wheelctl r87, tbwheel r88, tbwheel2 r89, tbwheel3 r90) — GitHub Neutron#69 follow-up, lab whl2 + whl4 (12-10) — IN 11.10-247 (release-247, LOCAL test build, unpublished; rebuilt 12-10 after r89 and again after r90)
 dlls/comctl32/trackbar.c (+ tests/trackbar.c test_mouse_wheel v5 + v6). Wine's trackbar had no wheel handling. Windows: returns 1, parent nothing, ONE WM_HSCROLL/WM_VSCROLL TB_THUMBPOSITION + new pos; notch down -> toward the maximum; n notches in one message = n steps; range end: no move, no message, notch used up. 5.82: step 1; DOWNISLEFT/REVERSED no effect; WM_MOUSEHWHEEL passed on. 6.16: step max(1, (max-min)/50) integer; WM_MOUSEWHEEL on horizontal TBS_DOWNISLEFT reversed; WM_MOUSEHWHEEL right = +step always. Ctrl/Shift -> DefWindowProc; 6.16 remainder untouched, 5.82 adds a Ctrl/Shift WM_MOUSEWHEEL delta and keeps it % 120 (r90). Remainder: one per comctl32 version for ALL trackbars, not reset by a direction change or a lines-to-scroll change (r90); 5.82 HWHEEL (passed on) leaves it alone; 6.16 HWHEEL has its own remainder, handling either axis clears the other (r90, INFERRED model, fits r88-r90). Kill switch NEUTRON_TRACKBAR_WHEEL=0. Not covered: per-thread vs per-process scope (one-thread probe; per process here, INFERRED), how 6.16 stores the two axes (model INFERRED), 5.82 Ctrl/Shift HWHEEL (unmeasured), tooltip/buddy not updated. LrC sliders never reach this code (own OnMouseWheel, ui.dll rva c9250). Lab + tests: team/whl2/READY.md, team/whl4/READY.md (r90 rebuild).
 
-### patch 227c38 — `…z×227-c38-whlrout.mypatch` — wine.inf: a new prefix says "scroll inactive windows when I hover over them" (HKCU\Control Panel\Desktop MouseWheelRouting = 2, the Windows 10/11 default) — GitHub Neutron#69, lab i69 (12-09) — IN 11.10-246 (release-246 417e311, LOCAL)
+### patch 227c38 — `…z×227-c38-whlrout.mypatch` — wine.inf: a new prefix says "scroll inactive windows when I hover over them" (HKCU\Control Panel\Desktop MouseWheelRouting = 2, the Windows 10/11 default) — GitHub Neutron#69, lab i69 (12-09) — IN 11.10-246 (release-246, LOCAL test build, unpublished)
 loader/wine.inf.in. What the reporter saw (#69, LrC 16.0.1, KDE 6.8.4 Wayland, 96 dpi, runtime 241): "Hovering over the body of a side panel and scrolling does nothing. ... Hovering the cursor directly over the narrow scrollbar track/thumb itself allows normal, smooth scrolling." Mechanism (SOLID, static RE of ui.dll + hook trace): Lightroom's sliders (AgViewWinSlider, MFC-subclassed trackbars) pass an unfocused wheel to their parent only when HKCU\Control Panel\Desktop\MouseWheelRouting == 2 (read once at startup); a Wine prefix has no such value, so every slider under the pointer swallows the wheel. Windows 10/11 ship the value 2. Fix: wine.inf AddReg 0x10003 (DWORD, no-clobber), so a value a user set is kept; existing prefixes get it at the next wineboot -u (runtime update / provision). Kill switch: per prefix, MouseWheelRouting = 0. Lab i69: 241/244 stock 0 px n=2 (96 dpi) + n=2 (175%); value 2 or 244 + this line: scrolls n=2 at 96 dpi and n=2 at 175%, slider value unchanged. Of the lab Adobe apps only LrC's ui.dll reads the value; Wine never reads it. Not covered: SPI_GETMOUSEWHEELROUTING (unimplemented in Wine); multi-line EDIT fields in LrC's Library panels keep the wheel with or without the value (Windows probe wheelctl.exe open).
 
-### patch 227c37 — `…z×227-c37-nafdrag.mypatch` — win32u + winewayland: type into a floating Photoshop panel's field AND drag the panel afterwards — lab nafoc + nafoc2 (12-09) — IN 11.10-245 (release-245 edac848, LOCAL); default ON
+### patch 227c37 — `…z×227-c37-nafdrag.mypatch` — win32u + winewayland: type into a floating Photoshop panel's field AND drag the panel afterwards — lab nafoc + nafoc2 (12-09) — IN 11.10-245 (release-245, LOCAL test build, unpublished); default ON
 dlls/win32u/input.c, dlls/winewayland.drv/window.c. What he saw (lab-found, panel2/nafoc 12-09; owner: "Yes" to fixing it, "Go ahead" for this round): typing into a field on a FLOATING Photoshop 2027 panel does not work on any desktop -- the keys go to Photoshop's tools. nafoc's SetFocus rule fixed the typing, but then dragging that panel by its tab did not move it (KDE and Hyprland). Windows lets you type AND drag. Part 1 -- win32u input.c (nafoc's nafocus, unchanged): SetFocus no longer refuses a WS_EX_NOACTIVATE top-level. The floating panel is OWL.Dock (WS_POPUP, ex 08080000 = WS_EX_NOACTIVATE | WS_EX_LAYERED) owned by its OWL.ShadowView frame (ex 08080000, owned by the main frame). A click into its field makes PS call SetFocus(<field>); the 09-22 noactivate-honored gate refused it, so the focus stayed on the frame. SetFocus "also activates either the window that receives the focus or the parent" (MSDN); now the panel is activated and the field takes the keys. The SetActiveWindow refusal (Premiere's click-back fix, his 09-22 A-arm log: 4 refusals, all SetActiveWindow) is kept. Kill switch NEUTRON_NOACTIVATE_SETFOCUS_REFUSE=1. Part 2 -- winewayland window.c (nafoc2, new): an ACTIVE WS_EX_NOACTIVATE window keeps its Wayland role. Mechanism (SOLID): with the panel now the active window, winewayland's is_window_managed() clause "activated windows are managed" (hwnd == get_active_window()) made PS's drag SetWindowPos calls (swp 0a15/1813/3c13, all WITH SWP_NOACTIVATE) return managed. An owned managed window stays a subsurface while its owner is visible, but PS HIDES OWL.ShadowView (the Dock's owner) at the tab press -> the Dock became an xdg_toplevel mid-drag: the surface under the held button was destroyed ("neutron-ptrrel: buttons 0x1 were held on a destroyed surface"), KWin listed a new focused toplevel "[]" 234x293 [...] (full text: the patch header)
 
-### patch 227c36 — `…z×227-c36-optile.mypatch` — winewayland: panels of a toplevel tiled on all four edges are non-grabbing xdg_popups (NEUTRON_OWNED_POPUP_ON_TILE) — lab panel1 + panel2 (12-09; lab form default OFF, tested with =1) — IN 11.10-245 (release-245 edac848, LOCAL); DEFAULT ON from 245, kill switch NEUTRON_OWNED_POPUP_ON_TILE=0; 245 rebuild (lab optile2, 12-09): NOT on a maximized owner -- Mutter sends all four TILED edges with MAXIMIZED for a maximize and never clips; the owner counts as tiled only when its configure is not a maximize after tiled-not-max (Hyprland's MAXIMIZED never is)
+### patch 227c36 — `…z×227-c36-optile.mypatch` — winewayland: panels of a toplevel tiled on all four edges are non-grabbing xdg_popups (NEUTRON_OWNED_POPUP_ON_TILE) — lab panel1 + panel2 (12-09; lab form default OFF, tested with =1) — IN 11.10-245 (release-245, LOCAL test build, unpublished); DEFAULT ON from 245, kill switch NEUTRON_OWNED_POPUP_ON_TILE=0; 245 rebuild (lab optile2, 12-09): NOT on a maximized owner -- Mutter sends all four TILED edges with MAXIMIZED for a maximize and never clips; the owner counts as tiled only when its configure is not a maximize after tiled-not-max (Hyprland's MAXIMIZED never is)
 dlls/winewayland.drv/wayland_surface.c, dlls/winewayland.drv/waylanddrv.h, dlls/winewayland.drv/window.c. What he saw (1.0 bar, Hyprland): a floating Photoshop panel or an undocked Premiere panel dragged across the main window's tile edge is cut off at the tile edge. Owned panels are wl_subsurfaces of the owner and Hyprland clips a tiled window's subsurfaces to the tile. Mechanism / rule: while the owner's toplevel carries xdg TILED_LEFT|RIGHT|TOP|BOTTOM (Hyprland 0xf; KWin/Mutter 0 in every run), a panel that would be a subsurface of it becomes a NON-GRABBING xdg_popup of that toplevel: unmanaged NOACTIVATE|LAYERED owned windows (PS OWL.ShadowView + OWL.Dock) and managed captioned owned windows (Premiere DroverLord 96cc0000/00000180, from the first show, including its own see-through drag outline). Wine states the position through the positioner (no constraint adjustment, reposition on every move), the popup keeps its role while mapped, and: - Win32 z-order among these popups is kept: a compositor stacks one parent's popups newest-on-top, PS maps the dock BEFORE the shadow frame that owns it, the frame covered the tab and took the press (wineserver gives a mouse message to the window of the surface under the pointer), so PS's own drag never started (panel1 blocker 1, panel2 d5 trace). Popups Win32 has above a newly mapped one are mapped again, lowest first. - NEUTRON hidden-grab also keeps an on-tile panel popup mapped (transparent) while the press that hid it is held. Keyboard: wineserver queues keys to the Win32 focus window whichever surface has wl_keyboard focus; Premiere's floating Search panel took typed text as popup and as subsurface alike (panel1 blocker 2 is not a blocker). Windows: an owned window is a top-level window above its owner, never clipped by it, placed where the application puts it. Not covered: owners the user floated on Hyprland (not tiled -> [...] (full text: the patch header)
 
 ### patch 227c35 — `…z×227-c35-maxdwm.mypatch` — winewayland: a maximized window shows only its work-area part, also with Windows 11's DWM title bar (Photoshop) (NEUTRON_MAX_CROP_DWM) — lab r244kde (12-08) — IN 11.10-244 (release-244 8473211, LOCAL); tested as r244kde lab 11.10-244mc = 244 (4132d97) + this winewayland; owner on his KDE desktop 12-08: "Looked good to me"
@@ -1875,6 +1960,25 @@ dlls/winewayland.drv window.c / wayland_surface.c / waylanddrv.h + dlls/win32u w
 libs/vkd3d/swapchain.c (x64 d3d12core.dll; the i386 d3d12core is the unmodified v3.0.1 build and does not change). Mechanism (SOLID, log count + code + thread sample): Photoshop renders Liquify's first frames into Liquify_D3D12Window (child, 56000000) before it shows the PSFilter dialog that holds it (04c40000, not WS_VISIBLE); winewayland keeps the hidden window's surface unmapped, so the first FIFO present's present ID never completes, vkd3d's vkd3d-swapchain-sync worker polls vkWaitForPresentKHR forever and never releases the internal frame-latency semaphore (count 2): Present #3 blocks Photoshop's main thread. Windows: DWM retires a present to a window that is not visible; the frame-latency waitable keeps being signaled (INFERRED, not probed). Fix: while IsWindowVisible(target) is false the present uses the swap chain's unlocked mode (IMMEDIATE/MAILBOX via VK_EXT_swapchain_maintenance1's per-present mode, as vkd3d already does for sync interval 0), no present ID / present-wait; FIFO + present-wait again on the first present after the window is shown. Same rule as winewayland patch 90 for GL. Kill switch NEUTRON_D3D12_HIDDEN_NOWAIT=0. Log "neutron-gate: NEUTRON_D3D12_HIDDEN_NOWAIT = 1" once, "neutron-hidden-present:" per transition (cap 32). Lab (238lq = 238 + this d3d12core, same binary both arms): ON 3/3 Liquify opens (11-14 presents in 30 s), f2/f3 warp drawn + OK applies it + ctrl+q quits in 6 s; OFF 2/2 stalled (1 present) = 238 lq1. Unchanged: Camera Raw filter, Premiere 2026 playback (no hidden presents), Illustrator GPU preview + Image Trace (doc view's first 2 presents now IMMEDIATE, no visible difference). Not covered: swap chains without a compatible unlocked mode ('switchable 0') keep FIFO; DXVK D3D11/DXGI presents to hidden windows; hidden presents are unpaced.
 build-external.sh: x64 d3d12core.dll marker gate += NEUTRON_D3D12_HIDDEN_NOWAIT.
 
+### external: dxvk `0016-neutron-complete-frame.patch` + dxvk-dxgi `0009-neutron-complete-frame.patch` — a WebView2 page turns black, or shows an older picture of itself, except where it just changed — lab wvblk (12-25) — for runtime 273
+src/d3d11/d3d11_swapchain.cpp/.h, src/dxgi/dxgi_swapchain.cpp/.h, dxgi_interfaces.h (x64 d3d11 + dxgi; both files belong together). Regression of 227b12 (11.10-238).
+Mechanism (SOLID, both buffers read at every Present): Chromium's software output draws only its damage into buffer 0 of a 2-buffer FLIP_SEQUENTIAL composition
+chain and calls Present1 with that rect. dxvk 0005 completes the buffer from the previous frame inside d3d11's Present, but dxgi's PresentBase calls the dcomp bridge
+first, and since 227b12 the bridge copies buffer 0 in that call. Of 10 partial presents the bridge's copy was wrong 7 times, the presented buffer never.
+Windows: the frame is completed when it is presented, so the compositor only sees whole frames. Fix: dxgi has d3d11 complete the frame before it calls the bridge
+(private interface INeutronFrameComplete; an older DLL on either side = as before). The same copy, only earlier; whole-frame presents still copy nothing. Also: the scroll
+rect of DXGI_PRESENT_PARAMETERS; DXGI_PRESENT_TEST no longer puts a half-drawn buffer into the window; areas drawn while a window is minimized are not lost.
+Kill switch NEUTRON_DXVK_COMPLETE_FRAME=0. Log "neutron-gateresolved: NEUTRON_DXVK_COMPLETE_FRAME".
+Lab, software Vulkan, small WebView2 program, 22 steps (resize, maximize, drag, hover, popup, minimize, scroll, video, canvas), 2 runs per cell, steps with a wrong picture:
+WebView2 154: 237 0, 0 | 256 11, 11 | 271 11, 7 | 272 + fix, switch off 10, 11 | fix 0, 0. WebView2 140: switch off 4, 10 | fix 0, 0. Worst: maximize, then one line of the page
+changes = black page (256 and 271, 1 of 2 each); an opened popup did not show, a closed one brought the page of two presents ago back. Heals at the next full redraw or after the areas were drawn twice.
+Test program build/tests/dxgi-dirty-rects: 272 fails 7 of 11 cases, fixed 0, switch off = 272 line by line.
+Cost: none measured. Whole frames 1920x1080 through the bridge 0.40 ms before and after; WebView2 animation, scroll, video, canvas + WebGL 60 fps, CPU not higher (animation 41, 41 against 42, 43 % of a core; 2 runs each).
+Not covered: D3D12 swap chains (dirty rects still ignored), the 32-bit DLLs (stock DXVK, no bridge hook, no copy-forward). Not tested: a real graphics card, any Adobe app, CapCut, Ableton Live.
+
+### external: dxvk `0015-neutron-gdi-surface-dc.patch` + dxvk-stock `0006-neutron-gdi-surface-dc.patch` — the helper DC of a D3D11 GDI surface is deleted (owner, 12-23: Lightroom Classic 2026 ran out of GDI handles and crashed after 3 h 18 min) — lab gdi1 (12-23) — IN TEST 11.10-270
+src/d3d11/d3d11_gdi.cpp (x64 d3d11 from dxvk, x86 d3d11 from dxvk-stock). D3D11GDISurface passed D3DKMTCreateDCFromMemory a DC from CreateCompatibleDC(nullptr) and never deleted it: one GDI handle per IDXGISurface1::GetDC surface, for the life of the process (65,536 at most). Eight slider drags in Lightroom: 74 -> 1021 memory DCs on 268, 84 -> 1015 on 256, 4 -> 4 with the fix (3/3). No kill switch.
+
 ### external: dxvk `0014-neutron-present-incomplete.patch` — retry the surface format query on VK_INCOMPLETE; present only an image that was acquired (238 regression pass, 12-01/12-02: Wine's d2d1 conformance test died now and then with an access violation reading 0x44 at d3d11.dll+0x4e485 on the presenting thread) — lab dcblit2 (12-02) — IN TEST 11.10-238
 src/dxvk/dxvk_presenter.cpp/.h, src/d3d11/d3d11_swapchain.cpp (x64 d3d11/dxgi build). Mechanism (SOLID, code + log adjacency): +0x4e485 = D3D11SwapChain::PresentImage reading backBuffer->info() after Presenter::acquireNextImage; every crash follows "Presenter: Failed to query surface formats: VK_INCOMPLETE": the NVIDIA format count grew between the two-call query, DXVK treated the success code VK_INCOMPLETE as a failure, recreateSwapChain/softError passed it up, acquire returned it with no image and PresentImage (which rejects only < 0 and VK_NOT_READY) went on with a null back buffer. Windows: DXGI never presents an image it did not acquire; the Vulkan two-call pattern repeats the query while it returns VK_INCOMPLETE. Fix: getSupportedFormats repeats count + fill on VK_INCOMPLETE (up to 16 times, keeps the valid list) and trims to the filled count; PresentImage presents only on VK_SUCCESS / VK_SUBOPTIMAL_KHR with an image, anything else is a skipped frame (DXGI_STATUS_OCCLUDED). Kill switch NEUTRON_DXVK_PRESENT_INCOMPLETE=0. Log "NEUTRON_DXVK_PRESENT_INCOMPLETE = 1" once per process, retry/skip lines (1st-10th, every 1000th). Lab: the AV in 3 d2d1_test runs (dgm1, b4, b9); VK_INCOMPLETE 16-57 times per run in every arm; with 0014 4/4 to the end (retries logged, 0 VK_INCOMPLETE errors), kill 3/3 to the end (33-46 VK_INCOMPLETE each); GT Designer pixel-identical to 238 with the gate active; Photoshop/Premiere never reach this Presenter. Not covered: d3d9 (dxvk-stock) and dxvk-dxgi presenter copies; the driver-side count change.
 build-external.sh: d3d11.dll marker gate += NEUTRON_DXVK_PRESENT_INCOMPLETE.
@@ -1898,6 +2002,13 @@ build-external.sh: d3d11.dll marker gate += NEUTRON_DXVK_BAR_BUDGET.
 ### external: dxvk `0012-neutron-shared-clear-flush.patch` — a clear on a shared image is submitted with the flush and before a keyed-mutex release (the owner's Windows shr9c step C1: a cleared-only shared texture reads as the clear color on another device; Neutron read zeros) — lab dxclr (11-30, on gtshare's finding) — IN TEST 11.10-238
 DxvkContext::clearRenderTarget defers clears; prepareSharedImages flushed deferred clears only for images in m_nonDefaultLayoutImages, and a shared image lives in GENERAL (its default layout), so its clear stayed pending past the submit; ReleaseSync saw an idle image and did not flush. Fix: every pending clear on a shared image (info().shared) is flushed at submit; ReleaseSync submits pending work first. Kill NEUTRON_D3D11_SHARED_CLEAR_FLUSH=0. Lab (11.10-236dc, probe dxc.exe n=2 per arm): 2nd D3D11 device, D3D9Ex, keyed mutex, NT handle all the clear color (kill/236: 00000000); shr9c C1 = Windows; vMix GT title = 236gs; Premiere playback + NVENC export = 236. Not covered: x86 d3d11 (dxvk-stock, same upstream code). The lab's own regression pass was incomplete (11.10-238's regression pass covers it).
 build-external.sh: d3d11.dll marker gate += NEUTRON_D3D11_SHARED_CLEAR_FLUSH.
+
+### external: vkd3d-proton `0007-neutron-compute-only-feature-levels.patch` — D3D12CreateDevice accepts D3D_FEATURE_LEVEL_1_0_CORE / 1_0_GENERIC (neutron-wine#14, reporter's words: "In Photoshop, AI selection (the on-device tools such as Select Subject / Remove Background) does nothing: you click, and nothing happens.") — lab i14 (12-19) — IN 11.10-265 (r265, LOCAL test build, unpublished)
+libs/vkd3d/vkd3d_main.c (x64 d3d12core.dll; the i386 d3d12core is the unmodified v3.0.1 build). Mechanism (SOLID, log counts + probe): Photoshop 2027's Sensei on-device engine (ONNX Runtime + DirectML EP, "Using backend - DML GPU") calls D3D12CreateDevice with MinimumFeatureLevel 1_0_CORE (0x1000); vkd3d_create_device() rejected every minimum below 11_0 with E_INVALIDARG ("Invalid feature level 0x1000"), Sensei logged "Failed to create D3D12 device" and Select Subject / Remove Background failed, on NVIDIA as well as AMD (Sensei uses DML on NVIDIA too). Windows: 1_0_CORE and 1_0_GENERIC are valid minimum levels and a GPU meets them. Fix: both pass the argument check (d3d12_device_create still compares against the device's maximum); other levels unchanged. Not changed (Windows parity, WARN only): E_NOINTERFACE for ID3D12InfoQueue on the device (debug layer only on Windows), ID3D12Heap/ID3D12Resource on pipeline states, ID3D11Texture2D on a resource. Kill switch NEUTRON_VKD3D_FL_1_0_CORE=0 (build-external.sh d3d12core marker). Lab (264 + this d3d12core, PS 2027, RTX 5070, JSX on a generated image): fix 4/4 Select Subject 238187 px (truth 237376), Remove Background mask 238187 px, 0/0 errors; kill switch 2/2 + stock 1/1: no selection, "Couldn't find background to remove.", 6+6 errors each. Credit: reported by the neutron-wine#14 reporter, Willian Zanella (willzmkv), whose PR #15 carried a 1_0_CORE-only version of the check change (no kill switch).
+
+### external: vkd3d-proton `0008-neutron-present-log-opt-in.patch` — the per-present `vkd3d-presentlog` line is opt-in (GitHub Neutron#82, reporter's words: "For some reason video playback is too wacky and audio is lagging a lot"; their log is one QUEUEPRESENT line per frame) — lab i82 (12-20) — IN 11.10-267 (r267, LOCAL test build, unpublished)
+libs/vkd3d/swapchain.c (x64 d3d12core.dll). 0001 shipped a debugging ERR right after vkQueuePresentKHR, ungated and inside the vkd3d queue lock: Premiere 2026's DirectX Program monitor presents at the display rate, so every Premiere 2026 log grew ~61 lines/s (97% of its lines during playback). Now off unless NEUTRON_VKD3D_PRESENT_LOG=1, and written after vkd3d_queue_release(). Lab A/B (Premiere 2026, 1/4 + Full, 25 s, position sampled every 100 ms): real time in every completed arm with and without the line (file, --console pipe, /dev/null, 24 and 4 CPUs); Premiere CPU 0.51-0.57 vs 0.53-0.57 cores: no measurable playback cost, removed as a debug line. One gated session of 4 froze 6.6 s into playback (0 of 14 other sessions), unexplained. Not covered: a CPU-starved machine (the reporter's), i386 d3d12core (unmodified v3.0.1).
+build-external.sh: d3d12core.dll marker gate += NEUTRON_VKD3D_PRESENT_LOG.
 
 ### external: dxvk-stock `0003-neutron-d3d9-shared-open.patch` — D3D9 opens D3D11 shared textures, keeps an opened texture's contents, refuses non-RT GetRenderTargetData sources (lab, vMix 29: every GT title input is black in Preview and Program) — lab gtshare (11-30) — IN TEST 11.10-238
 vMix opens GT's D3D11 shared texture in D3D9Ex (the documented DXGI <-> D3D9Ex sharing). DXVK's d3d9 ValidateSharedTexture accepted only the D3D9 descriptor (our d3d11 writes the D3D11 one: "Invalid size: 104 or version: 4" -> E_INVALIDARG), and an accepted open was cleared to zero by InitTexture (also blanked D3D9 -> D3D9 opens). Windows (shr9/shr9c on the owner's box): opens as A8R8G8B8 RT / usage 0 / CreateRenderTarget with the D3D11 pixels; X8R8G8B8, other size, keyed mutex -> E_INVALIDARG; opening never changes contents; GetRenderTargetData of a non-RT DEFAULT-pool source -> D3DERR_INVALIDCALL. Fix: the D3D11 descriptor accepted under exactly those rules; imported images not initialized; GetRenderTargetData source check. Kill switches NEUTRON_D3D9_SHARED_OPEN=0 (parts 1-2), NEUTRON_D3D9_RTD_SOURCE_CHECK=0 (part 3). Lab (11.10-236gs, x64 + x86 d3d9): shr9 fix n=2 identical / kill n=2 identical; vMix GT title input on Program (kill: black + the old log line). Named differences from Windows: A8B8G8R8 format support (driver caps); a cleared-only texture (fixed by dxvk 0012).
@@ -2838,3 +2949,677 @@ Premiere 2026 playback), `neutron-alloc` per cuMemAlloc_v2 and `neutron-2d` per 
 it armed) and real failures stay ERR. Patches 0001 + 0002 apply to the pinned commit 772b344 unchanged otherwise. SHIPPED in 11.10-153
 (package: nvcuda.dll the only real difference vs 152; lab Premiere 2026 playback to the end on the package: err:nvcuda 530+ -> 5
 one-time lines, 0 faults).
+
+### `...c77-clip1.mypatch` (2026-12-17) — #79 clipboard lost with an app open (niri / wlr data-control)
+"When I have Premiere pro opened, it loses my clipboard" (niri). Every Wine process had a zwlr data-control device (our
+drag-and-drop patches create the data devices per process) and imported each Linux copy with no clipboard window:
+EmptyClipboard + delayed SetClipboardData left the clipboard owned by nobody, the clipboard window then exported it
+back (text/plain;charset=utf-8 + winewayland tag, 0 bytes) and took the selection from the Linux app. Now only the
+process hosting the clipboard window creates the data-control device and imports, as upstream intends (the
+wl_data_device path already had this guard). KWin 6.8 (ext data-control only) never hit it. Kill switch
+NEUTRON_CLIPBOARD_ONE_PROCESS=0. Files: winewayland.drv/wayland_data_device.c.
+
+### `...c78-ofown.mypatch` (2026-12-18) — neutron-wine#12 owned dialog invisible while its owner is minimized
+QuickBooks Desktop 2020 setup.exe: "only the 160x31 proxy appears; the 701x398 dialog is completely invisible". The
+owned-subsurface rule made the dialog a wl_subsurface of its MINIMIZED owner (WS_VISIBLE|WS_MINIMIZE), and a
+subsurface is seen only with its parent. Also: a hidden/never-shown owner left the dialog a toplevel, and showing the
+owner re-roled the mapped dialog into an empty subsurface. Now an owned window shown while its owner is off screen
+(minimized, hidden, not shown; owner chain checked) is a toplevel and stays one while shown; the next Win32 show decides
+afresh; a live subsurface still goes and comes back with a minimized owner (Windows hides owned windows of a minimized
+owner); an iconic owner inside its own SC_RESTORE/SC_MAXIMIZE counts as on screen (DefWindowProc re-shows its popups
+before restoring it), so minimize/restore keeps them subsurfaces. Win32 state only, no geometry test. Open: a rule-1
+toplevel is lost after the APP's own ShowWindow(owner, SW_MINIMIZE) + SW_RESTORE (owned-toplevel path, also on 262). Kill switch NEUTRON_OWNED_OFFSCREEN_OWNER=0. Files: winewayland.drv/window.c,
+waylanddrv.h. Lab: team/i12 (probe ownmin.exe).
+
+### `...c79-minop.mypatch` (2026-12-18) — owned popups hidden at EVERY minimize of their owner (neutron-wine#12 follow-up)
+Windows 11 probe (r96, ownmin.exe vis|min2|min|hide swfirst): the app's own ShowWindow(owner, SW_MINIMIZE) hides an
+owned dialog exactly like SC_MINIMIZE (WM_SHOWWINDOW FALSE/SW_PARENTCLOSING, then the ShowWindow hide; vis=0) and
+SW_RESTORE re-shows it (SW_PARENTOPENING). Upstream Wine did it only in DefWindowProc's SC_MINIMIZE/SC_RESTORE/
+SC_MAXIMIZE. Now win32u show_window() calls ShowOwnedPopups at the owner's WS_MINIMIZE transition (every path:
+ShowWindow minimize/restore cmds, SetWindowPlacement, SC_*); the SC_* cases no longer call it. Hidden after the owner
+is minimized, re-shown after it is restored (upstream SC_RESTORE re-showed them first). Also closes c78's open item
+(a c78 toplevel / NEUTRON_OWNED_SUBSURFACE=0 toplevel lost at the app's SW_MINIMIZE + SW_RESTORE). Not covered: a
+COMPOSITOR minimize (no xdg minimized state; KWin's v6 "suspended" also fires on a desktop switch; KWin keeps modal
+xdg children on screen, e.g. PS New Document). Kill switch NEUTRON_MINIMIZE_OWNED=0; NEUTRON_WL_DIAG=1 -> neutron-minown.
+Files: win32u/window.c, win32u/defwnd.c. Lab: team/i12 NOTES "i12b" (ownmin 17/17 line-identical to Windows).
+
+### `...c80-alpha.mypatch` (2026-12-18) — per-pixel-alpha layered windows scaled with their alpha (neutron-wine#13)
+Reported by the neutron-wine#13 reporter; reproduced and fixed independently (team/i13). win32u's scaled_surface
+(window dpi != monitor dpi) left UpdateLayeredWindow (alpha_mask) surfaces out of the area average (patch 102) and
+used NtGdiStretchBlt in the DC's default BLACKONWHITE mode, which ANDs merged pixels when shrinking: posterized
+gradients and text (lab, one 100% output + LogPixels 168: text MAE 8.73 -> 3.46, gradient p99 error 63 -> 1, n=3).
+Now: shrink = the same area average (premultiplied ARGB averages linearly), enlarge = bilinear on all four channels
+(Wine's HALFTONE drops alpha; was nearest-neighbor), color-keyed surfaces stay on the stretch with
+STRETCH_DELETESCANS (keeps the key exact). Opaque windows unchanged. On the owner layout only the enlarge half applies
+(DPI-unaware layered window on the 175% output); a system-aware window on the 100% output is scaled by KWin, not
+win32u. Kill switch NEUTRON_SCALED_AVERAGE_ALPHA=0; NEUTRON_WL_DIAG=1 -> neutron-scaledsurf. File: win32u/dce.c.
+
+### `...c81-gnome.mypatch` (2026-12-18) — GNOME/Mutter window gaps: popup before parent (crash), unminimize by activation, no late set_modal, owned rect rebuild, app-move read-back, probed work area
+Lab team/gnome1 "gnome4" (owner's "Approved" plan; gaps measured by "gnome3" on 263). GNOME Shell/Mutter 51.1 nested
+(175% + 100%, and one 100% monitor), LogPixels 168, probe wp3.exe; KDE nested KWin (175% + 100%) for the gates. Six
+fixes, one kill switch each (all six off = 263): (1) xdg_popups of a surface are destroyed before its role goes, deepest
+first, then re-decided in their own thread (own toplevel while the parent has no role, popup again after the parent's
+configure) -- Mutter killed the app at SW_HIDE with a mapped owned popup ("destroyed popup not top most popup"); all
+compositors; NEUTRON_POPUP_BEFORE_PARENT=0. (2) off KDE the app's SW_RESTORE from minimized activates the same toplevel
+(xdg_activation, last press serial) instead of a remap Mutter re-centers; NEUTRON_UNMINIMIZE_ACTIVATE=0. (3) off KDE
+xdg_dialog set_modal only before the first commit (a later owner disable moved a non-modal dialog 48 px);
+NEUTRON_DIALOG_LATE_MODAL=1 restores. (4) read-back rebuilds owned subsurface/popup Win32 rects from the owner's rect +
+their placed offset (were thrown (805,327) after an app move to monitor 2); NEUTRON_OWNED_REBUILD=0. (5) read-back right
+after an app move within its monitor (1/s, 3 per 10 s); NEUTRON_APP_MOVE_READBACK=0. (6) the read-back's popup-probe
+area is reported as the output's work-area measurement (no 32 px guess on a panel-less 2nd monitor; origin model
+unchanged); NEUTRON_WORKAREA_PROBED=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Numbers: see
+the lab NOTES (team/gnome1 NOTES.md "gnome4") and the 264 READY.md.
+
+### `...c82-pbpre.mypatch` (2026-12-19) — Hyprland: an owned panel that stood in for a popup while its owner was hidden is decided again when the owner is back; its stand-in configure does not resize it — IN 11.10-265 (r265, LOCAL test build, unpublished)
+Lab team/hypr3 (Hyprland 1.0-bar pass, owner's "Yes"). Nested Hyprland 0.56.2 (175% + 100%), LogPixels 168, probe wp3.exe.
+On 264 an owner hide/show (SW_HIDE, SW_SHOW) with a shown captioned owned panel (c36 popup of the tiled owner) brought the
+panel back as an application window: c81's re-decision ran inside the owner's ShowWindow before the owner had a role, the
+#12 owned-offscreen-owner rule 2 then kept that stand-in toplevel; it had no parent at its first commit, so Hyprland tiled
+it (the owner's tile split in half), its tile configure resized the Win32 panel (380x500 -> 1069x649), and it stayed tiled.
+Now (off KDE): a stand-in's configure is handled as a normal (state 0) configure (Win32 rect stays the application's), and
+once the owner is mapped and configured again rule 2 no longer holds it, so the role is decided as for any owned window
+(popup on a tile, subsurface elsewhere). Fix 2/2 (main keeps its tile, panel a 380x500 popup again) vs
+NEUTRON_PBP_REDECIDE=0 2/2 (= 264). Residual: the panel keeps its old screen place when Hyprland re-inserts the owner in
+another tile slot. Kill switch NEUTRON_PBP_REDECIDE=0. File: winewayland.drv/window.c.
+
+### `...c83-niri.mypatch` (2026-12-19) — niri: a plain configure size is the column (niri-column), MAXIMIZED is a real maximize (niri-max) — IN 11.10-265 (r265, LOCAL test build, unpublished)
+Lab team/niri1 (niri pass after Hyprland, owner's "Yes"; the 1.0 bar of 12-07). niri 26.04 nested (winit) in a lab KWin desk,
+default config, 175% (LogPixels 168), probes hp.exe + wp3.exe, natives GTK 4.24 + PySide6 6.12. (1) niri-column: niri sends a
+tiled window its column size in a configure WITHOUT a tiled state (tiled_* only with prefer-no-csd) and upstream Wine ignores
+the size of a stateless configure, so every Wine main window kept its own size in its column (800x514 where GTK/Qt fill
+616x768; Mod+F, Mod+R, set-column-width did nothing; after restore / leaving fullscreen it stayed 1280x800). On niri only
+(NIRI_SOCKET or XDG_CURRENT_DESKTOP=niri) the size of a stateless configure is applied as the window's normal size
+(resizable windows only, > 1 logical px difference, never minimized windows or c81/c82 popup-before-parent stand-ins).
+Kill switch NEUTRON_NIRI_COLUMN=0. Fix n=2 = natives on start, Mod+F, presets, max/restore, fullscreen and back, consume;
+NEUTRON_NIRI_COLUMN=0 n=2 = 264. (2) niri-max: an application SW_MAXIMIZE got niri's configure(1280x800, maximized), and
+c32's tiled-not-max check (neutron_tnm_check / neutron_tnm_reapply) demoted it because niri's learned popup area
+(1264x784) is not the output size; SW_RESTORE then sent no unset_maximized and the window stayed 1280x800. On niri the
+MAXIMIZED state stands as sent (both checks return early). Kill switch NEUTRON_NIRI_MAX=0. wp3 A/B n=2: fix maximized,
+restore -> column 616x768, 0 demotions; switch 0: 3 demotions, restore stuck 1280x800. Clipboard (i79 suite) 6/6 on niri.
+KDE/GNOME/Hyprland: both gates are off (no niri socket / desktop name). Not covered: niri's own tile position is not read
+back; a live output-scale change can leave a wrong size (gap exists either way); niri multi-monitor; Adobe runs used the
+column-only module. Files: winewayland.drv/{window.c,wayland_surface.c}.
+
+### `...c84-laa.mypatch` (2026-12-19) — WoW64 never hands out the top 64 KB; 4 GB only with the large-address-aware flag is OPT-IN (GitHub neutron-wine#16) — IN 11.10-265 (r265, LOCAL test build, unpublished)
+Lab team/i16 (owner's "Yes. Include it"; part 1 made opt-in by the owner for 265, numbers team/laa2). Reported by the
+neutron-wine#16 reporter: on a pure-WoW64 build the 32-bit Inno Setup 6.4 Ableton installer (no LAA flag) died with
+"Invalid pointer operation". (2, ON) in a 64-bit host process (new-style WoW64) wow64's zero-bits mask 0xffffffff let
+map_view search up to 0x100000000: FastMM4's top-down VirtualAlloc(0x60000) got 0xfffa0000 and its end wrapped to NULL;
+every 32-bit-range request is now capped at the reported HighestUserAddress (0xfffeffff / 0x7ffeffff). The shipped
+old-style runtime (32-bit host process) already stopped at 0xffff0000: no change there. Kill switch NEUTRON_LAA_WINDOWS=0.
+(1, OFF by default) wine-tkg's LAA patch defaults the WINE_LARGE_ADDRESS_AWARE override ON, so every 32-bit program gets
+4 GB (Windows: 2 GB, highest 0x7ffeffff, unless the exe sets IMAGE_FILE_LARGE_ADDRESS_AWARE). NEUTRON_LAA_RESPECT_PE=1
+makes the override follow the exe flag (WINE_LARGE_ADDRESS_AWARE=1 still forces 4 GB). Opt-in because: Adobe Desktop
+Service (the only no-flag 32-bit process in an Adobe session) fits in 2 GB offline (58% of the low 2 GB at its peak, laa2)
+but online use is unmeasured, and under part 1 VirtualQuery in no-flag processes reports unused low space as MEM_RESERVE
+(b04's HIGH_FREE part is LAA-only); both to be fixed before part 1 is enabled. NEUTRON_LAA_WINDOWS=0 = 264 behavior
+(RESPECT_PE ignored). Lab i16 (first version, part 1 on), probe laatest.exe with/without --large-address-aware, n=2:
+old-style no-flag exe 4 GB -> 2 GB (7FFEFFFF, 2020 MB reservable), flag exe unchanged; pure-WoW64 top-down FFFA0000 wrap ->
+ends at FFFF0000/7FFE0000; Ableton 12.4.16 (Inno 6.4.0) "Invalid pointer operation" at 004076D4 2/2 kill switch, 0/2 fix;
+Inno 5.4.3 + 6.1.0 silent installs pass on all arms. r265: default = 264 limits, RESPECT_PE=1 = i16's numbers (see 265
+READY.md). Not covered: pure-WoW64 explicit-address VirtualAlloc above HighestUserAddress still granted. Files:
+ntdll/unix/virtual.c (modules: ntdll.so x86_64 + i386).
+
+### `neutron-msi-regkey-local.mypatch` (2026-12-19) — a registry key path no longer makes its feature run-from-source (GitHub neutron-wine#17) — IN 11.10-266 (rf1718, LOCAL test build, unpublished)
+Reported by Randy Northrup (RandyNorthrup): "query_feature_state() misclassifies registry keypaths (00:\..23:\) as
+INSTALLSTATE_SOURCE". The stored component key path is a file path, "NN:\key\[name]" for a registry key path (00-03,
+20-23 = 64-bit view; MsiGetComponentPath docs) or "NN\path" (disk id) for run-from-source. MsiQueryComponentStateW
+already checks the third character (':' = registry = local; Wine's msi tests pass "01:" as LOCAL on Windows);
+query_feature_state checked only two digits, so every feature with a registry-keypath component was SOURCE (4).
+Fix: one classifier keypath_is_source() for both (Randy's condition). Kill switch NEUTRON_MSI_REGKEY_LOCAL=0 (feature
+query = 265). Lab rf1718: own MSI (probe msikp.exe, a feature with a registry-keypath + a file-keypath component,
+per-machine). Results: team/rf1718/NOTES.md. Not covered: Microsoft documents no run-from-source registry form, and
+Wine writes NO component value for a registry-keypath component installed run-from-source (feature -> ADVERTISED);
+64-bit components stored with the 32-bit root (02: not 22:); MsiGetComponentPath returns ABSENT for registry key
+paths. Files: msi/msi.c (module msi.dll x86_64 + i386).
+
+### `windows-web-zjson-collections.mypatch` (2026-12-19) — JsonArray / JsonObject implement their declared collection interfaces, Stringify, TryParse (GitHub neutron-wine#18) — IN 11.10-266 (rf1718, LOCAL test build, unpublished)
+Reported by Randy Northrup (RandyNorthrup): "JsonArray missing IVector<IJsonValue> ... crashes Microsoft OneNote 365 on
+startup"; his patch (neodesk c39e0ef 27-windows-web-json-collections-and-stringify.patch) reviewed line by line as the
+reference. JsonArray: IJsonValue, IVector/IVectorView/IIterable/IIterator<IJsonValue>, IStringable; JsonObject: IJsonValue,
+typed IMap/IMapView/IKeyValuePair/IIterable/IIterator, IStringable; JsonValue: Stringify, TryParse, IStringable;
+GetRuntimeClassName/GetTrustLevel; GetNamed<Type> keeps its reference until read; Parse no longer leaks on trailing text.
+Changed from Randy's: sorted members + binary search (the PropertySet map's order and O(log n), not a linear
+insertion-order table), per-object/array lock + change serial (E_CHANGED_STATE on stale views/iterators, as
+wintypes/map.c), ReplaceAll takes new references before releasing old ones (his could free a passed-in element),
+NULL elements refused (E_POINTER) instead of turned into JSON null, shortest round-trip numbers (his %.17g gave
+"0.10000000000000001"). Supersedes neutron-jsonobject-homescreen (retired). Kill switch NEUTRON_JSON_COLLECTIONS=0:
+265's interface set (IJsonArray only; IJsonObject + typed IMap), Stringify/TryParse E_NOTIMPL. Lab rf1718: probe
+jsontest.exe + Premiere Home / Photoshop Home + Discover regression; results team/rf1718/NOTES.md. Files: windows.web
+json_array.c, json_object.c, json_value.c, private.h (module windows.web.dll x86_64 + i386).
+
+### `...c85-clpl.mypatch` (2026-12-20) — opencl: list only platforms that have a device, as Windows' OpenCL loader does (cl-hide-empty-platforms) — lab ocl82 — IN 11.10-267 (r267, LOCAL test build, unpublished)
+Lab team/ocl82 (GitHub Neutron#82, while looking for the Sapphire cause). Premiere 26.5.2 on an RTX 5070 logs
+"GPUFoundation/OpenCL: Querying devices failed": the host lists Mesa's Rusticl as a second platform with zero devices
+(no RUSTICL_ENABLE), Premiere's clGetDeviceIDs(GPU) on it returns CL_DEVICE_NOT_FOUND. Windows' OpenCL.dll loads an ICD
+only for a present adapter, so every listed platform has a device. clGetPlatformIDs (now a PE wrapper; make_opencl +
+pe_thunks.c) leaves out platforms with no device of type ALL or CUSTOM; none left = CL_PLATFORM_NOT_FOUND_KHR. Also an
+extension list with no supported entry reports size 1 (the NUL) instead of 0 (under NEUTRON_CL_EXACT_EXT_SIZE). Premiere
+renders through CUDA on NVIDIA with or without it (never creates an OpenCL context there): a log/platform-list parity
+fix, not shown to fix Sapphire. Kill switch NEUTRON_CL_HIDE_EMPTY_PLATFORMS=0. Files: opencl/{make_opencl,pe_thunks.c,pe_wrappers.c}.
+
+### `...c86-subt.mypatch` (2026-12-21) — winewayland: no subsurface outlives its parent when a window loses its window surface; a live, mapped parent is committed when its subsurface goes (subsurf-teardown, GitHub neutron-wine#19) — IN 11.10-267 (r267, LOCAL test build, unpublished)
+Credit: idea and first patch by Randy Northrup (RandyNorthrup), neutron-wine#19 (found while auditing the teardown paths
+for Microsoft Office's shadow windows). Two of its three parts taken, written in our tree; the Office
+MSO_BORDEREFFECT_WINDOW_CLASS gate was declined (app-specific, outside what Neutron covers). (a) WAYLAND_WindowPosChanged()
+!surface branch: neutron_detach_subsurfaces_of() before wayland_surface_destroy(), as wayland_win_data_destroy() and the
+role change already do (a subsurface left on a destroyed parent gets a "no parent" protocol error on its next request).
+(b) wayland_surface_clear_role() SUBSURFACE: after wl_subsurface_destroy, commit the parent wl_surface so a
+damage-tracking compositor repaints the uncovered area at once -- only when the parent is the live wl_surface of the
+window the subsurface was placed on, was committed before, holds a role object and content, and no resize transaction
+holds a client image for its next commit. Never a hidden or never-committed wl_surface (C609 / patch 227a46
+session-strict: mutter refuses restore_toplevel on a wl_surface with any earlier commit). Kill switch
+NEUTRON_SUBSURF_TEARDOWN=0 (both parts). Lab r267: results team/r267/NOTES.md. Files: winewayland.drv window.c,
+wayland_surface.c (module winewayland.so x86_64 + i386).
+
+### `...c87-wmen.mypatch` (2026-12-21) — wmvcore, qasf: Windows Media Video 7, 8 and Windows Media Audio 9.2 encoding; the WM ASF Writer filter — IN 11.10-268 (r268, LOCAL test build)
+On top of the writer patches of 236 (227a93 and the one after it). Encoders: external/wmenc (libneutron-wmenc.so, x86_64 + i386;
+FFmpeg 8.0.1 wmv1/wmv2/wmav2, LGPL, static, hidden symbols), loaded by full path next to wmvcore.so, never the host's FFmpeg.
+IWMCodecInfo3 lists the encoders that open; LoadProfileByData reads profile XML; IWMStreamConfig2/3, IWMVideoMediaProps,
+WMCreateWriterFileSink, SetOutputFilename, input formats/properties, simple index. Any other codec in a profile fails in
+BeginWriting with NS_E_VIDEO/AUDIO_CODEC_NOT_INSTALLED; nothing is substituted or relabeled. qasf: CLSID_WMAsfWriter.
+Lessons: nAvgBytesPerSec of the audio stream must be the encoder's exact bit rate / 8 (decoders choose tables from it; the
+rate of the rounded packets broke 3 of 43 formats); vMix feeds 48 kHz into the 44.1 kHz format it picks, so the writer resamples.
+Vegas Pro also needs header attributes on the writer (IWMHeaderInfo3: headerinfo.c; Wine's todo tests for it pass now) and
+WMCreateIndexer (indexer.c; the spec stub ended the program): it reports success for a file that has its time index and logs a
+FIXME when an index by frame numbers was asked for, which is not written.
+IWMProfileManager2::SetSystemProfileVersion stays a stub on purpose: with it Media Encoder replaces the WMV 9 of its presets by
+WMV 7 and reports "Done" without a file; without it the job says "Failed".
+Kill switch NEUTRON_WM_ENCODERS=0. Needs the unix lib: a runtime with this patch and without external/wmenc lists no codecs.
+**Windows 11 reads the files to the end (round 99, 2026-12-22, the 2 s test files of 2ee1af9):** IWMSyncReader, Media Foundation and
+DirectShow, 4 of 4 files, 59 of 59 pictures, 46 of 46 sound objects, same bytes, 1 kHz tone at 999.75 ms. Cause of round 98's 0xc00d002f,
+MEASURED one change at a time: a sound object split over two packets. Windows delivered exactly the objects before the first split one
+(3 in V7, 8 in V8); old file + "never split" reads to the end, new file + "split again" stops. Key flag, packet duration, stream
+properties, codec list, index placeholder, replicated bytes, packet size and preroll change nothing. Media Foundation read the old files too.
+Taken over from round 99: packet size 400 to 8000 (28 kbit/s and from 1 Mbit/s up), E_FAIL from ConfigureFilterUsingProfile outside a
+graph, the writer's 23 attributes, send duration in 100 ns units (Windows has read no file with these header and size changes yet). Found in
+vMix files: packet send times went back (3 of 994 packets) when a picture came after newer sound; fixed, with a test. Confirmed as they were: preroll 3000 without a window, 0 with window 0;
+the five video inputs asked. The probe's sound was not in Windows' own files (its profile had one stream): no reference for sound there.
+Left different: send times (Windows paces them at the bit rate), 1444-byte packets (200 kbit/s, 1 s window), window 0 raises the bit
+rate field on Windows, overhead in the bit rate fields, padding 3954 against 3928, the picture duration extension at 28 kbit/s (Windows: none), sound
+objects of one frame, frame index objects, order of a program's attributes after the 23 (INFERRED).
+Lab: team/wmv2/NOTES.md, team/wmv1/NOTES.md.
+
+### `...c88-qzst.mypatch` (2026-12-21) — quartz: Stop() after a Run() that failed half way stops the filters that did start — IN 11.10-268 (r268, LOCAL test build)
+Without it vMix hangs when a WMV 9 recording is refused (n=3), with it the program goes on and quits normally.
+Kill switch NEUTRON_GRAPH_PARTIAL_STOP=0. Test: quartz/tests/filtergraph.c.
+
+### `...c89-hkwv.mypatch` (2026-12-21) — kernelbase: a key below an HKCR handle stays in the handle's 32-bit or 64-bit view (hkcr-wow64-view, GitHub neutron-wine#21) — lab i21 — IN 11.10-268 (r268, LOCAL test build)
+Regression in a58-hkcrmrg (222 to 267), reported there with its cause. hkcr_open rebuilt a child
+from the classes root with the child's own flags only, so a child of a KEY_WOW64_32KEY handle landed in the 64-bit view (open,
+create, delete, RegDeleteTree, RegSetKeyValue, RegGetValue; both directions; every generation). Effect: a 32-bit MSI with a
+Class table installed by the 64-bit msiexec leaves its classes in the 64-bit view (CoCreateInstance 80040154 in 32-bit
+programs), and its uninstall removes a 64-bit registration of the same CLSID. The HKLM side is now opened below the parent's
+real key, as before a58; the HKCU side uses the path plus the view worked out from parent and child. Matrix of 894 cases per
+process vs merge off, n=2: 267 148/187 differences, fixed 0/0 (the reported 6-line change 55/108: conflicting flags). Wine's
+msi:action 64-bit 6 failures -> 0; new advapi32 test_classesroot_redirection. No own kill switch (restores the pre-a58 view);
+NEUTRON_HKCR_USER_MERGE=0 still turns the merged view off. MEASURED on Windows 11 (round 99): below a 32-bit HKCR handle a
+child stays in the 32-bit view, also with KEY_WOW64_64KEY; HKCR and HKLM\Software\Classes agree in every line. Classes
+already registered in the wrong view need a reinstall of that program. Files: kernelbase/registry.c,
+advapi32/tests/registry.c.
+
+### `...c90-rvhg.mypatch` (2026-12-22) — user32, shell32, explorer: a window that never reads its messages no longer freezes the folder window that opens a file (reveal-nohang, Discussion #73) — lab reveal1 + reveal2 — IN 11.10-268 (r268, LOCAL test build)
+"if I double click on file both Premiere and Explorere freeze." Reproduced for the Explorer half (Premiere 26.5.2, 256 and 267,
+KDE and GNOME, .png; Illustrator 2026, 267): the file's class opens through DDE, DdeConnect() broadcast WM_DDE_INITIATE with no
+time limit, and a running Premiere or Illustrator has 4-8 top-level windows whose threads never read messages (After Effects and
+Photoshop: none). Premiere itself never froze in the lab.
+(a) DdeConnect() asks all threads at once whether they read messages, sends WM_DDE_INITIATE to the windows of a thread as soon as
+it answers, stops at the first conversation and waits 30 s at most, for all silent threads together. Windows 11 (26200, one run per
+case) returns after 16 ms without silent windows, 30.0 s with one, 30.0-45.0 s with four; it does not skip a window that is
+already silent. The first version gave up after 5 s: ShellExecute() then started a second copy of a program that was busy for
+10 s and lost the document at 20 s. (b) a folder view opens files from a thread of its own, so its window stays usable during that
+wait; (c) SHOpenFolderAndSelectItems() waits 5 s at most for the folder window; (d) IShellWindows::FindWindowSW() leaves out
+windows that no longer exist (after a killed folder window every later reveal of that folder failed). Kill switch
+NEUTRON_REVEAL_NOHANG=0 (all four). Files: user32 dde_client.c + tests/dde.c, shell32 shlfolder.c, shlview.c, explorer desktop.c
+(user32.dll, shell32.dll, explorer.exe, x86_64 + i386).
+
+### `...c91-nafm.mypatch` (2026-12-22) — explorer, shell32: show files and folders in the desktop's own file manager (native-file-manager, Discussion #73) — lab reveal1 + reveal2 — IN 11.10-268 (r268, LOCAL test build); default ON (owner, 12-22: "as long as that doesn't cause any issues itself")
+All entry points end in explorer.exe, which asks org.freedesktop.FileManager1 (gdbus, dbus-send or busctl), then xdg-open for
+the folder if the default program for folders is a file manager, then opens its own window, now with the files selected. A file
+manager that gives no answer in 10 s also ends in the own window. The Unix programs get a clean environment. Unchanged: /desktop,
+/root, no path, virtual folders, Start Menu folders, SEE_MASK_NOCLOSEPROCESS on a folder, programs started through explorer.exe.
+The dlls/shell32 test of SHOpenFolderAndSelectItems looks for Wine's own window (5 failures otherwise): run it with the switch at
+0. Kill switch NEUTRON_NATIVE_FILE_MANAGER=0. Files: explorer explorer.c, shell32 shlexec.c, shlfolder.c (shell32.dll,
+explorer.exe, x86_64 + i386).
+
+### `...c92-dxdg.mypatch` (2026-12-22) — dxdiagn: DirectX 12 and the host driver's real date and version; win32u: DriverDate in the registry is the Linux driver's date (dxdiag-modern, GitHub neutron-wine#22) — lab par1 — IN 11.10-268 (r268, LOCAL test build)
+Reported in that issue. dxdiagn returned "DirectX 9.0c" and a driver date of 1/1/2016 everywhere, and win32u wrote
+the current day as the display class key's DriverDate (so WMI's and SetupAPI's date changed every day). dxdiagn now returns what
+Windows 11 returned to a read-only probe (12 / 0 / " " / "" / "DirectX 12", DDI 12, "32.00.0016.1088" version form, driver date in
+local time) and reads version, date, chip and DAC type from the class key; new szDriverModel from D3DKMT ("WDDM 3.1"). The date in
+the registry is the modification time of the loaded Vulkan driver library (by file name, any folder), per GPU; for placeholder times
+(OSTree, Nix) the file's creation time; unknown driver or no Vulkan: the current day as before. NVIDIA's kernel module date is not
+used (open module = the day it was compiled for the kernel). Also "Intergrated RAMDAC" -> "Integrated". Kill switches
+NEUTRON_DXDIAG_MODERN=0 (dxdiagn), NEUTRON_GPU_DRIVER_DATE=0 (registry). dxdiagn tests both arches: 18 failures on 267 with the new
+lines, 0 with the patch. Not run: RADV, ANV, NVK, AMDVLK. Files: dxdiagn/{provider.c,Makefile.in,tests}, win32u/{d3dkmt.c,sysparams.c,win32u_private.h}.
+
+### `...c93-pgfl.mypatch` (2026-12-22) — wine.inf: PagingFiles is REG_MULTI_SZ "?:\pagefile.sys" (pagingfiles-default, GitHub neutron-wine#24) — lab par1 — IN 11.10-268 (r268, LOCAL test build)
+Reported in that issue. Was REG_SZ "C:\pagefile.sys 27 77", the default of old Windows versions. Every prefix update
+rewrites the line (no FLG_ADDREG_NOCLOBBER, as before), so existing prefixes get the new value and an own edit is lost at the next
+runtime update. Nothing in Wine reads the value. No kill switch. File: loader/wine.inf.in.
+
+### `...c95-fdsk.mypatch` (2026-12-22) — shell32, explorer: open documents without a Windows program in the desktop's own program (files-to-desktop) — lab reveal2 — IN 11.10-268 (r268, LOCAL test build)
+Where ShellExecuteEx() would show "There is no Windows program configured to open this type of file", and for pictures that still
+belong to Wine's own Internet Explorer (.png, .jpg, .gif from mshtml.inf: an empty window and the box "DDE failure."), explorer.exe
+/neutron-open hands the file to xdg-open. Programs, scripts and launchers are refused by name and by content; types of installed
+Windows programs and callers with SEE_MASK_FLAG_NO_UI are unchanged. Pictures no longer go through DDE. Applies after c91. Kill
+switch NEUTRON_FILES_TO_DESKTOP=0. Files: shell32 shlexec.c, explorer explorer.c (shell32.dll, explorer.exe, x86_64 + i386).
+
+### `...c98-cxun.mypatch` (2026-12-22) — msvcrt, ucrtbase, vcruntime140_1: C++ unwind records as in Microsoft's runtime (cxx-ms-unwind) — lab lrc1 — IN 11.10-268 (r268, LOCAL test build)
+Destructors of a function compiled with /EHs were skipped, and a mutex held there stayed locked, whenever the exception was
+caught through another handler than the function's own: Microsoft's vcruntime140.dll (v3) next to Wine's vcruntime140_1.dll (v4),
+which is the pair Neutron's prefixes run, and also Wine's own v3 and v4 handlers in both directions. Same code in upstream Wine.
+Each Wine handler knew only its own unwind record; Microsoft's (14.29 to 14.51, v3 and v4) mark it with 15 parameters and
+0x19930520 in slot 8. Now both Wine handlers write and accept that mark; the v4 continuation addresses move from slots 8/9 to 12/9.
+Test build/tests/cxx-unwind: 108 chains x 4 table variants, n=2, equal to Microsoft's DLLs: 268 272 of 864, patched 864 of 864
+(Microsoft v3 + Wine v4, and Wine + Wine), switch at 0 272 of 864. The v4 tables are translated by hand from clang's v3 tables.
+With Neutron's ucrtbase shim and Microsoft's ucrtbase behind it as well: 136, 432 and 136 of 432 (n=2).
+Wine v3 + Microsoft v4 (not a pair Neutron uses): 832 of 864, a rethrow inside a catch block crashes as before the patch.
+Wine tests msvcrt, ucrtbase, msvcr70 to msvcr120, msvcrtd, both arches, n=2: 0 failures before and after. No live proof in an Adobe app yet.
+Kill switch NEUTRON_CXX_MS_UNWIND=0 (read when each module is loaded). Files: msvcrt/{cppexcept.h,except.c,handler4.c,main.c,msvcrt.h}.
+Modules, x86_64 only: crtdll, msvcrt, msvcrtd, msvcr70, msvcr71, msvcr80, msvcr90, msvcr100, msvcr110, msvcr120, ucrtbase,
+vcruntime140_1. i386 modules are unchanged (compared section by section).
+
+### `...c99-ldrr.mypatch` (2026-12-22) — ntdll: exceptions find their handler while another thread loads or unloads a DLL (ldr-lookup-retry) — lab lrc1 — IN 11.10-268 (r268, LOCAL test build)
+Exception dispatch searches the loader's module tree without a lock; a DLL load or unload rebalances the tree, and a search at
+that moment missed a module that is there. The frame was then taken for one without unwind data, the handler was lost and the
+process ended: "Unhandled exception", or "call_seh_handlers invalid frame" + "unable to dispatch exception". The writers now
+count their changes, and a search that found nothing is repeated if the tree changed. The reader takes no lock.
+Test build/tests/ldr-lookup (plain Windows calls, no Adobe): 256 died in 12 of 12 runs of 5 s, 268 in 6 of 6; patched 0 of 32,
+0 missed lookups in 169 million walks; without DLL loading 0 misses in either. Switch at 0: 5 of 6 died. No live proof in an Adobe app yet.
+Found from a Lightroom Classic 2026 crash with the same two log lines; that this was its cause is likely, not proven.
+Kill switch NEUTRON_LDR_LOOKUP_RETRY=0 (read at process start). File: ntdll/loader.c. Modules: ntdll, x86_64 and i386.
+
+### `...d00-sehd.mypatch` (2026-12-22) — ntdll: log the exception when its frames leave the stack (seh-diag) — lab lrc1 — IN 11.10-268 (r268, LOCAL test build)
+At "invalid frame" in call_seh_handlers, once per process: exception code, address and parameters as module + offset, registers,
+and a second walk over the frames; it says when only the first walk had missed a module. Applies after c99-ldrr. Handled
+exceptions log nothing. Test: build/tests/ldr-lookup, mode b.
+Kill switch NEUTRON_SEH_DIAG=0 (read at process start). Files: ntdll/{loader.c,ntdll_misc.h,signal_x86_64.c}. Module: ntdll x86_64.
+
+### `...d01-mmid.mypatch` (2026-12-23) — winmm: DRV_QUERYFUNCTIONINSTANCEIDSIZE stores a ULONG (mme-id-size) — lab aud83 — IN 11.10-269 (r269, LOCAL test build)
+Premiere Pro 2020 stayed on its splash screen (Neutron#83): its loop over the sound devices keeps the 32-bit size and the loop
+counter next to each other, and Wine's 8-byte store set the counter back to 0 in every round. Endless with two or more devices;
+winepulse adds a default device, so one real device is enough. Old Wine code (2011), not one of our patches. 64-bit programs only.
+Test build/tests/mme-id-size (own program, null devices): 256 and 268 never ended in 18 of 18 runs each, patched 0 of 18, switch at 0: 18 of 18.
+MEASURED on Windows with the same program: 4 bytes for every device, 64-bit and 32-bit, and the loop ends.
+Not proven: Premiere 2020 itself, which was not available.
+Kill switch NEUTRON_WINMM_ID_SIZE=0. File: winmm/waveform.c. Modules: winmm, x86_64 and i386 (i386 unchanged in behavior).
+
+### `...d02-clgl.mypatch` (2026-12-23) — opencl: cl_khr_gl_sharing over host memory copies (cl-gl-sharing) — lab i81c — runtime 271
+DaVinci Resolve on an OpenCL GPU stopped at "Loading Fairlight Engine" (Neutron#81): its contexts carry CL_GL_CONTEXT_KHR + CL_WGL_HDC_KHR,
+Wine passed the Windows handles to the host, which refuses them. New file pe_gl.c, modelled on pe_d3d11.c: acquire and release copy
+through a host buffer, a thread of ours holds a GL context that shares with the application's. No native sharing: NVIDIA's OpenCL refuses
+EGL contexts from native programs too. The extension is not listed (a Windows driver lists it); NEUTRON_CL_LIST_GL_SHARING=1 lists it.
+Tested on NVIDIA only; not on Intel or AMD, and not from a 32-bit program.
+Kill switch NEUTRON_DISABLE_CL_GL_SHARING=1. Files: opencl/{pe_gl.c,pe_wrappers.c,pe_d3d11.c,opencl_private.h,Makefile.in,make_opencl}. Module: opencl.dll, x86_64 and i386.
+
+### `...d03-clev.mypatch` (2026-12-23) — opencl: clSetEventCallback (cl-gl-sharing) — lab i81c — runtime 271
+It was a stub that returned CL_INVALID_OPERATION: Resolve's GPU thread ended at its first asynchronous read back, no picture. Now through the
+queue and thread of the context messages. Applies after d02-clgl (pe_wrappers.c, make_opencl).
+Kill switch NEUTRON_CL_EVENT_CALLBACK=0. Files: opencl/{unix_wrappers.c,unixlib.h,pe_wrappers.c,pe_thunks.c,make_opencl}. Modules: opencl.dll AND opencl.so (ship both), x86_64 and i386.
+
+### `...d04-glsh.mypatch` (2026-12-23) — opengl32: sync objects are shared between contexts that share objects (cl-gl-sharing) — lab i81c — runtime 271
+A fence was valid only in the context that made it. Resolve asks for its fences in another one, never got an answer and never used a
+texture again: 9.2 GB for one 1080p clip and "Your GPU memory is full", with CUDA on 270 as well. With the patch 1.1 GB (CUDA) and 1.3 GB (OpenCL), steady.
+Kill switch NEUTRON_GL_SHARE_SYNCS=0. Files: opengl32/{wgl.c,thunks.c,make_opengl}. Module: opengl32.dll, x86_64 and i386.
+
+### `...d05-crsh.mypatch` (2026-12-23) — kernelbase, ntdll: a crashed process ends, whatever locks its threads hold (crash-exit) — lab crash — branch crash-exit, runtime 271
+A program that crashed inside the heap stayed on the screen, frozen, forever (Neutron#82): no debugger was ever started. The crashed
+thread started winedbg with HeapAlloc() and CreateProcessW(). With a damaged heap that crashed again and the thread waited for an
+event only it could set; with the heap, loader or PEB lock held by another thread it waited for that thread. The debugger is now
+started without the heap and without a lock of the process, and the debugger's break-in thread skips the DLL notifications, for which it
+needed the heap and the loader lock (winedbg gave up after 10 s without a backtrace). No time limit added. A program's own
+unhandled exception filter and debugged programs are unchanged. winedbg's crash dialog is unchanged too: with a display, the process ends
+when the dialog is closed. Applies after c99-ldrr and d00-sehd.
+Test build/tests/crash-exit (own console programs), hung runs on 270 / patched, n=5 each: damaged heap 5/0, heap lock elsewhere 5/0
+and 5/0, loader lock elsewhere 5/0 and 5/0, PEB lock elsewhere 5/0, five threads + heap lock 5/0. Heap or loader lock held by the
+crashed thread itself: 10 s without a backtrace, now under 0.3 s with one. 13 other cases: the same before and after.
+Still through CreateProcessW(): an AeDebug debugger given by a relative path, or by a name that is not in a system directory.
+AeDebug\Auto = 0 (not the default) still shows its question box from the crashed process.
+Not measured on Windows. No live proof in an Adobe app yet.
+Kill switch NEUTRON_CRASH_EXIT=0 (read at the crash, and by the debugger). Files: kernelbase/debug.c, ntdll/{loader.c,ntdll_misc.h,process.c}.
+Modules: kernelbase, ntdll, x86_64 and i386.
+
+### `...d06-plag.mypatch` (2026-12-24) — winepulse: the sound clock keeps up with a slow sound server (pulse-catchup) — lab i82p — runtime 271
+pulse_timer_loop() moved the app's clock one period per pass, although a pass takes longer than a period once the server's round trip exceeds
+about 5 ms. The clock then ran slow for good; Premiere's playhead jumped back about 200 ms again and again (Neutron#82). Late passes now advance by the
+periods really played, the padding is corrected after an underflow, and data goes out when the server asks. Shared mode only.
+Premiere, same module off / on: +5 ms 0.83 and 0.92x / 1.000x twice, +8 ms 0.55x / 1.000x. Lab only, no sound hardware.
+Kill switch NEUTRON_PULSE_CATCHUP=0. File: winepulse.drv/pulse.c. Module: winepulse.so, x86_64 and i386.
+
+### `...d07-gwtx.mypatch` (2026-12-24) — user32, win32u: GetWindowTextA of a window that does not exist returns no text — lab r272fix — local build only
+For window 0 or an invalid handle the call converted its unfilled heap buffer and returned what the memory held before as the window's text. Now it returns
+an empty string and 0. GetWindowTextA/W and InternalGetWindowText set ERROR_INVALID_WINDOW_HANDLE, as the length functions did.
+Test program, 271 / new: 16 of 48 checks failed / 0, 64-bit and 32-bit. No kill switch. Files: user32/win.c, win32u/window.c. Modules: user32.dll, win32u.so.
+
+### `...d08-cust.mypatch` (2026-12-24) — comdlg32: IFileDialogCustomize::SetControlState changes the control on the screen too — lab r272fix — local build only
+The state was set as a window style only, so a disabled button went on looking enabled and a hidden control stayed visible. Now EnableWindow and ShowWindow, also
+for radio buttons, menus and visual groups; the controls are laid out again when one is shown or hidden; the focus leaves a disabled control.
+Test program, dark and light: 18 of 44 checks failed / 0. The new layout, the group and the focus are inferred, not measured on Windows. No kill switch.
+File: comdlg32/itemdlg.c. Module: comdlg32.dll.
+
+### `...d09-wpos.mypatch` (2026-12-24) — winmm: waveOutGetPosition gives what has been played — lab r272fix — local build only
+The position counted the frames handed to the audio engine, up to 100 ms more than had been played, and the count in bytes stopped at 2^31. Now it follows the
+engine's clock and wraps at 32 bits. What the sound server and the hardware still hold is not taken off.
+Test program, 271 / new: up to 114 ms / 14 ms ahead, 20 of 82 checks failed / 0. Silent private sound server only, no real app.
+Kill switch NEUTRON_WINMM_PLAYED_POSITION=0. File: winmm/waveform.c. Module: winmm.dll.
+
+### `...d10-cpark.mypatch` (2026-12-24) — winewayland: a client surface outside a window is parked, never without a Wayland role (client-park) — lab r272g — runtime 272
+A Vulkan FIFO present to a window that was not shown yet crashed the whole GNOME 48 session: the client surface had no role, and Mesa (24.3 and later)
+gives such a present a target time (commit-timing-v1). Hidden or moved to another parent while presenting, the program was ended on
+GNOME 48 and 51 ("Commit already has timestamp"). A client surface outside a toplevel is now a desync subsurface of one never shown
+wl_surface per process (neutron_park_subsurface; wl_subsurface stays NULL, so "is it in a window" answers as before).
+That surface has a 1x1 transparent buffer. Without it KWin 6.8.4 lost a surface that got its first picture while parked and then moved into a shown
+window: not drawn, vkWaitForPresentKHR never returned, Illustrator 2026 hung making a document (cause inside KWin inferred, source not read).
+Nested desktops, software Vulkan, 271 / patched / switch off: GNOME 48.7 session lost 9 of 9 / 0 of 9 / 9 of 9; hide and show, reparent on 48.7
+and 51: program ended every time / never / every time. KWin, sway: same rates and pictures as 271.
+Not covered, the same on 271: FIFO presents to a hidden window block forever without fifo-v1 (sway); on GNOME a window that presented faster than the
+refresh rate while hidden stays still after it is shown until Mesa's target times are reached.
+With the buffer, NVIDIA: Illustrator 2026 new document 5 of 5 on KWin, present-wait across the move finished 3 of 3 on KWin, 3 of 3 on GNOME 48.7 and 51.
+Not tested: AMD, Intel, Illustrator on GNOME, other compositors, the i386 module.
+Test build/tests/client-park (vkt.c Vulkan and glt.c OpenGL Windows programs, ct.c and move.c native clients).
+Kill switch NEUTRON_CLIENT_PARK=0. Files: winewayland.drv/{wayland_surface.c,waylanddrv.h}. Module: winewayland.so, x86_64 and i386.
+
+### `...d11-hpace.mypatch` (2026-12-24) — win32u: vsynced Vulkan presents to a hidden window run at the display's speed (hidden-pace) — lab r272g — runtime 272
+A window that kept presenting FIFO while hidden stood still after it was shown on GNOME (Mesa's target times had run ahead of the clock); Direct3D 11
+programs with Present(1) hung. While a window is hidden, or inside a hidden or minimized one, the host now gets MAILBOX or IMMEDIATE per present
+(VK_EXT_swapchain_maintenance1, turned on by us when the program did not), and vkAcquireNextImage* hands out images at the refresh rate, at most 60 per second.
+Back to FIFO with the first present after the window is shown. Pacing alone was not enough: 4 of 10 runs of shown / hidden / shown still stood still.
+Nested desktops, software Vulkan, 271 / patched: GNOME 48.7 and 51 lost or still / right picture, first new frame on screen after 9 to 41 ms;
+KWin hidden 22 to 29 per second / 58 to 61, sixth new image after 77 to 149 ms / 33 to 52 ms. No graphics card driver or real application tested yet.
+Not covered: hidden after being shown without fifo-v1 (sway) still blocks; minimizing on GNOME ended a FIFO program until d12; OpenGL.
+Test build/tests/client-park (vkt.c Vulkan, dxt.c Direct3D 11; both run on Windows; selfstack.c prints the stack of a hanging glt).
+Kill switch NEUTRON_HIDDEN_PACE=0. File: win32u/vulkan.c. Module: win32u.so, x86_64 and i386.
+
+### `...d12-fresh.mypatch` (2026-12-24) — winewayland: a window with a GPU picture that is shown again gets a new wl_surface (fresh-surface) — lab r272g — runtime 272
+A FIFO program that minimized and restored its window, or hid and showed it, was ended on GNOME 48.7 and 51 ("wl_surface already has a buffer
+committed"; 256 and 271 too). The commit that takes the buffer away waited in Mutter's queue behind commits that carry the GPU subsurface, and
+get_xdg_surface came before it was active. xdg-shell forbids that and no event tells when it is active, so a wl_surface that ever had a subsurface is
+replaced before the next role; client surfaces and owned subsurfaces move over. Same for every compositor; windows without a subsurface unchanged.
+Three rounds of minimize / hide and show, rectangles and picture compared, 90 runs each: KWin 90, GNOME 48.7 and 51 89 each (two single misses,
+see the patch), no protocol error. sway: a hidden FIFO program still hangs, the same 11 of 30 cases as in 271. No graphics card or real application tested.
+Test build/tests/client-park (vkt.c mode mm; hideext.c hides Vulkan extensions, for d11).
+Kill switch NEUTRON_FRESH_SURFACE=0. Files: waylanddrv.h, wayland_surface.c, window.c. Module: winewayland.so, x86_64 and i386.
+
+### `...d13-unmin.mypatch` (2026-12-24) — winewayland: a program that restores its own window gets it back when the desktop turns the activation down (unminimize-check) — lab r272g — runtime 272
+Off KDE a program's own restore asks for an activation. Mutter turns it down when no window of the program has the focus, so after one click or key
+the window stayed away (271 too). Two roundtrips after activate the driver looks: still minimized, then the window is mapped again, as without a token.
+The desktop then places it itself. GNOME 48.7 and 51: 2 of 2 each back; activation accepted: nothing mapped again, 2 of 2 each. Follow-up to c81 (2).
+Kill switch NEUTRON_UNMINIMIZE_CHECK=0. Needs d12. File: window.c. Module: winewayland.so, x86_64 and i386.
+
+### `...d14-glat.mypatch` (2026-12-24) — opengl32: keep the whole attribute list of a context — lab pr25disp — not built yet
+The saved list ended at the first 0, also a value, so a context made again after wglShareLists lost its compatibility profile and glBegin drew nothing (black
+Premiere monitors on Adobe's OpenGL display without CUDA). Now it is copied in name and value pairs. Small program and Premiere 2025: missing 2 of 2, there 2 of 2.
+64-bit only; no AMD or Intel card. Mesa without it: MESA_GL_VERSION_OVERRIDE=4.6COMPAT. No kill switch. File: opengl32/unix_wgl.c. Module: opengl32.so.
+
+### `...d15-mwait.mypatch` (2026-12-25) — winewayland: a GPU panel that moves to another window waits until the old one was drawn without it (move-wait) — lab mv273 — for runtime 273, not built into a release yet
+Moving a GPU panel between windows (dock, undock) could end the whole GNOME session (Mutter 48.7 and 51 use a freed actor when a subsurface goes from
+one toplevel to another at once; seen with 256 and 272), and the panel could be drawn in the window it had left. The client surface now stays parked until a
+frame callback of the old toplevel, or, when that is hidden or gone, of the new one; at most 150 ms (NEUTRON_MOVE_WAIT_MS). The event thread finishes the
+move, nobody blocks; presents are paced meanwhile. Only on Mutter.
+Nested desktops, software Vulkan, with / without the wait: GNOME 51 240 runs, 0 with use after free, 0 sessions lost / 180 runs, 164 and 18;
+GNOME 48.7 180 runs, 0 and 0 / 120 runs, 120 and 0. Panel missing 1 frame per move (1 to 3 when the old window goes at once).
+Not tested: graphics card, real applications, Hyprland, niri. Not covered: owned windows (subsurfaces themselves) that move to another toplevel.
+**struct client_surface (include/wine/gdi_driver.h) grew: needs a full build, every driver and win32u together.** Needs d10, d11.
+Known and older (256, 271, 272; not touched): on KWin a panel moved out of a window that was hidden first stays invisible until its new window is shown again. Fixed by d18-hmove.
+Tests build/tests/client-park (vkt.c modes swap to moveidle and hideback, glt.c swap). Kill switch NEUTRON_MOVE_WAIT=0.
+Files: winewayland.drv/{waylanddrv.h,waylanddrv_main.c,window.c,wayland_surface.c}, win32u/vulkan.c, include/wine/gdi_driver.h. Modules: winewayland.so, win32u.so, x86_64 and i386.
+
+### `...d18-hmove.mypatch` (2026-12-25) — winewayland: a GPU panel that leaves a hidden window is drawn in the next one on KWin (hidden-move) — lab mv273 — for runtime 273, not built into a release yet
+On KDE a panel stayed empty when a program hid the floating window first and then put the panel into another window, until that window was minimized
+or hidden and shown again; OpenGL with vsync hung (256, 271, 272). KWin 6.8.4 looks whether a surface is shown only when its buffer or its parent's
+comes or goes, not when it gets another parent (measured with heal.c, source not read). A client surface that leaves a hidden toplevel now goes for a
+moment under a surface of its own that gets its pixel after it. The common parking surface is not touched. On every compositor; nothing new for a
+move between two windows on screen.
+Nested KWin, software Vulkan, with / without: six kinds FIFO 5 of 5 / 0 of 3 each, second thread 6 of 6 / 0 of 6, OpenGL 64 and 32 bit 4 of 4 / 0 of 4.
+With d15 on: 25 kinds x2 right on KWin, GNOME 48.7, GNOME 51; GNOME 51 120 runs, 0 with use after free, 0 sessions lost.
+Not tested: graphics card, real applications, Hyprland, niri. Needs d10, d15.
+Known and older, not covered: glt.c hidemove can hang in SwapBuffers on GNOME (24 runs: 272 15, d15 + d18 8): a panel in a new window whose first configure
+the same thread still has to answer.
+Tests build/tests/client-park (vkt.c hiderev, hidetwice, hideown, twopan, fourpan, hidethr; glt.c hidemove; heal.c). Kill switch NEUTRON_HIDDEN_MOVE=0.
+Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
+
+### `...d19-dpost.mypatch` (2026-12-25) — server: a message is not queued for a window that has just been destroyed (dead-post) — for runtime 273
+PostMessage from another thread could queue a message for a window destroyed a moment before. One of Wine's own messages then hung the thread that
+owned the window: PeekMessage(PM_NOREMOVE) found it and could never remove it. Premiere Pro 2026 stopped taking clicks this way after being minimized
+during playback (272 once in 126, 273 once in 52; read from the live process). Same code upstream, not a Neutron change. The server now refuses the
+message with ERROR_INVALID_WINDOW_HANDLE, as on Windows.
+Test build/tests/dead-post/deadpost.c: hung 2 of 2 / 0 of 2 with the change. No switch.
+Files: server/queue.c. Modules: wineserver.
+
+### `...d20-dragr.mypatch` (2026-12-25) — winewayland: a drag ends when the button goes up, also when the window it began on is hidden (hold-to-release) — lab mv273 — for the runtime after 273, not built into a release yet
+GNOME 51: a floating Premiere panel dragged by its tab into the main window stayed in the drag until one more click (273 5 of 5, 272 3 of 3). Mutter 51 moves the pointer
+focus between the surfaces of one client while a button is down, so wl_pointer.leave comes in the middle of the drag; hidden-grab-hold (187) took it for the end of the grab and
+took the role of the pressed surface away; after that Mutter 51 sends no motion and no release until the next press (measured with hidegrab.c, source not read). The empty input
+region is not the cause.
+The hold now belongs to the window the first button went down on (wayland_pointer.grab_hwnd) and lasts until the last button is up. Shown again before that, the window keeps its
+role. A subsurface with a GPU child or an owned popup is held too, without a buffer; that ends the frozen position of such a drag on KWin (left open in 187).
+Nested desktops, dragrel.c, this / 273 / switch off: GNOME 51 lost 0 of 35 / 35 of 35 / 35 of 35; KWin frozen position 0 of 10 / 10 of 10 / 10 of 10; GNOME 48.7 and sway no
+difference. DoDragDrop from a panel that is hidden at its start and a popup that hides itself at the press work on GNOME 51 now too.
+Not covered: a toplevel or a destroyed window under the button; a release inside GNOME's overview. Not tested: graphics card, real applications, Hyprland, niri, a pen.
+Tests build/tests/drag-release (dragrel.c, dragmore.c, hidegrab.c). Needs 187. Kill switch NEUTRON_PTR_HOLD_TO_RELEASE=0 (187's own switch NEUTRON_PTR_HIDDEN_GRAB=0 turns both off).
+Files: winewayland.drv/{waylanddrv.h,wayland_pointer.c,wayland_surface.c,window.c}. Modules: winewayland.so, x86_64 and i386.
+
+### `...d21-spawn.mypatch` (2026-12-25) — ntdll: a process is started without copying the caller's page tables (spawn-vfork) — lab wz274 — for runtime 274, not built into a release yet
+Contributed by Willian Zanella (willzmkv), pull request 28, with our changes. fork() copied the page tables of the whole program twice per start and
+stalled every thread that wrote to memory meanwhile; Premiere Pro 2027 starts CCLibrary.exe twice about every 26 s and playback stopped for half a
+second each time (contributor's measurement). Both children now share the caller's memory until the loader runs, as in posix_spawn().
+Our changes: build_argv() releases its work buffer (it now runs in the caller, which lost 0.6 KB per start, 63 KB with a 30,000-character command line);
+the loader's environment is built in the caller, not on the child's 256 KB stack (with 70,000 Unix variables no program started, 3 of 3).
+Lab, no card, 273 / this: CreateProcess with 8 GB in use 276-375 / 2.4-3.7 ms, longest pause of another thread 94-128 / 0.1-0.7 ms; 2 GB 70-88 / 2.3-2.8 ms.
+800 checks of arguments, environment, directory, pipes, handle, exit code from 8 threads, 64-bit and 32-bit: 0 failed. Wine's process, console, heap,
+loader tests: no more failures than 273. Not covered: fork_and_exec(), __wine_unix_spawnvp(). Not tested: Premiere, a graphics driver in the process.
+Tests build/tests/spawn-vfork. Kill switch NEUTRON_SPAWN_VFORK=0.
+Files: ntdll/unix/{loader.c,process.c,unix_private.h}. Modules: ntdll.so, x86_64 and i386.
+
+### `...d22-hfree.mypatch` (2026-12-25) — ntdll: the search for a free heap block does not walk a long list to its end (heap-free-walk) — lab wz274 — for runtime 274, not built into a release yet
+Contributed by Willian Zanella (willzmkv), pull request 29; our change is the switch. In a fragmented heap the first free list holds thousands of blocks that
+are too small; 59 % of the main thread's samples in Premiere Pro 2027 were in that loop, 0.12 % after (contributor's measurement). After 16 rejected blocks the
+search goes on with the larger lists, and finishes the first one before the heap grows.
+Lab, no card, median of an allocation 273 / this: 1,000 small blocks 8.0 / 1.4 us, 5,000 63 / 1.4, 20,000 379 / 1.4, none 1.4 / 1.4. Peak memory in random work,
+one thread: at most 0.7 % above 273; with a limit of 4 up to 2.6 %. Contents, HeapValidate, HeapWalk: 0 errors, 64-bit and 32-bit.
+Not tested: Premiere or another real application with this build.
+Tests build/tests/heap-long-list. Kill switch NEUTRON_HEAP_FREE_WALK=0 (another number = that limit).
+Files: ntdll/heap.c. Modules: ntdll.dll, x86_64 and i386.
+
+### `...d23-clshr.mypatch` + `external/patches/dxvk/0017-neutron-linear-share.patch` (2026-12-26) — opencl + d3d11: D3D11 objects reach ROCm without going through host memory (OFF by default) — for runtime 275, not built into a release yet
+Contributed by Willian Zanella (willzmkv), pull requests 32 and 31, unchanged except for the patch's file name. AMD only: DXVK copies the D3D11 resource
+on the GPU into a linear buffer in exportable Vulkan memory, ROCr maps that buffer, and an HSA copy moves it to or from the shared OpenCL object. A copy that
+fails, or is not done after 5 seconds, puts the object back on the copies through host memory. 0017 also takes the allocator's lock around DXVK's allocation
+pool in importBufferResource() and importImageResource(); that part is active for everyone.
+Contributor's measurements (RX 7700 XT / 7800 XT): acquire + release of a 4K RGBA8 texture 12.3 -> 2.9 ms; 84 forced failures all fell back with the right contents;
+Premiere Pro 2027 played one project for about 12 minutes without a problem, with the ROCm fix from ROCm/rocm-systems#19207 and iommu=pt.
+Our lab, first version, no AMD card (stand-ins for OpenCL and HSA): right contents in 12 of 12 kinds; without the lock 5 of 6 runs with 2,400 imports from 4 threads were wrong, with it 0 of 6.
+32-bit apps never use it (their d3d11 has no 0017). Not tested by us: a real AMD card.
+Switch NEUTRON_CL_D3D11_LINEAR_SHARE=1 (off when unset).
+Files: opencl/{make_opencl,pe_d3d11.c,unix_private.h,unix_thunks.c,unix_wrappers.c,unixlib.h}; dxvk src/d3d11, src/dxvk/dxvk_memory.cpp. Modules: opencl.dll, opencl.so, d3d11.dll (64-bit DXVK).
+
+### `...d24-d3dgl.mypatch` + `external/patches/dxvk-stock/0007-neutron-d3d9-create-no-throw.patch` (2026-12-26) — ntdll + d3d9/d3d8: Direct3D programs on a machine without Vulkan — for a later runtime, not built into a release yet
+A 32-bit Direct3D 9 program ended when it showed a layout, on a GPU without a Vulkan driver and without a 32-bit libvulkan.so.1. Cause: DXVK's
+Direct3DCreate9 let a C++ exception leave a C entry point. d24: with `NEUTRON_D3D_FALLBACK=1` (the CLI sets it for programs, never for the Adobe apps) a
+process without a Vulkan 1.3 device gets Wine's own d3d8, d3d9, d3d10core, d3d11 and dxgi (OpenGL). 0007: without a usable device Direct3DCreate9
+answers NULL (kill switch `NEUTRON_D3D9_CREATE_CATCH=0`). Needs the CLI commit "programs: Direct3D without Vulkan". Tested without a graphics card only.
+
+### `...d25-xread.mypatch` (2026-12-26) — winex11 + dcomp: WebView2 pages and CEP panels show on X11 (x11-dcomp-reader) — lab x11rd — for a runtime after 275, not built into a release yet
+On X11 a WebView2 page was an empty area and its drop-down lists black boxes: dcomp hands the frames of a browser process over in shared memory, and only winewayland.drv
+had the thread that draws them. winex11.drv has its own one now (neutron_dcomp.c), in every process. It sleeps on an event until dcomp has a frame; winewayland's reader is untouched.
+The list of windows (64 places) is reused on X11 when it is full; before, the 63rd drop-down list of a session was black. Wayland still has that limit.
+Lab, no card, Xwayland + Muffin: 47 of 47 checks at 100 % (5 runs) and 46 of 46 at 200 % (4 runs), 27 wrong without; a stand-in for a CEP panel right in 7 of 7, white without.
+CPU of the program: still page 0.1 -> 0.3 % of a core, 60 frames a second 0.1 -> 3.8 % (Wayland 3.6 %). Wayland: the same checks and numbers.
+Not tested: a real Adobe panel, a real graphics card, other window managers.
+Tests build/tests/x11-dcomp-reader. Kill switch NEUTRON_X11_DCOMP_READER=0.
+Files: dcomp/device.c; winex11.drv/{Makefile.in,dllmain.c,neutron_dcomp.c}. Modules: dcomp.dll, winex11.drv, x86_64 and i386.
+
+### `...d26-xgred.mypatch` (2026-12-26) — win32u + winex11: a child window that presents keeps its last frame on X11 (x11-gpu-child-redraw) — lab x11rd — for a runtime after 275, not built into a release yet
+A child window that drew one Direct3D frame was black after minimize and restore, and a closed window that had covered it stayed visible, until its next frame. winex11 now copies the
+last frame again when a window in the top-level window is shown, hidden, moved or restacked, and after an Expose event. Lab, no card: right in every step, 3 of 3; 275 wrong 2 of 2.
+Not covered: a swap chain in another process's top-level window. Not tested: a real graphics card, a real program.
+win32u.so, winex11.so and winewayland.so must come from the same build (struct client_surface_funcs has one more member; winewayland's code is unchanged).
+Tests build/tests/x11-dcomp-reader/gpuc.c. Kill switch NEUTRON_X11_GPU_REDRAW=0.
+Files: win32u/window.c; winex11.drv/{event.c,init.c}; include/wine/gdi_driver.h. Modules: win32u.so, winex11.so, winewayland.so, x86_64 and i386.
+
+### `...d27-wvpop.mypatch` (2026-12-26) — winewayland: a popup of another process's window does not take the keyboard and stands where the program put it (foreign-popup) — lab wvdrop — for runtime 276, not built into a release yet
+Every dropdown of a WebView2 page inside a program's window closed the moment it opened (mouse, Space, Alt+Down; KWin and GNOME 51), and so did the page's context menu, date
+picker and suggestions. The popups belong to the browser process and are owned by the program's window. A Wayland parent has to be on the same connection, so the driver made them
+xdg_toplevels; the compositor gave them the keyboard, the program was deactivated, the page got blur and the browser closed them.
+An unmanaged popup with a visible owner in another process is now a layer surface at its Win32 position without keyboard interactivity (wlr-layer-shell, tray-popup-layer's code).
+Mutter has none: there it stays a toplevel, the owner keeps the foreground, and keys go to the foreground window. Decided by style, show command and owner.
+Nested desktops, this / 275: page popups, 33 checks: KWin 100 % 0 bad in 3 / 25 in 2; 200 % 0 in 3 / 25 in 1; GNOME 51 2, 1, 1 (test expects the place) / 25 in 2. Switch off: 25.
+Win32 popups from another process, 39 checks, KWin 0 in 2, 32-bit 0 / 12 in 2. Wine's user32 win, input, combo and comctl32 tooltips: no new failure.
+Not covered: on GNOME the popup stands in the middle of the screen; hidden while another program is active; the suggestion list's transparent margin is black. Not tested: graphics card,
+real applications, sway, Hyprland, niri, two screens, WebView2 in a 32-bit program.
+Tests build/tests/foreign-popup. Needs tray-popup-layer. Kill switch NEUTRON_FOREIGN_POPUP=0.
+Files: winewayland.drv/{waylanddrv.h,wayland_keyboard.c,wayland_surface.c,window.c}. Modules: winewayland.so, x86_64 and i386.
+
+### `...d28-wvreg.mypatch` (2026-12-26) — dcomp + winewayland: a page's 64th drop-down list is not black, and closed lists give their memory back (dcomp-registry-reuse) — lab wvdrop — for runtime 276, not built into a release yet
+dcomp's list of windows whose frames another process shows has 64 places, never given back on Wayland; every list, menu and tooltip of a page is a new window. winewayland's
+reader kept a 72 MB view for each of them for good: a 32-bit process had no address space left after 51, and a window with a reused handle showed the older window's last frame.
+A new window now takes the place of one that is gone (as d25 does on X11), and the reader closes the view and section of a window that no longer exists.
+80 lists one after the other, this / without: KWin all right in 4 runs / black from the 64th in 2 (switch off: 1); GNOME 51 right in 1. Views at the 80th: browser 1 / 63, GPU process 5 / 66.
+Not covered: 64 windows with frames at the same time (now a line in the log). Not tested: real applications, a graphics card, a 32-bit browser.
+Tests build/tests/dcomp-registry. Needs d25. Kill switch NEUTRON_DCOMP_REGISTRY_REUSE=0.
+Files: dcomp/device.c, winewayland.drv/dllmain.c. Modules: dcomp.dll, winewayland.drv, x86_64 and i386.
+
+### `...d29-wvalp.mypatch` (2026-12-26) — dcomp + winewayland: what is transparent in a page's popup shows what is behind it (dcomp-popup-alpha) — lab wvdrop — for runtime 276, not built into a release yet
+The suggestion list of a page's text field had a black strip at its top and a black border: the frame has alpha, the Wayland buffer of the window had none. A popup without a
+frame that has WS_EX_NOREDIRECTIONBITMAP, and whose swap chain was made with premultiplied alpha, is now composited with its pixels' alpha (flag of dwm-alpha), as on Windows.
+The program's window and the page in it stay opaque. Drop-down list, context menu, date picker and tooltip have no transparent pixels: unchanged.
+Black rows, this / without / switch off: GNOME 51 0 / 8 / 8, KWin 100 % 0 / 8 / 8, KWin 200 % 0 / 17 / 17 (2, 2 and 1 runs each). Not covered: a popup a program composes in its own process.
+Not tested: real applications, a graphics card. Needs d28. Kill switch NEUTRON_DCOMP_POPUP_ALPHA=0.
+Files: dcomp/device.c, winewayland.drv/dllmain.c. Modules: dcomp.dll, winewayland.drv, x86_64 and i386.
+
+### `...d30-syscl.mypatch` (2026-12-26) — win32u: a program can have Windows' own system colors in a prefix with another palette (app-system-colors) — lab wvdrop — for runtime 276, not built into a release yet
+Text in form fields without a color of their own was 224 224 224 on white in WebView2 pages: Chromium passes GetSysColor(WindowText) on as FieldText and paints the field itself, white. On
+Windows the dark mode never changes GetSysColor. HKCU\Software\Wine\AppDefaults\<program.exe>, "SystemColors"="default" gives that program win32u's built-in table (Windows' defaults).
+**Needs the CLI part** (branch wvcol-cli, "browser system colors"), which writes the value for msedgewebview2.exe; without it nothing changes.
+Unstyled select lists and date pickers in WebView2 turn from dark to white, as on Windows. Adobe's panels (CEPHtmlEngine.exe) are left out: they would change visibly too (inferred).
+Lab: black in 3 runs on GNOME 51 and 1 on KWin at 200 % / pale on 275 and with the switch off. Not tested: real applications.
+Kill switch NEUTRON_APP_SYSTEM_COLORS=0. Files: win32u/sysparams.c. Modules: win32u.so, x86_64 and i386.
+
+### `...d31-hostp.mypatch` (2026-12-26) — winewayland: a popup of a page engine that has no owner, or a sizing frame, is still a popup of the program's window (hosted-popup) — lab wvdrop — for the runtime after 276 e9bb3e3
+In a CEP panel (Chrome 99 windows of another process in the program's window) every dropdown closed as it opened, the tooltip never appeared and Escape did not close the context menu.
+d27 asks for an owner in another process and for no sizing frame; the engine's list and tooltip have no owner, its menu a hidden one of its own, and the list has WS_THICKFRAME.
+The popup now belongs to the top-level window its thread works in: the root of its owner if that is embedded, else of the thread's capture, focus or active window. Only when that is a
+visible window of ANOTHER process it is a foreign popup, and only then a captionless WS_EX_NOACTIVATE popup with a sizing frame is not managed. A program's own panels never match.
+Nested KWin, no card, Premiere 2027 with a test panel: 276 wrong in 2 runs, this right in 3, switch off wrong. Tests build/tests/hosted-popup: 276 9 of 12 wrong / 0, 2 runs each; 32-bit 0.
+WebView2 popups 33/33, reader 47/47, 80 lists, foreign-popup 39/39, twice each.
+Not covered: the tooltip is an empty dark box (painted with GDI by another process, which reaches no Wayland surface); on GNOME popups stay in the middle of the screen
+(stand-in 11 of 12 wrong / 3, the place; Premiere's panel the same as before).
+Not tested: a graphics card, a commercial panel. Needs d27. Applies before or after d32. Kill switch NEUTRON_HOSTED_POPUP=0.
+Files: winewayland.drv/window.c. Modules: winewayland.so, x86_64 and i386.
+
+### `...d33-x11hp.mypatch` (2026-12-26) — winex11: the dropdown of a page engine in another process's window is on top, not behind the program (hosted-popup-x11) — lab wvdrop — for the runtime after 276 e9bb3e3
+The same list was open and took the keys on X11, but lay below the program: with a sizing frame it went to the window manager as a window without focus, and Muffin puts it below the focused one.
+It is now override-redirect under the same condition as in d31. Nested Xwayland with Muffin, no card: Premiere's test panel 276 wrong in 2 runs / right in 2, switch off wrong; stand-in 2 / 2.
+Not tested: a graphics card, a commercial panel, other window managers. Kill switch NEUTRON_HOSTED_POPUP=0 (one for both).
+Files: winex11.drv/window.c. Modules: winex11.so, x86_64 and i386.
+### `...d32-maxrq.mypatch` (2026-12-26) — winewayland: a window that is un-maximized and maximized again at once stays maximized (max-request) — lab pr25 — on top of 276, not built into a release yet
+Premiere Pro restores a window that was closed maximized with SetWindowPlacement SW_SHOWNORMAL and SW_SHOWMAXIMIZED, one right after the other. winewayland compared with the last ACKED configure, still
+"maximized", so it sent unset_maximized and never set_maximized: the window opened normal, about 29 logical pixels too low, and was saved like that. On Windows the last call counts.
+Now the state (maximized, fullscreen) is what the last request asked for until the compositor has answered it; a contradicting configure sent before the compositor saw the request is not applied.
+**A place that was already saved as "not maximized" stays so** until the user maximizes the window once: that is the program's own setting, as on Windows.
+Same calls in a small program, maximized with this / without: KWin 175 % 6 of 6 / 0 of 6, 100 % 3 of 3 / 0 of 3, GNOME 5 of 5 / 0 of 5. 31 steps in quick succession, wrong with this / 276: KWin 0 / 7, GNOME 0 / 8
+(beside 7 that are the same in both). sway: unchanged. user32 win tests: no new failures. Tests build/tests/max-request. Not tested: the real program, a graphics card.
+Kill switch NEUTRON_MAX_REQUEST=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
+### `...d38-unlnk.mypatch` (2026-12-27) — server: FindWindowEx from a window that is being created or destroyed no longer stops the whole prefix (unlinked-sibling) — for the runtime after 276
+wineserver looped for ever at 100 % of one core; only kill -9 ended it. A window that is not linked yet (or any more) now has no next sibling. In upstream Wine too.
+276 hangs in 4 of 4 runs, this right in 2 of 2, no screen, no card. Tests build/tests/unlinked-sibling. Files: server/window.c. Module: wineserver.
+### `...d34-whlwn.mypatch` (2026-12-27) — win32u, winewayland: a window larger than the desktop is drawn in full, not stretched from the part on the desktop (whole-window-surface) — lab psbar — on top of 276 + d31..d33, not built into a release yet
+Photoshop 2026, un-maximized to a window larger than the monitor: a second scroll bar stayed beside the real one. win32u cuts the surface of a window that is wider or higher than the
+virtual screen to the part on the screen; winewayland showed that part over the whole window, so all GDI content was stretched (2.8 % / 5.7 % in the lab) beside a GPU canvas that was right.
+Any program with a window wider or higher than the desktop is concerned; smaller windows were never cut. Windows gives a window a surface of its full size; so does winewayland now, within bounds (else as before): 16384 pixels a side,
+8192 x 8192 pixels in all, and not for a window wholly off the desktop (without the bounds a 16000x16000 helper window there took 3.9 GB and a second to create).
+Nested KWin, no card: 100 pixel grid 102.4 / 104.8 in 276 and with the switch off, 100 with this, at 100 % and 175 %. Photoshop with its GPU canvas on software Vulkan, 3 sessions each: one bar / two.
+user32 win tests: same failures as 276. Tests build/tests/whole-window-surface. Two monitors (KWin 100/100, 100/175 %, GNOME 100 %), layered/shaped/popup windows, 32-bit: right; winex11 unchanged. Not tested: a graphics card. Kill switch NEUTRON_WHOLE_WINDOW_SURFACE=0.
+Files: include/wine/gdi_driver.h, win32u/window.c, winewayland.drv/waylanddrv_main.c. Modules: win32u.so, winewayland.so (one build, with winex11.so), x86_64 and i386.
+### `...d36-cropd.mypatch` (2026-12-27) — winewayland: a large window is not squeezed after an un-maximize (crop-dest) — lab d34chk — on top of 276 + d34, not built into a release yet
+A 2600x900 or 4200x1100 window un-maximized on a smaller monitor was shown 79 or 49 pixels wide for 100 until its next paint, the mouse beside the picture: the viewport destination was still limited
+to the maximized buffer while the source was already the new one's. In 276 for windows up to the desktop's size, with d34 for larger ones too. KWin at 100 % and 175 % 3 of 3 right (before 0 of 3), GNOME 2 of 2 (0 of 2).
+Not tested: a graphics card. Kill switch NEUTRON_CROP_DEST=0. Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
+### `...d37-fullr.mypatch` (2026-12-27) — winewayland: a window the compositor put into full screen gets its old size back (full-restore) — lab d34chk — on top of 276, not built into a release yet
+KWin's or GNOME's own full screen on a normal window and out again left it at the monitor's size, and notepad saved that. The normal placement is now kept and given back as for maximize and tiles.
+A program's own full screen, and a window the program sized meanwhile, are left alone. KWin 100 % 6 of 6, 175 % 6 of 6, GNOME 3 of 3, notepad 2 of 2; 276: 0 in each. A size saved wrongly before stays until the user changes it.
+Not tested: a graphics card, the real shortcut key. Kill switch NEUTRON_FULL_RESTORE=0. Files: winewayland.drv/{window.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
+### `...d35-fogdi.mypatch` (2026-12-27) — win32u, winewayland: what a process draws with GDI into a window of another process appears (foreign-gdi) — lab xgdi — on top of 276 + d31..d33, not built into a release yet
+On Wayland such drawing "succeeded" and nothing was to be seen: the window's picture is memory of the process that owns it. Seen as an empty dark box in place of tooltips in CEP panels.
+The owner now moves that memory into a section the first time another process asks, and both draw into the same pixels; the thread that shows composition frames does the owner's part, not the window thread.
+Windows nobody else draws into are as before. winex11 does not use it. **struct window_surface has a new member: win32u, winewayland.drv and winex11.drv must come from ONE build.**
+Nested KWin, no card: two-process test, 11 places on the screen, wrong with this 0 in 16 runs (64 and 32 bit, all four pairs) / 276 7 in 3; Premiere 2027's test panel: tooltip with text in 6 runs / empty in 3 of 276.
+**Does not bring up WebView2 without Vulkan**: that needs CreateSwapChainForComposition in Wine's own dxgi. Not covered: UpdateLayeredWindow windows. Not tested: a graphics card, GNOME, sway, a commercial panel.
+Tests build/tests/foreign-gdi. Kill switch NEUTRON_FOREIGN_GDI=0. Files: win32u/{dce.c,gdiobj.c,sysparams.c,win32u_private.h}, winewayland.drv/dllmain.c, include/{ntuser.h,wine/gdi_driver.h}.
+Modules: win32u.so, winewayland.so, winewayland.drv, winex11.so, x86_64 and i386.
+### `...d39-rbout.mypatch` (2026-12-27) — winewayland: Win32 gets the right monitor for a window that lies across two (readback-output) — lab mon2 — in 11.10-277
+GNOME and other desktops that are not KDE: a window across both monitors was one monitor's width too far right for Win32, the mouse beside the picture; the second monitor's maximize area was stored wrong, after which a
+maximize there passed for a tile and SW_RESTORE did nothing. The popup probe's answer names no monitor and the entered outputs are a frame old; now the layout and a probe on the window's other part decide. Areas are stored in a new file (.neutron-popup-area-2).
+Nested Mutter 51, no card: un-maximize at places all over both monitors right in 64 of 64 (277 20 of 30), maximize and SW_RESTORE 3 of 3 (277 0 of 6). Tiles, full screen, notepad, one monitor: as with 277. KWin does not use this path.
+Not tested: a graphics card, monitors above each other or with different scales on GNOME, sway, Hyprland. Test build/tests/two-monitor-place. Kill switch NEUTRON_READBACK_OUTPUT=0. Files: winewayland.drv/{window.c,wayland_surface.c,waylanddrv.h}. Modules: winewayland.so, x86_64 and i386.
+### `...d40-ackfs.mypatch` (2026-12-27) — winewayland: a borderless full-screen window that the program moves goes there at once (ack-unfull) — lab mon2 — in 11.10-277
+It stayed full screen at the old place until its next paint: the compositor's answer to unset_fullscreen was acked only with new content, though none was due. Nested KWin 9 of 9 at once, without it 0 of 5.
+Not tested: a graphics card, a real program. Kill switch NEUTRON_ACK_UNFULL=0. Files: winewayland.drv/window.c. Modules: winewayland.so, x86_64 and i386.
+### `...d41-rfram.mypatch` (2026-12-27) — winewayland: a window larger than its monitor gets its own frame back after an un-maximize (restore-frame) — lab mon2 — in 11.10-277
+The crop was asked for while the window still counted as maximized and became the frame of the restored window: 2000x1100 was 1992x1068 or 1920x1080 for the compositor until its next paint. It is asked for again after the ack.
+Nested Mutter 15 of 15, switch off wrong in 2 of 2; KWin as with 277. Not tested: a graphics card. Kill switch NEUTRON_RESTORE_FRAME=0. Files: winewayland.drv/wayland_surface.c. Modules: winewayland.so, x86_64 and i386.
+
+### `...d42-fgdre.mypatch` (2026-12-27) — win32u: a DC held on a window of another process draws again after the window was hidden and shown (foreign-gdi) — lab chk277 — in 11.10-277
+A process that keeps one DC of another process's window drew into nothing for good after the owner hid and showed the window. update_dc now looks for the surface again, at most once in 100 ms for each DC and only while the program draws.
+Also: a window destroyed while the DC is held no longer costs one server request for every GDI call; the pause after an owner that does not answer no longer fails when the stored time lies 1 ms ahead, and grows 1, 2, 4, 8 s.
+Known limit: that pause is one value for the process, so while one owner is frozen a DC on a healthy owner's window that needs a new surface can wait up to 8 s.
+Nested KWin and GNOME, no card: held DC through 14 window states right in 4 runs on KWin and 1 on GNOME / 277 stops in all; foreign-gdi 0 of 11 wrong; Wine's dce tests the same. Not tested: a graphics card.
+Kill switch NEUTRON_FOREIGN_GDI=0. File: win32u/dce.c. Modules: win32u.so, x86_64 and i386.
+
+### `...d43-monck.mypatch` (2026-12-27) — winewayland: programs started after a change of the monitors' scale or layout see the new one (monitor-list-check) — lab scale278 — for 11.10-278
+The scale or the layout changed while no window of the prefix was open but its wineserver still ran: the next programs got the old dpi and places for as long as that wineserver lived. The monitor list now carries a note of the outputs it was made from; a new desktop process compares it once and builds the list anew only when it differs, before the first window of the program.
+Nested KWin: dpi right at the first window in 26 of 26 starts after a change (277 0 of 8), no rebuild in 11 starts without one, 0.07 s more for a start with a rebuild. Nested GNOME: scale 5 of 5 (277 0 of 5), monitors side by side to above each other and back 8 of 8 (277 0 of 2 away from the old layout).
+Not covered: only the panel's size changed. Not tested: a graphics card. Kill switch NEUTRON_MONITOR_LIST_CHECK=0. Files: winewayland.drv/{display.c,waylanddrv.h,waylanddrv_main.c,window.c}. Modules: winewayland.so, x86_64 and i386.
+### `...d44-fsetl.mypatch` (2026-12-27) — winewayland, win32u: a window that keeps its pixel size gets the right size on a monitor of another scale and stops flipping between two (follow-commit, follow-settle) — lab scale278 — for 11.10-278
+KDE: a program that ignores WM_DPICHANGED kept the size of the monitor it came from in about 1 drag of 6, and changed monitor thousands of times a second while it lay across the border, also at rest. The new size is now committed after a follow when the program kept its pixels, and the way straight back is held for 0.5 s and tried again up to three times and at the end of the drag.
+Nested KWin 100/175 %: 104 of 104 drags right (277 75 of 88), 1 dpi change in a drag (277 medians 175 to 551); programs that resize themselves 48 of 48 with the same single size change as 277, one that does it 150 ms late 3 sizes in a drag (277 over 59). GNOME: right with and without it, no flipping there.
+Known limit: a window left lying across the border can keep the scale of the monitor with its smaller part. Not tested: a graphics card, three monitors. Kill switches NEUTRON_FOLLOW_COMMIT=0, NEUTRON_FOLLOW_SETTLE=0. Files: winewayland.drv/{waylanddrv.h,window.c}, win32u/{message.c,ntuser_private.h}. Modules: winewayland.so and win32u.so from ONE build, x86_64 and i386.
+### `...d45-lvscl.mypatch` (2026-12-27) — winewayland, win32u: a scale change of the monitor a window is on reaches the window (live-scale) — lab scale278 — for 11.10-278
+Open windows got no WM_DPICHANGED and kept their old size with the mouse beside the picture; a maximized one became as many pixels as the desktop has points. The desktop process now posts the dpi difference to each visible window, whose thread sends the same messages as for a move to a monitor of another dpi; for a maximized window the last configure is read again with the new dpi.
+Nested KWin 100, 175, 125, 100 % and GNOME 100, 200, 100 %: dpi, size, picture and mouse right for programs that obey, ignore and are maximized (277 wrong). A window on the other monitor gets nothing. System-aware programs as before.
+Not tested: a minimized window, a graphics card, Windows side by side. Needs d44. Kill switch NEUTRON_LIVE_SCALE=0. Files: winewayland.drv/{waylanddrv.h,window.c}, win32u/window.c, include/ntuser.h. Modules: winewayland.so and win32u.so from ONE build, x86_64 and i386.
+
+### `...d46-icbmp.mypatch` (2026-12-27) — winewayland: the icon bitmaps of a window are deleted (icon-bitmaps) — lab leak278 — for 11.10-278
+Every top-level window shown and every WM_SETICON left two to four GDI bitmaps behind, 4.4 to 5.8 kB. After 16000 icon changes or 16000 to 32000 windows the program has no GDI handles left and can draw nothing more. winex11 deletes them, winewayland did not (upstream 11.10 too).
+Nested KWin, no card, 700 windows a minute, private memory: 277 2.9 to 4.5 MB a minute / with d46 to d49 0 to 0.02, 64 and 32 bit, 2 runs each, one of them with the final d46 to d49, the other with a lab build that had the same d46. GDI handles after 36000 icon changes: 4 left / 65438. Not tested: a real program, a graphics card.
+No kill switch. Test build/tests/window-leak. Files: winewayland.drv/window.c. Modules: winewayland.so, x86_64 and i386.
+### `...d47-imupd.mypatch` (2026-12-27) — win32u: the input method update for a window that is gone is freed (ime-update) — lab leak278 — for 11.10-278
+About 64 bytes for each window destroyed while it had the keyboard focus, in a list that is searched for every key an input method handles. Counted per malloc: 703 in a minute with 277, none with this. imm32 tests as with 277 (42 runs each).
+No kill switch. Files: win32u/{imm.c,window.c,win32u_private.h}. Modules: win32u.so, x86_64 and i386.
+### `...d48-hndgn.mypatch` (2026-12-27) — server: a window has one handle value in a 64-bit program, however many were made before (handle-generation) — lab leak278 — for 11.10-278
+From 32768 uses of one handle slot on (windows, menus, icons, of all programs of the prefix) a 64-bit program saw two values for one window: GetParent( child ) was not the parent's handle any more, and winewayland leaked 3.9 kB and a surface for each window made.
+The counter in the handle now starts again before its top bit is set. 277 wrong in 7233 of 7233 windows from the 32768th on, this in 0 of 70000. 32 bit was right. Upstream 11.10 too. Not tested: a real program.
+No kill switch. Files: server/user.c. Module: wineserver.
+### `...d49-prpth.mypatch` (2026-12-27) — win32u: the property copy of a window goes with the thread that made the window (prop-cache-thread) — lab leak278 — for 11.10-278
+A slip in server-prop-cache: a window still there when its thread ends left its property copy behind, 1.1 kB with 8 named properties. 277 10.5 MB a minute at 9300 such threads, this 0; one run each, 64 bit. No kill switch. Files: win32u/window.c. Modules: win32u.so, x86_64 and i386.
+**Known and left** (d46 to d49): the frame callback of a window destroyed before the compositor answered stays, 96 bytes, about every second window that is drawn all the time (neutron_wsp_cb); an explorer.exe started for a second desktop that is used only for a moment stays for good in about 7 of 100 cases, 277 the same.
+
+### `...d50-scfix.mypatch` (2026-12-27) — winewayland, win32u: the first window after a scale change, slow maximized programs and quick scale changes (scale-followup) — lab scale278 — for 11.10-278
+Repairs d43 and d45. (1) The desktop process checks its monitor list at once when it sets its desktop window; the posted check could run after the waiting program went on, whose first window then had the old scale or the wrong monitor. (2) A slow maximized program kept its size times the old scale (3840x2128 as 6720x3724): the size is now worked out with the monitor's present dpi, and the repair reads the configure in work and needs no maxfollow record. (3) win32u remembers the dpi each visible window was told last and scales from that, so many changes a second no longer double a window.
+Nested KWin and GNOME, right with / without: first window after a scale change 12 of 12 / 0 of 12, after a primary switch 12 of 12 / 0 of 12, slow maximized system-aware program under a panel 8 of 8 / 1 of 11, 20 changes on GNOME 25 of 26 / 17 of 20. user32 win tests 64 and 32 bit as with 278.
+Known and left: 1 of 26 on GNOME (a program that applies the suggested size while it lands on the other monitor); a window already made is not moved when only its monitor's place changed. Not tested: Premiere itself, a graphics card, a real desk. Needs d43 to d45. Kill switches NEUTRON_MONITOR_LIST_CHECK=0, NEUTRON_LIVE_SCALE=0. Files: winewayland.drv/{display.c,waylanddrv.h,window.c}, win32u/{ntuser_private.h,window.c}. Modules: winewayland.so and win32u.so from ONE build, x86_64 and i386.
+
+### `...d51-ownck.mypatch` (2026-12-28) — winewayland: only the thread that owns the desktop window makes the start check of the monitor list (scale-followup) — lab d51 — for 11.10-278
+Repairs d50. Explorer's clipboard thread could ask for the desktop window first, use up the one check and post it; a posted message is answered after the message the starting program waits for. About 2 starts in 100 on a busy computer had the right dpi and the size of the old scale. Now only the owner's thread uses up the check, never posted.
+Nested KWin, overloaded, one program: 161 of 161 right (without 157 of 160); 5 at once 16 of 16, 40 ms apart 20 of 20. Not tested: GNOME, a real desk. Kill switch as before: NEUTRON_MONITOR_LIST_CHECK=0. Needs d50. File: winewayland.drv/display.c. Module: winewayland.so, x86_64 and i386.
+
+### `...d52-kpmax.mypatch` (2026-12-28) — win32u, winewayland: a maximized window placed by its program at the rect suggested for a new scale stays maximized (scale-followup) — lab scale279 — for 11.10-278
+Follow-up of d45. After Effects 2027 answers WM_DPICHANGED by placing its window at the suggested rect, and places a maximized window with SetWindowPlacement(SW_RESTORE): it took its own maximized state away at the first live scale change and was a third of the screen after the way back. Inside a live WM_DPICHANGED of a maximized window, a placement at exactly the suggested rect now leaves it maximized. An open dialog (owned subsurface) is placed again after its owner's change. Not measured on Windows.
+Nested KWin, a small program that answers like After Effects: maximized after 3 of 3 changes (278: 0 of 3). After Effects itself, software rendering: 4 of 4 (278 loses it at the first). Not tested: a graphics card. Kill switch NEUTRON_LIVE_SCALE_KEEPMAX=0. Needs d45, d50. Files: win32u/window.c, winewayland.drv/{wayland_surface,window}.c, waylanddrv.h. Modules: win32u.so and winewayland.so, x86_64 and i386.
+
+### `...d53-systr.mypatch` (2026-12-28) — win32u, winewayland: windows that are not per-monitor-aware follow a change of their monitor's scale (scale-followup) — lab scale279 — for 11.10-278
+Premiere 2027 (system-aware), un-maximized while the scale changes: broken or cropped picture, clicks in floating and web panels beside the mark, cured only by maximizing or a restart (old, also 277). WM_DISPLAYCHANGE updated the windows' raw sizes only when the desktop's rect in pixels changed, so a scale change alone left them one change behind. Now they are updated, with caption, owned windows and place.
+Nested KWin, small program 6 of 6 on either monitor (278: 1 of 4); Premiere, software rendering, both directions, 5 runs: 23 of 23 states right, clicks 6 of 6 in each (278: 2 of 6 after the change). Regression set and user32 win tests as 278. Not tested: a graphics card, a real desk. Kill switch NEUTRON_SCALE_STATE=0. Needs d45, d50, d52. Files: win32u/{dce,defwnd,sysparams,window}.c, win32u_private.h, winewayland.drv/window.c. Modules: win32u.so, winewayland.so, x86_64 and i386.
+
+### `...d54-laypx.mypatch` (2026-12-28) — win32u: windows with per-pixel alpha or a window region keep them when their monitor's scale changes (scale-followup) — lab scale279 — for 11.10-278
+Repairs d53: an UpdateLayeredWindow window of a program that is not per-monitor-aware had its transparent parts opaque black after a live scale change (the new surface got the pixels, not the mark that they carry alpha); the hole of a window region was gray at 175 -> 125 % (a new target never got the shape). Picture, alpha mark and shape now go to the new surface.
+Nested KWin, small program with ten windows (per-pixel alpha, constant alpha, color key, region, plain; owned and un-owned), 64 and 32 bit: 40 of 40 right on the first monitor (278: 32 of 40). d53's rows and user32 win tests as before. Not tested: a graphics card, a real desk, Premiere. Kill switch NEUTRON_SCALE_LAYERED=0. Needs d53. Files: win32u/{dce,window}.c, win32u_private.h. Modules: win32u.so, x86_64 and i386.
+
+### `...d55-group.mypatch` (2026-12-28) — win32u, winewayland: a changed scale is announced as Windows does; a window that cannot follow its monitor stays in sight with its owned windows (scale-followup) — lab scale279 — for 11.10-278
+Repairs d53/d45: (1) WM_DISPLAYCHANGE goes to all top-level windows on a live scale change, not to the desktop window only: Photoshop 2026 un-maximized now scales its bars and sizes itself (278: 1975x1082 px shown as 1129x618 points at 175 %). (2) A small system-aware window near the edge of a second monitor whose new place would count as the first monitor's: frame not moved, true place remembered, all windows of one owner go or none (278: 823 points off after 100 -> 175 -> 100 %). (3) A message for an older scale places no frame. (4) No second WM_DPICHANGED for the same dpis while one is answered (67 -> 2).
+Nested KWin, software: Photoshop 3 round trips each from 100 and 175 %, Premiere 2027 the same, all right; 40 random changes and 60 bursts 0 wrong. Known: the mouse is off in a refused window. Not tested: a graphics card, a real desk. Kill switches NEUTRON_SCALE_DISPLAYCHANGE=0, NEUTRON_SCALE_STATE=0, NEUTRON_DPICHG_NEST=0. Needs d53, d54. Files: win32u/window.c, winewayland.drv/{window.c,waylanddrv.h}. Modules: win32u.so, winewayland.so, x86_64 and i386.
+
+### `...d56-dplim.mypatch` (2026-12-28) — win32u, winewayland: the limit for nested WM_DPICHANGED heals by itself; a window's place after a scale change is judged when it is carried out (scale-followup) — lab scale279 — for 11.10-278
+Repairs d55: (1) the nested limit was a chain of stack entries: lost real changes in a handler with its own message loop, and dangled after longjmp or an exception; now a count per thread (more than 8 move-caused messages of a window less than 100 ms apart are not sent, live changes always are). (2) A system-aware program that sizes its window in WM_DISPLAYCHANGE no longer lands on the other monitor. (3) A busy program that carries out several moves late comes home. (4) A size commit places no frame before the window was told of the new scale.
+Nested KWin, small programs, 40 single and 60 burst changes 0 wrong, also with busy loops; Photoshop one round trip right; regression set right, user32 win tests as 277/278. Stays, worse than 277: a system-aware or unaware program that makes its own window smaller at 175 % on a right-hand monitor ends on the first monitor's coordinates (corner5.py). Not tested: a graphics card, a real desk, GNOME. Kill switches as d55 (NEUTRON_DPICHG_NEST=0, NEUTRON_SCALE_STATE=0). Needs d55. Files: win32u/window.c, winewayland.drv/{window.c,waylanddrv.h}. Modules: win32u.so, winewayland.so, x86_64 and i386.

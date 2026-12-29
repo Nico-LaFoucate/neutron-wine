@@ -1,0 +1,640 @@
+winewayland: GNOME/Mutter window gaps (gnome3 re-measure on 263): popup before parent, unminimize by activation, no late set_modal, owned rect rebuild, app-move read-back, probed work area
+
+Six fixes found on GNOME Shell / Mutter 51.1 (lab team/gnome1 "gnome3"/"gnome4", probe wp3.exe). Each has its own
+kill switch; KDE (kwin-place) paths are gated off where noted.
+
+1. popup-before-parent (CRASH). Hiding / remapping / re-roling / destroying a window while an owned window was mapped
+   as an xdg_popup of it destroyed the parent's xdg_surface first: Mutter "destroyed popup not top most popup"
+   (xdg_wm_base error 2) and disconnected the client (the app is gone). Now the popups of a surface's xdg_surface are
+   destroyed first, deepest first (neutron_detach_popups_of, next to neutron_detach_subsurfaces_of; the parent is
+   recorded in make_popup), and each decides its role again in its own thread (WM_WAYLAND_POPUP_REEVAL ->
+   SWP_FRAMECHANGED outside win_data_mutex): its own toplevel while the parent has no xdg role (Windows keeps an owned
+   window shown while its owner is hidden), a popup of the parent again after the parent's next configure. All
+   compositors (it is the xdg-shell rule; wlroots enforces it too). Kill switch NEUTRON_POPUP_BEFORE_PARENT=0.
+2. unminimize-activate. The application's own SW_RESTORE of its minimized window mapped a NEW toplevel, which Mutter
+   re-centered (the user's place lost). Off KDE, xdg_activation_v1.activate on the same surface first (token from the
+   process's last press serial + seat, the keyboard-focus surface); remap only without a serial or token.
+   Kill switch NEUTRON_UNMINIMIZE_ACTIVATE=0.
+3. late-modal. A non-modal owned dialog got a post-map xdg_dialog set_modal when ANOTHER window disabled its owner;
+   Mutter attaches a modal dialog and moved it 48 px. Off KDE, set_modal goes out only before the first commit
+   (DialogBox disables the owner before showing the dialog). NEUTRON_DIALOG_LATE_MODAL=1 sends it late again.
+4. owned-rebuild. After an application's move of its main window (another monitor or the same one) the read-back moved
+   owned subsurfaces/popups by the owner's delta although they never moved: thrown (805,327) px away in Win32 and on
+   screen. Their Win32 rect is now the owner's rect after the read-back plus the offset their position was placed
+   with (what is on screen). Read-back path only (not KDE). Kill switch NEUTRON_OWNED_REBUILD=0.
+5. app-move-readback. An application's move within its monitor is not shown by Mutter; Win32 kept the app's rect until
+   the next activation. Read back right after it (1/s, 3 per 10 s per window). Not KDE. NEUTRON_APP_MOVE_READBACK=0.
+6. workarea-probed. A monitor with no maximized window got the 32 logical px estimate as a top inset (GNOME's second
+   monitor has no panel). The read-back's popup probe area of the output is reported as that output's measurement
+   (the message a maximized window sends). Work-area-origin model unchanged. NEUTRON_WORKAREA_PROBED=0.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -125,6 +125,8 @@
+     /* NEUTRON surface-pace: the frame callback a deferred window-surface flush waited for is done; the window thread
+      * flushes the surface (posted from the event thread, see wayland_surface.c neutron_pace_done) */
+     WM_WAYLAND_SURFACE_FLUSH,
++    /* NEUTRON popup-before-parent: a popup whose parent lost its xdg role decides its role again (window.c) */
++    WM_WAYLAND_POPUP_REEVAL,
+ };
+ 
+ /* NEUTRON frame-fit: why WM_WAYLAND_FRAME_FIT was posted (wparam) */
+@@ -628,6 +630,12 @@
+     struct xdg_dialog_v1 *neutron_xdg_dialog;
+     BOOL neutron_modal;
+     BOOL neutron_modal_unsent;   /* NEUTRON dialog-proto keep-focus: modal for Win32, not sent (wmfix) */
++    BOOL neutron_unmin_token;   /* NEUTRON unminimize-activate: an activation was asked for this xdg_toplevel */
++    BOOL neutron_unmin_remap;   /* NEUTRON unminimize-activate: the token failed, remap at the next update */
++    DWORD neutron_amr_time; UINT neutron_amr_n;   /* NEUTRON app-move-readback: rate limit */
++    struct xdg_surface *neutron_popup_parent;   /* NEUTRON popup-before-parent: the xdg_surface this xdg_popup is a child of */
++    BOOL neutron_sub_off_valid;   /* NEUTRON owned-rebuild: Win32 offset from the owner when the subsurface/popup was placed */
++    int neutron_sub_off_x, neutron_sub_off_y;
+     int neutron_fixed_w, neutron_fixed_h;
+             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
+             struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
+@@ -921,6 +929,7 @@
+     struct window_surface *neutron_txn_new_surface;
+     HWND ownedsub_logged; /* NEUTRON ownedsub: the owner last logged for this window (one line per new owner) */
+     HWND neutron_op_parent; /* NEUTRON owned-popup-on-tile: the tiled toplevel this window is a non-grabbing xdg_popup of */
++    HWND neutron_pbp_owner;   /* NEUTRON popup-before-parent: this popup's parent lost its role; decide again at its return */
+     HWND xmon_owner;      /* NEUTRON ownedsub same-monitor rule: owner on another monitor, not xdg-parented to */
+     BOOL xmon_frame;      /* NEUTRON owned-frame: xmon_owner was declined because this window is an application frame */
+     BOOL xmon_parent;     /* NEUTRON owned-parent: xmon_owner is nevertheless this toplevel's xdg parent */
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -387,6 +387,18 @@
+     }
+     pthread_mutex_unlock(&neutron_tnm_mutex);
+     if (changed) ERR("neutron-tiled-not-max: output %s (%dx%d logical): popup area %dx%d learned\n", name, lw, lh, aw, ah);
++    /* NEUTRON workarea-probed (gnome4; gnome3 gap 6). Without a maximized window on an output (workarea#3) Win32's work
++     * area there came from the 32 logical px estimate: GNOME's second monitor, which has no panel, got a 32 px inset
++     * in rcWork on every run. Windows: rcWork is the monitor minus the taskbar, exactly. The read-back's popup probe
++     * just measured this output's work area (the area Mutter maximizes into), so it is reported to the desktop process
++     * as that output's measurement (the same message a maximized window sends; the desktop rebuilds the monitor list
++     * only when the value changes). The work area stays at the monitor's corner (workarea-origin, unchanged).
++     * Kill switch NEUTRON_WORKAREA_PROBED=0. */
++    {
++        static int on = -1;
++        if (on < 0) on = neutron_gate("NEUTRON_WORKAREA_PROBED", TRUE);
++        if (on && neutron_tnm_plausible(lw, lh, aw, ah) && aw == lw) wayland_report_output_maximized_h(out_id, ah);
++    }
+     neutron_tnm_reapply(surface, out_id, name, aw, ah, neutron_tnm_plausible(lw, lh, aw, ah) ? ah : 0);
+ }
+ 
+@@ -511,7 +523,7 @@
+         neutron_sb_configure_event(data, surface, width, height, config_state, activated);   /* NEUTRON owned-sendback */
+         /* NEUTRON app-unminimize (window.c): an activated toplevel is on screen, so the compositor un-minimized it
+          * itself (the user restored it) and there is nothing left to undo */
+-        if (activated) surface->neutron_app_minimized = FALSE;
++        if (activated) surface->neutron_app_minimized = surface->neutron_unmin_token = FALSE;
+         surface->pending.width = width;
+         surface->pending.height = height;
+         surface->pending.state = config_state;
+@@ -1958,6 +1970,9 @@
+     /* Already a popup of this owner: just reposition if the geometry changed. */
+     if (surface->xdg_popup && surface->owner_hwnd == owner->hwnd)
+     {
++        surface->neutron_sub_off_x = rect->left - owner->window.rect.left;   /* NEUTRON owned-rebuild */
++        surface->neutron_sub_off_y = rect->top - owner->window.rect.top;
++        surface->neutron_sub_off_valid = TRUE;
+         if (!surface->current.serial) return;
+         wayland_surface_coords_from_window(surface, config.x, config.y,
+                                            &config.x, &config.y);
+@@ -2015,6 +2030,10 @@
+     xdg_popup_add_listener(surface->xdg_popup, &xdg_popup_listener, surface->hwnd);
+ 
+     surface->owner_hwnd = owner->hwnd;
++    surface->neutron_popup_parent = owner->xdg_surface;   /* NEUTRON popup-before-parent */
++    surface->neutron_sub_off_x = rect->left - owner->window.rect.left;   /* NEUTRON owned-rebuild */
++    surface->neutron_sub_off_y = rect->top - owner->window.rect.top;
++    surface->neutron_sub_off_valid = TRUE;
+     neutron_surface_commit(surface);
+     wl_display_flush(process_wayland.wl_display);
+ 
+@@ -2224,6 +2243,7 @@
+ {
+     TRACE("surface=%p\n", surface);
+     neutron_zorder_changed();   /* NEUTRON zgen: the owned-subsurface set may change */
++    surface->neutron_sub_off_valid = FALSE;   /* NEUTRON owned-rebuild: per role */
+ 
+     switch (surface->role)
+     {
+@@ -2244,6 +2264,8 @@
+         }
+ 
+         surface->owner_hwnd = 0;
++        surface->neutron_popup_parent = NULL;   /* NEUTRON popup-before-parent */
++        surface->neutron_sub_off_valid = FALSE;   /* NEUTRON owned-rebuild */
+         break;
+ 
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+@@ -2281,6 +2303,7 @@
+         surface->neutron_xmon_front_checked = FALSE;   /* NEUTRON xmon-front: decided again at the next map */
+         surface->neutron_session_restored = FALSE;     /* NEUTRON follow-output-normal: per xdg_toplevel */
+         surface->neutron_app_minimized = FALSE;        /* NEUTRON app-unminimize: per xdg_toplevel */
++        surface->neutron_unmin_token = surface->neutron_unmin_remap = FALSE;   /* NEUTRON unminimize-activate */
+         surface->neutron_min_sent = FALSE;             /* NEUTRON minimize-once: per xdg_toplevel */
+         surface->neutron_session_fit_width = surface->neutron_session_fit_height = 0;   /* NEUTRON session-fit */
+         surface->neutron_first_output = 0;
+@@ -4102,6 +4125,10 @@
+         wayland_surface_content_origin(toplevel_surface, &origin_x, &origin_y);
+         local_x = surface->window.rect.left - toplevel_surface->window.rect.left - origin_x;
+         local_y = surface->window.rect.top - toplevel_surface->window.rect.top - origin_y;
++        /* NEUTRON owned-rebuild: the Win32 offset from the parent that this position puts on screen */
++        surface->neutron_sub_off_x = surface->window.rect.left - toplevel_surface->window.rect.left;
++        surface->neutron_sub_off_y = surface->window.rect.top - toplevel_surface->window.rect.top;
++        surface->neutron_sub_off_valid = TRUE;
+         /* NEUTRON maxcrop: and this window's own surface-local (0,0) is window `content` when it is cropped
+          * (neutron_owned_crop_rect) */
+         if (content)
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -255,6 +255,71 @@
+ }
+ 
+ /***********************************************************************
++ *           neutron_detach_popups_of
++ *
++ * NEUTRON popup-before-parent (gnome4, 12-18; gnome3 gap 1). xdg-shell: an xdg_popup must be destroyed before its
++ * parent xdg_surface, and of several popups the topmost first. Wine cleared a window's role (hide, the app-unminimize
++ * remap, a role change, the end of a hidden grab, destroy) while an owned window was still mapped as an xdg_popup of
++ * it -- the probe's owned dropdown during SW_HIDE of its owner. Mutter answers "destroyed popup not top most popup"
++ * (xdg_wm_base error 2) and disconnects the client: the application is gone (gnome3 g4 + gn-hs1, n=2; trace gn-hstr:
++ * xdg_toplevel#38 + xdg_surface#37 destroyed while xdg_popup#58, parent #37, was mapped). wlroots enforces the same
++ * rule; KWin let it pass.
++ * Windows: an owned window stays on screen while its owner is hidden (SW_HIDE hides only that window), and an owned
++ * popup is never taken down with its owner's minimize/restore by the application's own ShowWindow.
++ * So before a window's xdg role goes, the popups that are children of its xdg_surface go first, deepest first (a popup
++ * of a popup before its parent), and each is posted a WM_WAYLAND_POPUP_REEVAL: in its own thread, outside win_data_mutex,
++ * a SWP_FRAMECHANGED decides its role again. While the parent has no role it is a toplevel of its own (shown, as
++ * Windows shows it); when the parent is mapped again and configured, the parent's configure posts it once more and it
++ * becomes a popup of the parent again. Imperfect (named): the popup is unmapped and mapped again (one frame), and while
++ * the owner is away the compositor places the popup's toplevel (Win32 keeps its rect until a read-back).
++ * Caller holds win_data_mutex; no user-lock calls. Kill switch NEUTRON_POPUP_BEFORE_PARENT=0 (263 behavior). */
++static LONG neutron_pbp_pending;   /* any popup waits for its parent's return */
++
++static BOOL neutron_popup_before_parent_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_POPUP_BEFORE_PARENT", TRUE);
++    return on;
++}
++
++static void neutron_detach_popups_of(struct wayland_surface *parent, int depth)
++{
++    struct wayland_win_data *d;
++
++    if (!parent || !parent->xdg_surface || depth > 8 || !neutron_popup_before_parent_on()) return;
++    RB_FOR_EACH_ENTRY(d, &win_data_rb, struct wayland_win_data, entry)
++    {
++        struct wayland_surface *s = d->wayland_surface;
++
++        if (!s || s == parent || s->role != WAYLAND_SURFACE_ROLE_POPUP || !s->xdg_popup ||
++            s->neutron_popup_parent != parent->xdg_surface)
++            continue;
++        neutron_detach_popups_of(s, depth + 1);   /* deepest first */
++        ERR("neutron-popup-before-parent: hwnd=%p xdg_popup of hwnd=%p goes before its parent's role; decided again "
++            "in its own thread\n", d->hwnd, parent->hwnd);
++        wayland_surface_clear_role(s);
++        d->neutron_pbp_owner = parent->hwnd;
++        InterlockedIncrement(&neutron_pbp_pending);
++        NtUserPostMessage(d->hwnd, WM_WAYLAND_POPUP_REEVAL, 0, 0);
++    }
++}
++
++/* window thread, win_data NOT locked: hwnd's toplevel was configured; popups that waited for it decide again */
++static void neutron_pbp_owner_back(HWND hwnd)
++{
++    struct wayland_win_data *d;
++    HWND list[32];
++    UINT n = 0, i;
++
++    if (!InterlockedCompareExchange(&neutron_pbp_pending, 0, 0)) return;
++    pthread_mutex_lock(&win_data_mutex);
++    RB_FOR_EACH_ENTRY(d, &win_data_rb, struct wayland_win_data, entry)
++        if (d->neutron_pbp_owner == hwnd && n < ARRAY_SIZE(list)) list[n++] = d->hwnd;
++    pthread_mutex_unlock(&win_data_mutex);
++    for (i = 0; i < n; i++) NtUserPostMessage(list[i], WM_WAYLAND_POPUP_REEVAL, 0, 0);
++}
++
++/***********************************************************************
+  *           wayland_win_data_create
+  *
+  * Create a data window structure for an existing window.
+@@ -308,6 +373,7 @@
+     rb_remove(&win_data_rb, &data->entry);
+ 
+     if (data->wayland_surface) neutron_detach_subsurfaces_of(data->wayland_surface->wl_surface, data->hwnd);
++    if (data->wayland_surface) neutron_detach_popups_of(data->wayland_surface, 0);   /* NEUTRON popup-before-parent */
+ 
+     pthread_mutex_unlock(&win_data_mutex);
+ 
+@@ -1156,6 +1222,7 @@
+     if (data->wayland_surface && data->wayland_surface->hidden_hold)
+     {
+         ERR("neutron-hiddengrab: hwnd=%p grab over at %s; the hidden window's surface goes now\n", hwnd, where);
++        neutron_detach_popups_of(data->wayland_surface, 0);   /* NEUTRON popup-before-parent */
+         wayland_surface_clear_role(data->wayland_surface);
+     }
+     wayland_win_data_release(data);
+@@ -1246,6 +1313,88 @@
+     return on;
+ }
+ 
++/* NEUTRON unminimize-activate (gnome4; gnome3 gap 2). The app-unminimize remap below maps a NEW xdg_toplevel, and a
++ * compositor without a placement protocol places every new toplevel itself: Mutter re-centered the probe's main window
++ * after its own SW_RESTORE (gnome3 g3 + gs-1, n=2), the user's place was lost. Windows: SW_RESTORE brings the window
++ * back where it was. xdg_activation_v1.activate on the existing surface un-minimizes it on Mutter (an activated window
++ * is shown), with a token minted from this process's last input (serial + seat, the surface that has the keyboard
++ * focus), as for a program the application starts. So off KDE (kwin-place places a remapped toplevel itself) the
++ * activation goes first; the remap stays for a process with no input yet (no serial: no token the compositor would
++ * honor) and when the compositor gives no token. Kill switch NEUTRON_UNMINIMIZE_ACTIVATE=0 (263: remap). */
++static BOOL neutron_unmin_activate_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_UNMINIMIZE_ACTIVATE", TRUE);
++    return on;
++}
++
++static void neutron_unmin_token_done(void *ctx, struct xdg_activation_token_v1 *token, const char *str)
++{
++    HWND hwnd = ctx;
++    struct wayland_win_data *wd;
++    BOOL sent = FALSE, remap = FALSE;
++
++    if ((wd = wayland_win_data_get(hwnd)))
++    {
++        struct wayland_surface *s = wd->wayland_surface;
++        if (s && s->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && s->xdg_toplevel && s->neutron_unmin_token)
++        {
++            if (str && str[0])
++            {
++                xdg_activation_v1_activate(process_wayland.xdg_activation_v1, str, s->wl_surface);
++                sent = TRUE;
++            }
++            else s->neutron_unmin_remap = remap = TRUE;
++        }
++        wayland_win_data_release(wd);
++    }
++    xdg_activation_token_v1_destroy(token);
++    wl_display_flush(process_wayland.wl_display);
++    ERR("neutron-unminimize: hwnd=%p %s\n", hwnd, sent ? "activation sent on the same toplevel (keeps its place)" :
++        remap ? "no token: mapped again instead" : "gone or restored meanwhile: nothing done");
++    if (remap) NtUserPostMessage(hwnd, WM_WAYLAND_POPUP_REEVAL, 0, 0);
++}
++
++static const struct xdg_activation_token_v1_listener neutron_unmin_token_listener = { neutron_unmin_token_done };
++
++/* win_data locked: ask for an activation of this minimized toplevel; FALSE: no token possible, remap */
++static BOOL neutron_unmin_activate(struct wayland_win_data *data, struct wayland_surface *surface)
++{
++    struct xdg_activation_token_v1 *token;
++    struct wayland_win_data *fd;
++    struct wl_seat *seat;
++    uint32_t serial;
++    HWND focus;
++
++    if (!neutron_unmin_activate_on() || neutron_kwin_place_on() || !process_wayland.xdg_activation_v1 ||
++        surface->neutron_unmin_remap)
++        return FALSE;
++    if (surface->neutron_unmin_token) return TRUE;   /* asked already, waiting for the compositor */
++    if (!(serial = InterlockedCompareExchange(&process_wayland.press_serial, 0, 0)))
++    {
++        ERR("neutron-unminimize: hwnd=%p no input serial in this process yet: no token\n", data->hwnd);
++        return FALSE;
++    }
++    pthread_mutex_lock(&process_wayland.seat.mutex);
++    seat = process_wayland.seat.wl_seat;
++    pthread_mutex_unlock(&process_wayland.seat.mutex);
++    if (!seat) return FALSE;
++    pthread_mutex_lock(&process_wayland.keyboard.mutex);
++    focus = process_wayland.keyboard.focused_hwnd;
++    pthread_mutex_unlock(&process_wayland.keyboard.mutex);
++    if (!(token = xdg_activation_v1_get_activation_token(process_wayland.xdg_activation_v1))) return FALSE;
++    xdg_activation_token_v1_add_listener(token, &neutron_unmin_token_listener, data->hwnd);
++    fd = focus && focus != data->hwnd ? wayland_win_data_get_nolock(focus) : NULL;
++    xdg_activation_token_v1_set_surface(token, fd && fd->wayland_surface ? fd->wayland_surface->wl_surface : surface->wl_surface);
++    xdg_activation_token_v1_set_serial(token, serial, seat);
++    xdg_activation_token_v1_commit(token);
++    wl_display_flush(process_wayland.wl_display);
++    surface->neutron_unmin_token = TRUE;
++    ERR("neutron-unminimize: hwnd=%p the application restored it from minimized: activation token asked (serial %u, "
++        "focus %p) instead of a new toplevel\n", data->hwnd, serial, focus);
++    return TRUE;
++}
++
+ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data,
+                                                     struct wayland_surface *toplevel_surface,
+                                                     struct wayland_surface *owner_surface,
+@@ -1314,6 +1463,7 @@
+     {
+         if (client) wayland_client_surface_attach(client, NULL);
+         neutron_detach_subsurfaces_of(surface->wl_surface, data->hwnd);
++        neutron_detach_popups_of(surface, 0);   /* NEUTRON popup-before-parent */
+         wayland_surface_destroy(data->wayland_surface);
+         data->wayland_surface = NULL;
+     }
+@@ -1321,7 +1471,11 @@
+     if (!(surface = data->wayland_surface) && !(surface = wayland_surface_create(data->hwnd))) return FALSE;
+ 
+     /* NEUTRON hidden-grab: shown again during the grab -- reset first, then show it the usual way */
+-    if (surface->hidden_hold && role != WAYLAND_SURFACE_ROLE_NONE) wayland_surface_clear_role(surface);
++    if (surface->hidden_hold && role != WAYLAND_SURFACE_ROLE_NONE)
++    {
++        neutron_detach_popups_of(surface, 0);   /* NEUTRON popup-before-parent */
++        wayland_surface_clear_role(surface);
++    }
+ 
+     wayland_surface_update_input_region(surface, exstyle);
+ 
+@@ -1361,10 +1515,11 @@
+      * Kill switch NEUTRON_APP_UNMINIMIZE=0. */
+     if (role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
+         surface->xdg_toplevel && surface->neutron_app_minimized && !(style & WS_MINIMIZE) &&
+-        neutron_app_unminimize_on())
++        neutron_app_unminimize_on() && !neutron_unmin_activate(data, surface))   /* NEUTRON unminimize-activate */
+     {
+         ERR("neutron-unminimize: hwnd=%p the application restored it from minimized (style %08x): mapping a new "
+             "toplevel, the compositor has no request to un-minimize the old one\n", data->hwnd, (unsigned)style);
++        neutron_detach_popups_of(surface, 0);   /* NEUTRON popup-before-parent */
+         wayland_surface_clear_role(surface);
+     }
+ 
+@@ -1376,6 +1531,7 @@
+     case WAYLAND_SURFACE_ROLE_NONE:
+         /* NEUTRON hidden-grab: still mapped (transparent) while the pressed button's grab is on it */
+         if (neutron_hidden_hold_wanted(data, surface) && wayland_surface_hidden_hold(surface)) break;
++        neutron_detach_popups_of(surface, 0);   /* NEUTRON popup-before-parent */
+         wayland_surface_clear_role(surface);
+         break;
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+@@ -1574,6 +1730,14 @@
+     return neutron_outputs_fit(ids, n, w, h);
+ }
+ 
++/* NEUTRON late-modal: see neutron_dialog_hints_ex */
++static BOOL neutron_dialog_late_modal_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NEUTRON_DIALOG_LATE_MODAL"); on = (e && e[0] == '1') ? 1 : 0; }
++    return on;
++}
++
+ /* win_data locked: the dialog facts of this toplevel, sent when they change (first: before its first commit).
+  * owner_disabled: -1 read the owner's style, else the owner's new WS_DISABLED (WAYLAND_SetWindowStyle) */
+ static void neutron_dialog_hints_ex(struct wayland_surface *surface, BOOL first, int owner_disabled)
+@@ -1588,6 +1752,21 @@
+         modal = owner_disabled >= 0 ? owner_disabled : !!(NtUserGetWindowLongW(owner, GWL_STYLE) & WS_DISABLED);
+     if (modal != surface->neutron_modal)
+     {
++        /* NEUTRON late-modal (gnome4; gnome3 gap 3): on a compositor without kwin-place (Mutter) xdg_dialog set_modal
++         * ATTACHES the dialog to its parent: Mutter moves it onto the parent's center (the probe's non-modal owned
++         * dialog jumped 48 px down when ANOTHER window disabled the owner, n=2), and keep-focus above only covered a
++         * dialog that has the focus. Windows: a window's place never changes because its owner was disabled;
++         * DialogBox disables the owner BEFORE it shows the dialog, so a modal dialog's state is known before its first
++         * commit and still goes out there. A later owner disable is kept for Win32 and not sent (unset likewise).
++         * KDE (kwin-place) unchanged. Kill switch NEUTRON_DIALOG_LATE_MODAL=1 (send it late again, 263). */
++        if (modal && !first && !neutron_kwin_place_on() && !neutron_dialog_late_modal_on())
++        {
++            surface->neutron_modal = modal;
++            surface->neutron_modal_unsent = TRUE;
++            ERR("neutron-dialog-proto: hwnd=%p owner %p disabled after the map: modal state not sent (Mutter would "
++                "attach and move it; neutron-late-modal)\n", hwnd, owner);
++            goto size;
++        }
+         if (modal && !first && neutron_dialog_has_focus(surface))   /* keep-focus (wmfix) */
+         {
+             surface->neutron_modal = modal;
+@@ -2404,6 +2583,7 @@
+     int owner_chain_len;
+     struct wl_subsurface *old_subsurface = NULL;
+     struct wayland_surface *toplevel_surface = NULL, *owner_surface = NULL;
++    BOOL pbp_wait = FALSE;   /* NEUTRON popup-before-parent */
+     struct wayland_client_surface *client;
+     struct wayland_win_data *data, *toplevel_data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+@@ -2678,6 +2858,45 @@
+         toplevel_surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
+     }
+ 
++    /* NEUTRON popup-before-parent: a popup taken down before its parent's role (neutron_detach_popups_of) is its own
++     * toplevel while that parent has no xdg role, waits while the parent is mapped but not configured yet, and is
++     * decided as always once the parent is back */
++    if (data->neutron_pbp_owner)
++    {
++        struct wayland_win_data *pd = wayland_win_data_get_nolock(data->neutron_pbp_owner);
++        struct wayland_surface *ps = pd ? pd->wayland_surface : NULL;
++
++        if (!neutron_popup_before_parent_on() || !(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE))
++            data->neutron_pbp_owner = 0;
++        else if (!ps || !ps->xdg_surface || (ps->role != WAYLAND_SURFACE_ROLE_TOPLEVEL && ps->role != WAYLAND_SURFACE_ROLE_POPUP))
++        {
++            if (!data->wayland_surface || data->wayland_surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL)
++                ERR("neutron-popup-before-parent: hwnd=%p its parent %p has no xdg role: shown as a toplevel of its own\n",
++                    hwnd, data->neutron_pbp_owner);
++            owner_surface = NULL;
++            owner_data = NULL;
++            toplevel_surface = NULL;
++            toplevel_data = NULL;
++        }
++        else if (!ps->current.serial)
++        {
++            if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
++            {
++                owner_surface = NULL;
++                owner_data = NULL;
++                toplevel_surface = NULL;
++                toplevel_data = NULL;
++            }
++            else pbp_wait = TRUE;
++        }
++        else
++        {
++            ERR("neutron-popup-before-parent: hwnd=%p its parent %p is back: role decided as always (%s)\n", hwnd,
++                data->neutron_pbp_owner, owner_surface ? "popup" : toplevel_surface ? "subsurface" : "toplevel");
++            data->neutron_pbp_owner = 0;
++        }
++    }
++
+     {   /* NEUTRON popup-trace (env NEUTRON_POPUP_TRACE=1): for popup/tool-window candidates,
+          * dump the finalized role decision so we can see why LrC's mask tool flyouts become
+          * floating xdg_toplevels (which Wayland can't position → "far from click"/teleport)
+@@ -2724,10 +2943,12 @@
+ 
+         if (data->wayland_surface)
+         {
++            neutron_detach_popups_of(data->wayland_surface, 0);   /* NEUTRON popup-before-parent */
+             wayland_surface_destroy(data->wayland_surface);
+             data->wayland_surface = NULL;
+         }
+     }
++    else if (pbp_wait) TRACE("hwnd=%p waits for its parent's configure\n", hwnd);   /* NEUTRON popup-before-parent */
+     else if ((op_creates = neutron_popup_creates),   /* NEUTRON owned-popup-on-tile */
+              (neutron_op_noslide_hwnd = op_popup ? hwnd : NULL),
+              wayland_win_data_create_wayland_surface(data, toplevel_surface, owner_surface,
+@@ -4124,6 +4345,7 @@
+     neutron_ack_now(hwnd);   /* NEUTRON configure-ack-now */
+     if (rb_act) neutron_tp_activated(hwnd);   /* NEUTRON topmost-parent */
+     if (rb_act_new && neutron_place_readback_on()) NtUserPostMessage(hwnd, WM_WAYLAND_KWIN_READBACK, 2, 0);
++    neutron_pbp_owner_back(hwnd);   /* NEUTRON popup-before-parent */
+ }
+ 
+ /* NEUTRON (Neutron#20): kill switch NEUTRON_FOLLOW_OUTPUT=0. */
+@@ -5493,6 +5715,7 @@
+         if ((s = d->wayland_surface) && s->role == WAYLAND_SURFACE_ROLE_POPUP && s->xdg_popup && s->owner_hwnd == parent &&
+             (od = wayland_win_data_get_nolock(parent)) && od->wayland_surface && od->wayland_surface->xdg_surface)
+         {
++            neutron_detach_popups_of(s, 0);   /* NEUTRON popup-before-parent */
+             wayland_surface_clear_role(s);
+             neutron_op_noslide_hwnd = above[i];
+             if (wayland_win_data_create_wayland_surface(d, NULL, od->wayland_surface, &needs_expose))
+@@ -5520,6 +5743,7 @@
+     if ((surface = data->wayland_surface) && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->xdg_toplevel &&
+         NtUserIsWindowVisible(hwnd))
+     {
++        neutron_detach_popups_of(surface, 0);   /* NEUTRON popup-before-parent */
+         wayland_surface_clear_role(surface);
+         if (wayland_win_data_create_wayland_surface(data, NULL, NULL, &needs_expose))
+         {
+@@ -6331,12 +6555,40 @@
+     return on && !neutron_kwin_place_on() && !neutron_frame_fit_usable();
+ }
+ 
++/* NEUTRON owned-rebuild (gnome4; gnome3 gap 4). Owned windows drawn as subsurfaces/popups of the owner were moved by
++ * the owner's read-back delta. That delta is right only when the owner's Win32 rect was where their offset was placed
++ * against. After an application's SetWindowPos of the owner (to monitor 2, or within its monitor) the owner's Win32
++ * rect went to the application's place, the output follow moved it again, and the read-back delta then threw the
++ * owned panel and dropdown (805,327) device px away from where they are drawn (gnome3 g1/g2, n=2). Windows: an owned
++ * window keeps its place when its owner moves. On screen each one sits at the offset its subsurface/popup position
++ * was placed with, from the owner's real place, so its Win32 rect is rebuilt from exactly that: the owner's Win32
++ * rect after the read-back plus the committed offset. Kill switch NEUTRON_OWNED_REBUILD=0 (263: add the delta). */
++static BOOL neutron_owned_rebuild_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_OWNED_REBUILD", TRUE);
++    return on;
++}
++
+ /* windows drawn as subsurfaces or popups of hwnd's surface follow it in Win32 too (depth-limited) */
+ static void neutron_rb_move_owned(HWND hwnd, int dx, int dy, int depth)
+ {
+     HWND child;
++    RECT owner_rect = {0};
++    BOOL rebuild = neutron_owned_rebuild_on();
+ 
+-    if (depth > 4 || (!dx && !dy)) return;
++    if (depth > 4 || (!rebuild && !dx && !dy)) return;
++    if (rebuild)
++    {
++        struct wayland_win_data *od = wayland_win_data_get(hwnd);
++        if (od)
++        {
++            owner_rect = od->rects.window;
++            wayland_win_data_release(od);
++        }
++        if (IsRectEmpty(&owner_rect)) rebuild = FALSE;
++        if (!rebuild && !dx && !dy) return;
++    }
+     for (child = NtUserGetWindowRelative(NtUserGetDesktopWindow(), GW_CHILD); child;
+          child = NtUserGetWindowRelative(child, GW_HWNDNEXT))
+     {
+@@ -6346,17 +6598,37 @@
+ 
+         if (NtUserGetWindowRelative(child, GW_OWNER) != hwnd) continue;
+         if (!(NtUserGetWindowLongW(child, GWL_STYLE) & WS_VISIBLE)) continue;
++        BOOL off_valid = FALSE;
++        int off_x = 0, off_y = 0, cdx, cdy;
++
+         if ((data = wayland_win_data_get(child)))
+         {
+             glued = data->wayland_surface && (data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE ||
+                                               data->wayland_surface->role == WAYLAND_SURFACE_ROLE_POPUP);
++            if (glued && data->wayland_surface->neutron_sub_off_valid)
++            {
++                off_valid = TRUE;
++                off_x = data->wayland_surface->neutron_sub_off_x;
++                off_y = data->wayland_surface->neutron_sub_off_y;
++            }
+             rc = data->rects.window;
+             wayland_win_data_release(data);
+         }
+         if (!glued || IsRectEmpty(&rc)) continue;
+-        OffsetRect(&rc, dx, dy);
++        if (rebuild && off_valid)   /* NEUTRON owned-rebuild */
++        {
++            cdx = owner_rect.left + off_x - rc.left;
++            cdy = owner_rect.top + off_y - rc.top;
++            if (cdx || cdy)
++                ERR("neutron-owned-rebuild: hwnd=%p owned by %p: Win32 %d,%d -> %d,%d (owner %d,%d + its placed offset "
++                    "%d,%d; the owner's delta was %d,%d)\n", child, hwnd, (int)rc.left, (int)rc.top,
++                    (int)rc.left + cdx, (int)rc.top + cdy, (int)owner_rect.left, (int)owner_rect.top, off_x, off_y, dx, dy);
++        }
++        else cdx = dx, cdy = dy;
++        if (!cdx && !cdy) continue;
++        OffsetRect(&rc, cdx, cdy);
+         neutron_driver_setpos(child, rc, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+-        neutron_rb_move_owned(child, dx, dy, depth + 1);
++        neutron_rb_move_owned(child, cdx, cdy, depth + 1);
+     }
+ }
+ 
+@@ -6901,7 +7173,36 @@
+     from = NtUserMonitorFromRect(&old, MONITOR_DEFAULTTONEAREST);
+     to = NtUserMonitorFromRect(new_window, MONITOR_DEFAULTTONEAREST);
+     NtUserSetThreadDpiAwarenessContext(context);
+-    if (from == to) return;
++    if (from == to)
++    {
++        /* NEUTRON app-move-readback (gnome4; gnome3 gap 5). A compositor without a placement protocol does not show
++         * an application's move of a mapped toplevel, and Win32 kept the application's rect until the next
++         * activation/size/output event (gnome3 g1 "back", gs-1 move1: n=2), so every screen coordinate of the window
++         * was off by the move. Windows: GetWindowRect is where the window is. Read the real place back right after
++         * the move, at most once a second and 3 times in 10 s per window (as the app-move fallback), so an application
++         * that answers WM_MOVE with another move is left where it put it. Only where the read-back runs (not KDE:
++         * kwin-place shows the move). Kill switch NEUTRON_APP_MOVE_READBACK=0. */
++        static int on = -1;
++        DWORD now = NtGetTickCount();
++        BOOL post = FALSE;
++        if (on < 0) on = neutron_gate("NEUTRON_APP_MOVE_READBACK", TRUE);
++        if (!on || !neutron_place_readback_on() || !(data = wayland_win_data_get(hwnd))) return;
++        if (data->wayland_surface)
++        {
++            struct wayland_surface *s = data->wayland_surface;
++            if (!s->neutron_amr_time || now - s->neutron_amr_time >= 10000) s->neutron_amr_n = 0;
++            if (!s->neutron_amr_time || now - s->neutron_amr_time >= 1000)
++            {
++                if (++s->neutron_amr_n <= 3) post = TRUE;
++                s->neutron_amr_time = now;
++            }
++        }
++        wayland_win_data_release(data);
++        if (post) NtUserPostMessage(hwnd, WM_WAYLAND_KWIN_READBACK, 6, 0);
++        else ERR("neutron-app-move-readback: hwnd=%p moved by the application again within 1 s / 3 in 10 s: Win32 "
++                 "keeps its rect until the next read-back\n", hwnd);
++        return;
++    }
+     ERR("neutron-app-move: hwnd=%p the application moved it to another monitor: %s -> %s\n", hwnd,
+         wine_dbgstr_rect(&old), wine_dbgstr_rect(new_window));
+     if ((data = wayland_win_data_get(hwnd)))   /* NEUTRON follow-first: this application places its windows itself */
+@@ -7079,7 +7380,8 @@
+         {
+             neutron_rb_readback(hwnd, wp == 2 ? "activated" : wp == 3 ? "shown on an output" :
+                                 wp == 4 ? "first pointer motion after a configure" :
+-                                "after the user's move or resize", wp >= 2 && wp != 4);
++                                wp == 6 ? "after the application's move within its monitor" :   /* app-move-readback */
++                                "after the user's move or resize", wp >= 2 && wp != 4 && wp != 6);
+             return 0;
+         }
+         neutron_kp_readback(hwnd, wp ? "after the resize" : "after the user's move");   /* wp: kwin-place-resize */
+@@ -7087,6 +7389,11 @@
+     case WM_WAYLAND_KEEP_ABOVE:
+         neutron_ka_apply(hwnd);   /* NEUTRON topmost-keepabove */
+         return 0;
++    case WM_WAYLAND_POPUP_REEVAL:   /* NEUTRON popup-before-parent: decide the role again, outside win_data_mutex */
++        if (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE)
++            NtUserSetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
++                               SWP_NOACTIVATE | SWP_FRAMECHANGED);
++        return 0;
+     case WM_WAYLAND_SURFACE_FLUSH:
+     {
+         /* NEUTRON surface-pace: publish the flush deferred to this frame; if nothing was committed (no damage left,

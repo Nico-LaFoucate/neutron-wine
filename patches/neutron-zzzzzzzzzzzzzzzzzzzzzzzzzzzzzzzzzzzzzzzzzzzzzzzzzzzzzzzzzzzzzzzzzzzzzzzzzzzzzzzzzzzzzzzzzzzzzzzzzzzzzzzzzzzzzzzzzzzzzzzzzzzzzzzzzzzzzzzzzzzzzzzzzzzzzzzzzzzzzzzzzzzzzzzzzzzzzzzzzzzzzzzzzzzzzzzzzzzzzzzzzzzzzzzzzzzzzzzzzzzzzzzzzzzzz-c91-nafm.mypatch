@@ -1,0 +1,689 @@
+explorer, shell32: show files and folders in the desktop's own file manager (native-file-manager)
+
+Request: "I'd prefer the file folder to be opened in current desktop manager's own Files app (Gnome Files, KDE etc)".
+
+Every way to ask for a folder window ends in explorer.exe, so the decision is made there, before it opens a window:
+ 1. org.freedesktop.FileManager1 on the session bus: ShowItems with the files, ShowFolders for a folder or when the file
+    is missing. Called with gdbus, dbus-send or busctl, whichever the system has; no new package. The activation token
+    explorer.exe was started with is passed on, so that the compositor lets the window come to the front.
+ 2. If that answers with an error or is not there: xdg-open for the folder, but only when the default program for folders
+    is a file manager (its .desktop file has the category FileManager and no Terminal=true). An editor, a terminal
+    program or a player that registered itself for folders is not started.
+ 3. Otherwise explorer's own window, now with the files selected (/select only opened the folder before). Also when the
+    file manager gives no answer in 10 seconds: it may still open its window, a second program would only add to that.
+SHOpenFolderAndSelectItems() hands its files to explorer.exe (/neutron-select) and returns when that is done, after a
+second at most, as before.
+
+The Unix programs are started through env, without the variables of the Windows program (WINE*, NEUTRON_*, LD_*, GST_*,
+VK_* ...): gdbus and xdg-open would load the runtime's own libraries. No name of a file reaches a shell as text.
+
+Left alone: /desktop, /root, no path, virtual folders and paths without a Unix path, the Start Menu folders (their .lnk
+files mean nothing to a Linux file manager), and ShellExecuteEx() with SEE_MASK_NOCLOSEPROCESS on a folder
+(/neutron-own), whose caller may wait for the window. A folder window of explorer that is already open for the folder is
+used as before.
+
+A command line with a path longer than MAX_PATH overran a buffer of explorer; such a path is left out now.
+
+A symbolic link to a folder is shown as its target (wine_get_unix_file_name() resolves it); a link to a file is shown in
+the folder it is in.
+
+Kill switch NEUTRON_NATIVE_FILE_MANAGER=0: explorer's own window, as before.
+
+--- a/dlls/shell32/shlexec.c
++++ b/dlls/shell32/shlexec.c
+@@ -1954,7 +1954,7 @@
+     else if (PathIsDirectoryW(lpFile))
+     {
+         WCHAR wExec[MAX_PATH];
+-        WCHAR * lpQuotedFile = malloc( sizeof(WCHAR) * (lstrlenW(lpFile) + 3) );
++        WCHAR * lpQuotedFile = malloc( sizeof(WCHAR) * (lstrlenW(lpFile) + 3 + ARRAY_SIZE(L"/neutron-own ")) );
+ 
+         if (lpQuotedFile)
+         {
+@@ -1963,7 +1963,9 @@
+                                            NULL, &env, NULL, NULL );
+             if (retval > 32)
+             {
+-                lstrcpyW(lpQuotedFile, L"\"");
++                /* NEUTRON native-file-manager: a caller that asks for the process handle can wait for the
++                 * folder window to be closed, so it gets a window of our own explorer */
++                lstrcpyW(lpQuotedFile, (sei_tmp.fMask & SEE_MASK_NOCLOSEPROCESS) ? L"/neutron-own \"" : L"\"");
+                 lstrcatW(lpQuotedFile, lpFile);
+                 lstrcatW(lpQuotedFile, L"\"");
+                 retval = SHELL_quote_and_execute( wExec, lpQuotedFile,
+--- a/dlls/shell32/shlfolder.c
++++ b/dlls/shell32/shlfolder.c
+@@ -625,6 +625,52 @@
+     return E_NOTIMPL;
+ }
+ 
++/* NEUTRON native-file-manager: hand the files to explorer.exe, which shows them in the file manager of the
++ * desktop, or in a window of its own with the files selected if that does not work (programs/explorer).
++ * Returns as soon as it is done, and after a second at most, the time that waiting for a new folder window
++ * takes. FALSE: not a folder with a path, NEUTRON_NATIVE_FILE_MANAGER=0, or explorer.exe did not start. */
++static BOOL neutron_show_in_file_manager(const ITEMIDLIST *parent, UINT count, PCUITEMID_CHILD_ARRAY items)
++{
++    static const WCHAR option[] = L"/neutron-select,";
++    WCHAR value[4], path[MAX_PATH], *params, *dst;
++    SHELLEXECUTEINFOW sei = {0};
++    DWORD code = 0;
++    UINT i;
++
++    if (GetEnvironmentVariableW(L"NEUTRON_NATIVE_FILE_MANAGER", value, ARRAY_SIZE(value)) == 1 && value[0] == '0')
++        return FALSE;
++    if (!SHGetPathFromIDListW(parent, path) || !path[0] || !PathIsDirectoryW(path)) return FALSE;
++
++    /* a command line holds 32767 characters */
++    if (!(params = malloc(32000 * sizeof(WCHAR)))) return FALSE;
++    lstrcpyW(params, option);
++    dst = params + ARRAY_SIZE(option) - 1;
++    for (i = 0; i < count; i++)
++    {
++        const ITEMIDLIST *child = ILFindChild(parent, items[i]);
++        ITEMIDLIST *pidl = ILCombine(parent, child ? child : items[i]);
++
++        if (pidl && SHGetPathFromIDListW(pidl, path) && path[0] && dst + lstrlenW(path) + 4 < params + 32000)
++            dst += swprintf(dst, params + 32000 - dst, L"\"%s\" ", path);
++        ILFree(pidl);
++    }
++
++    sei.cbSize = sizeof(sei);
++    sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
++    sei.lpFile = L"explorer.exe";
++    sei.lpParameters = params;
++    sei.nShow = SW_NORMAL;
++    if (dst == params + ARRAY_SIZE(option) - 1 || !ShellExecuteExW(&sei) || !sei.hProcess)
++    {
++        free(params);
++        return FALSE;
++    }
++    free(params);
++    if (!WaitForSingleObject(sei.hProcess, 1000)) GetExitCodeProcess(sei.hProcess, &code);
++    CloseHandle(sei.hProcess);
++    return !code;
++}
++
+ /***********************************************************************
+  *  SHOpenFolderAndSelectItems
+  *
+@@ -688,6 +734,11 @@
+     V_ARRAY(&var_parent) = SafeArrayCreateVector(VT_UI1, 0, size);
+     memcpy(V_ARRAY(&var_parent)->pvData, pidl_parent, size);
+     hr = IShellWindows_FindWindowSW(sw, &var_parent, &var_empty, SWC_EXPLORER, &hwnd, 0, &dispatch);
++    if (hr != S_OK && neutron_show_in_file_manager(pidl_parent, cidl, apidl))
++    {
++        hr = S_OK;
++        goto done;
++    }
+     if (hr != S_OK)
+     {
+         sei.cbSize = sizeof(sei);
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -26,6 +26,8 @@
+ #include "explorer_private.h"
+ #include "resource.h"
+ 
++#include <ntstatus.h>
++#define WIN32_NO_STATUS
+ #include <initguid.h>
+ #include <windows.h>
+ #include <shellapi.h>
+@@ -34,6 +36,7 @@
+ #include <shlwapi.h>
+ #include <commoncontrols.h>
+ #include <commctrl.h>
++#include <winternl.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+ 
+@@ -56,6 +59,9 @@
+     BOOL    explorer_mode;
+     WCHAR   root[MAX_PATH];
+     WCHAR   selection[MAX_PATH];
++    BOOL    own_window;     /* NEUTRON native-file-manager: the caller needs a window of this process */
++    WCHAR **select;         /* files to select, full paths */
++    unsigned int select_count;
+ } parameters_struct;
+ 
+ typedef struct
+@@ -364,6 +370,435 @@
+     return folder;
+ }
+ 
++/* NEUTRON native-file-manager: "show this file in its folder" and "open this folder" belong to the file
++ * manager of the desktop, the one the user knows and where the files open in the user's own programs.
++ * Every way to ask for a folder window ends in this program (SHOpenFolderAndSelectItems, ShellExecute
++ * on a folder, explorer.exe with a path or /select), so ask here: the file manager interface that
++ * the desktops share (org.freedesktop.FileManager1 on the session bus), then xdg-open for the folder if
++ * its default program is a file manager, and a window of our own if neither works, if there is no Unix
++ * path to show, or for the Start Menu folders, whose shortcuts only open in Windows programs.
++ * NEUTRON_NATIVE_FILE_MANAGER=0 always opens our own window. */
++
++#define FM_NAME "org.freedesktop.FileManager1"
++#define FM_PATH "/org/freedesktop/FileManager1"
++
++static BOOL native_file_manager_enabled(void)
++{
++    WCHAR value[4];
++    return !(GetEnvironmentVariableW(L"NEUTRON_NATIVE_FILE_MANAGER", value, ARRAY_SIZE(value)) == 1 && value[0] == '0');
++}
++
++struct unix_command
++{
++    LONG   ref;
++    char **argv;
++    NTSTATUS status;
++};
++
++static void release_unix_command(struct unix_command *cmd)
++{
++    unsigned int i;
++
++    if (InterlockedDecrement(&cmd->ref)) return;
++    for (i = 0; cmd->argv[i]; i++) free(cmd->argv[i]);
++    free(cmd->argv);
++    free(cmd);
++}
++
++static DWORD WINAPI unix_command_thread(void *arg)
++{
++    struct unix_command *cmd = arg;
++
++    cmd->status = __wine_unix_spawnvp(cmd->argv, TRUE);
++    release_unix_command(cmd);
++    return 0;
++}
++
++struct arguments
++{
++    char **argv;
++    unsigned int count, size;
++};
++
++static void add_argument(struct arguments *args, const char *str)
++{
++    if (args->count + 1 >= args->size)
++    {
++        args->size = max(32, args->size * 2);
++        args->argv = realloc(args->argv, args->size * sizeof(*args->argv));
++    }
++    args->argv[args->count++] = strdup(str);
++    args->argv[args->count] = NULL;
++}
++
++/* Runs a Unix program. Returns its exit code, an error status if it could not be started, or
++ * STATUS_PENDING if it still runs after the timeout. Takes over the arguments. */
++static NTSTATUS run_unix_command(struct arguments *args, DWORD timeout)
++{
++    struct unix_command *cmd = malloc(sizeof(*cmd));
++    NTSTATUS status = STATUS_PENDING;
++    HANDLE thread;
++
++    cmd->ref = 2;
++    cmd->argv = args->argv;
++    cmd->status = STATUS_PENDING;
++    if ((thread = CreateThread(NULL, 0, unix_command_thread, cmd, 0, NULL)))
++    {
++        if (!WaitForSingleObject(thread, timeout)) status = cmd->status;
++        CloseHandle(thread);
++    }
++    else
++    {
++        status = STATUS_NO_MEMORY;
++        cmd->ref--;
++    }
++    TRACE("%s: %#lx\n", debugstr_a(cmd->argv[0]), status);
++    release_unix_command(cmd);
++    memset(args, 0, sizeof(*args));
++    return status;
++}
++
++/* The Unix path of a file or folder, NULL if there is none. The path of the folder comes from the file
++ * system; the name is added as the directory lists it, so that a symbolic link to a file is shown in the
++ * folder it is in and not in the folder of its target. */
++static char *get_unix_path(const WCHAR *path, const char *folder)
++{
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++    char *unix_name, *ret;
++    int len;
++
++    if (!folder)
++    {
++        if (!(unix_name = wine_get_unix_file_name(path))) return NULL;
++        ret = strdup(unix_name);
++        HeapFree(GetProcessHeap(), 0, unix_name);
++        return ret;
++    }
++    if ((find = FindFirstFileW(path, &data)) == INVALID_HANDLE_VALUE) return NULL;
++    FindClose(find);
++    len = WideCharToMultiByte(CP_UNIXCP, 0, data.cFileName, -1, NULL, 0, NULL, NULL);
++    ret = malloc(strlen(folder) + 1 + len);
++    strcpy(ret, folder);
++    if (ret[0] && ret[strlen(ret) - 1] != '/') strcat(ret, "/");
++    WideCharToMultiByte(CP_UNIXCP, 0, data.cFileName, -1, ret + strlen(ret), len, NULL, NULL);
++    return ret;
++}
++
++static char *get_file_uri(const char *unix_path)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    char *uri = malloc(sizeof("file://") + 3 * strlen(unix_path)), *dst = uri + 7;
++    const unsigned char *src;
++
++    memcpy(uri, "file://", 7);
++    for (src = (const unsigned char *)unix_path; *src; src++)
++    {
++        if ((*src >= 'a' && *src <= 'z') || (*src >= 'A' && *src <= 'Z') || (*src >= '0' && *src <= '9')
++            || strchr("/-_.~", *src)) *dst++ = *src;
++        else
++        {
++            *dst++ = '%';
++            *dst++ = hex[*src >> 4];
++            *dst++ = hex[*src & 15];
++        }
++    }
++    *dst = 0;
++    return uri;
++}
++
++/* "env -u NAME ...": the Unix program must not get the environment of the Windows program */
++static void add_clean_environment(struct arguments *args)
++{
++    static const char * const names[] =
++    {
++        "LD_LIBRARY_PATH", "LD_PRELOAD", "NODE_OPTIONS", "PULSE_LATENCY_MSEC", "AMD_OCL_BUILD_OPTIONS_APPEND",
++        "WINEPREFIX", "WINEARCH", "WINELOADER", "WINESERVER", "WINEDEBUG", "WINEDLLOVERRIDES", "WINEDLLPATH",
++        "WINELOADERNOEXEC", "WINEPRELOADRESERVE", "WINESERVERSOCKET", "WINEDATADIR", "WINEBUILDDIR",
++        "WINEUSERNAME", "WINEHOMEDIR", "WINEDLLDIR0", "WINECONFIGDIR", "WINEUNIXCP",
++        "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_DISABLE",  /* can be set by this process */
++    };
++    static const char * const prefixes[] =
++        { "WINE", "NEUTRON_", "DXVK_", "VKD3D_", "GST_", "__GL_", "__GLX_", "__EGL_", "__VK_", "VK_" };
++    char *strings, *p;
++    unsigned int i;
++
++    add_argument(args, "env");
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        add_argument(args, "-u");
++        add_argument(args, names[i]);
++    }
++    if (!(strings = GetEnvironmentStringsA())) return;
++    for (p = strings; *p; p += strlen(p) + 1)
++    {
++        char *name, *end = strchr(p, '=');
++
++        if (!end || end == p) continue;
++        for (i = 0; i < ARRAY_SIZE(prefixes); i++)
++            if (!strncmp(p, prefixes[i], strlen(prefixes[i]))) break;
++        if (i == ARRAY_SIZE(prefixes)) continue;
++        name = strdup(p);
++        name[end - p] = 0;
++        add_argument(args, "-u");
++        add_argument(args, name);
++        free(name);
++    }
++    FreeEnvironmentStringsA(strings);
++}
++
++/* could not be started; "env" reports that with 126 and 127 */
++static BOOL is_missing(NTSTATUS status)
++{
++    return NT_ERROR(status) || status == 126 || status == 127;
++}
++
++/* How long the file manager may take to answer. It is started by the call if it does not run. */
++#define FM_TIMEOUT 10000
++
++enum fm_answer { FM_SHOWN, FM_FAILED, FM_SILENT };
++
++static enum fm_answer ask_file_manager(const char *method, char **uris, unsigned int count)
++{
++    char token[256] = "", quoted[260], *list, *p;
++    struct arguments args = {0};
++    NTSTATUS status;
++    size_t len = 32;
++    unsigned int i;
++    DWORD start;
++
++    /* from the program that started us, see neutron_activation_env() in shell32 */
++    if (GetEnvironmentVariableA("XDG_ACTIVATION_TOKEN", token, sizeof(token)) >= sizeof(token)) token[0] = 0;
++    for (p = token; *p; p++)
++        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || strchr("_-.:/+=@", *p)))
++        {
++            token[0] = 0;
++            break;
++        }
++    /* One argument of a Unix program holds 128 KB. The first files are enough to show where they are. */
++    for (i = 0; i < count && len + strlen(uris[i]) + 3 < 100000; i++) len += strlen(uris[i]) + 3;
++    count = i;
++    list = malloc(len);
++
++    /* URIs from get_file_uri() need no further quoting in any of these */
++    strcpy(list, "[");
++    for (i = 0; i < count; i++)
++    {
++        if (i) strcat(list, ",");
++        strcat(list, "'");
++        strcat(list, uris[i]);
++        strcat(list, "'");
++    }
++    strcat(list, "]");
++    sprintf(quoted, "'%s'", token);
++    start = GetTickCount();
++    add_clean_environment(&args);
++    add_argument(&args, "gdbus");
++    add_argument(&args, "call");
++    add_argument(&args, "--session");
++    add_argument(&args, "--timeout=10");
++    add_argument(&args, "--dest=" FM_NAME);
++    add_argument(&args, "--object-path=" FM_PATH);
++    p = malloc(sizeof("--method=" FM_NAME ".") + strlen(method));
++    sprintf(p, "--method=%s.%s", FM_NAME, method);
++    add_argument(&args, p);
++    add_argument(&args, list);
++    add_argument(&args, quoted);
++    status = run_unix_command(&args, FM_TIMEOUT + 1000);
++    free(p);
++
++    if (is_missing(status))
++    {
++        strcpy(list, "array:string:");
++        for (i = 0; i < count; i++)
++        {
++            if (i) strcat(list, ",");
++            strcat(list, uris[i]);
++        }
++        add_clean_environment(&args);
++        add_argument(&args, "dbus-send");
++        add_argument(&args, "--session");
++        add_argument(&args, "--print-reply");
++        add_argument(&args, "--reply-timeout=10000");
++        add_argument(&args, "--dest=" FM_NAME);
++        add_argument(&args, FM_PATH);
++        p = malloc(sizeof(FM_NAME ".") + strlen(method));
++        sprintf(p, "%s.%s", FM_NAME, method);
++        add_argument(&args, p);
++        add_argument(&args, list);
++        p = realloc(p, sizeof("string:") + strlen(token));
++        sprintf(p, "string:%s", token);
++        add_argument(&args, p);
++        status = run_unix_command(&args, FM_TIMEOUT + 1000);
++        free(p);
++    }
++    if (is_missing(status))
++    {
++        char number[16];
++
++        sprintf(number, "%u", count);
++        add_clean_environment(&args);
++        add_argument(&args, "busctl");
++        add_argument(&args, "--user");
++        add_argument(&args, "--timeout=10");
++        add_argument(&args, "call");
++        add_argument(&args, FM_NAME);
++        add_argument(&args, FM_PATH);
++        add_argument(&args, FM_NAME);
++        add_argument(&args, method);
++        add_argument(&args, "ass");
++        add_argument(&args, number);
++        for (i = 0; i < count; i++) add_argument(&args, uris[i]);
++        add_argument(&args, token);
++        status = run_unix_command(&args, FM_TIMEOUT + 1000);
++    }
++    free(list);
++    if (!status) return FM_SHOWN;
++    return status == STATUS_PENDING || GetTickCount() - start >= FM_TIMEOUT ? FM_SILENT : FM_FAILED;
++}
++
++/* xdg-open for the folder. The default program for folders can be anything that once registered for them (an
++ * editor, a player, a terminal program that is not visible when started this way), and without one xdg-open
++ * tries web browsers, so only a program that calls itself a file manager will do. The script is constant, the
++ * path is an argument. */
++static BOOL xdg_open_folder(const char *unix_path)
++{
++    static const char script[] =
++        "id=$(xdg-mime query default inode/directory 2>/dev/null); id=${id%%;*}\n"
++        "[ -n \"$id\" ] || exit 3\n"
++        "IFS=:\n"
++        "for dir in \"${XDG_DATA_HOME:-$HOME/.local/share}\" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do\n"
++        "    file=$dir/applications/$id\n"
++        "    [ -f \"$file\" ] || continue\n"
++        "    grep -q '^Categories=.*FileManager' \"$file\" || exit 3\n"
++        "    grep -qi '^Terminal=true' \"$file\" && exit 3\n"
++        "    unset IFS\n"
++        "    exec xdg-open \"$1\"\n"
++        "done\n"
++        "exit 3\n";
++    struct arguments args = {0};
++    NTSTATUS status;
++
++    add_clean_environment(&args);
++    add_argument(&args, "sh");
++    add_argument(&args, "-c");
++    add_argument(&args, script);
++    add_argument(&args, "neutron-open-folder");
++    add_argument(&args, unix_path);
++    /* it reports an error at once, but may stay for as long as the file manager runs */
++    status = run_unix_command(&args, 5000);
++    return !status || status == STATUS_PENDING;
++}
++
++static BOOL is_file_system_path(const WCHAR *path)
++{
++    return (iswalpha(path[0]) && path[1] == ':') || !wcsncmp(path, L"\\\\?\\", 4);
++}
++
++/* The folders of the Start Menu hold shortcuts, which only Windows programs can open. */
++static BOOL is_start_menu_folder(const char *unix_path)
++{
++    static const int folders[] = { CSIDL_STARTMENU, CSIDL_COMMON_STARTMENU };
++    WCHAR path[MAX_PATH];
++    unsigned int i;
++    char *menu;
++    BOOL ret = FALSE;
++
++    for (i = 0; i < ARRAY_SIZE(folders) && !ret; i++)
++    {
++        size_t len;
++
++        if (SHGetFolderPathW(0, folders[i], 0, SHGFP_TYPE_CURRENT, path) || !(menu = get_unix_path(path, NULL))) continue;
++        len = strlen(menu);
++        ret = !strncmp(unix_path, menu, len) && (!unix_path[len] || unix_path[len] == '/');
++        free(menu);
++    }
++    return ret;
++}
++
++/* returns TRUE if the desktop's file manager shows what was asked for */
++static BOOL open_native_file_manager(const parameters_struct *params)
++{
++    WCHAR folder[MAX_PATH], full[MAX_PATH];
++    char **uris, *unix_path, *folder_path = NULL;
++    unsigned int i, count = 0;
++    enum fm_answer answer;
++    BOOL ret;
++
++    if (params->own_window || !native_file_manager_enabled()) return FALSE;
++
++    folder[0] = 0;
++    if (params->select_count)
++    {
++        if (!is_file_system_path(params->select[0]) || lstrlenW(params->select[0]) >= MAX_PATH) return FALSE;
++        lstrcpyW(folder, params->select[0]);
++        PathRemoveFileSpecW(folder);
++    }
++    else if (params->root[0] && wcsncmp(params->root, L"::", 2) && wcsnicmp(params->root, L"shell:", 6)
++             && GetFullPathNameW(params->root, ARRAY_SIZE(full), full, NULL) < ARRAY_SIZE(full))
++        lstrcpyW(folder, full);
++    if (!is_file_system_path(folder) || !PathIsDirectoryW(folder)) return FALSE;
++    if (!(folder_path = get_unix_path(folder, NULL))) return FALSE;
++    if (is_start_menu_folder(folder_path))
++    {
++        free(folder_path);
++        return FALSE;
++    }
++
++    uris = calloc(params->select_count + 1, sizeof(*uris));
++    for (i = 0; i < params->select_count; i++)
++    {
++        if (!(unix_path = get_unix_path(params->select[i], folder_path))) continue;  /* missing: show the folder */
++        uris[count++] = get_file_uri(unix_path);
++        free(unix_path);
++    }
++    if (count) answer = ask_file_manager("ShowItems", uris, count);
++    else
++    {
++        uris[count++] = get_file_uri(folder_path);
++        answer = ask_file_manager("ShowFolders", uris, count);
++    }
++    /* one that does not answer is probably what xdg-open would start too */
++    ret = answer == FM_SHOWN || (answer == FM_FAILED && xdg_open_folder(folder_path));
++    TRACE("folder %s, %u uris (%s): %d\n", debugstr_a(folder_path), count, debugstr_a(uris[0]), ret);
++
++    for (i = 0; i < count; i++) free(uris[i]);
++    free(uris);
++    free(folder_path);
++    return ret;
++}
++
++/* select the files in our own window */
++static void select_files(IExplorerBrowser *browser, const parameters_struct *params)
++{
++    IShellView *view;
++    ITEMIDLIST *pidl;
++    unsigned int i;
++
++    if (!params->select_count || !native_file_manager_enabled()) return;
++    if (FAILED(IExplorerBrowser_GetCurrentView(browser, &IID_IShellView, (void **)&view))) return;
++    for (i = 0; i < params->select_count; i++)
++    {
++        if (!(pidl = ILCreateFromPathW(params->select[i]))) continue;
++        IShellView_SelectItem(view, ILFindLastID(pidl), i ? SVSI_SELECT :
++                              SVSI_SELECT | SVSI_ENSUREVISIBLE | SVSI_FOCUSED | SVSI_DESELECTOTHERS);
++        ILFree(pidl);
++    }
++    IShellView_Release(view);
++}
++
++static void add_selected_file(parameters_struct *params, const WCHAR *path, size_t len)
++{
++    WCHAR **select, *str;
++
++    if (!len || !(select = realloc(params->select, (params->select_count + 1) * sizeof(*select)))) return;
++    params->select = select;
++    if (!(str = malloc((len + 1) * sizeof(WCHAR)))) return;
++    memcpy(str, path, len * sizeof(WCHAR));
++    str[len] = 0;
++    params->select[params->select_count++] = str;
++}
++
+ static void make_explorer_window(parameters_struct *params)
+ {
+     RECT rect;
+@@ -538,6 +973,8 @@
+     IShellFolder_Release(folder);
+     free(path);
+ 
++    select_files(info->browser, params);
++
+     ShowWindow(info->main_window,SW_SHOWDEFAULT);
+     UpdateWindow(info->main_window);
+     IExplorerBrowserEvents_Release(events);
+@@ -784,6 +1221,7 @@
+     RegisterClassExW(&window_class);
+ }
+ 
++/* target holds MAX_PATH characters; it is left empty if the path is longer */
+ static WCHAR *copy_path_string(WCHAR *target, WCHAR *source)
+ {
+     INT i = 0;
+@@ -793,14 +1231,14 @@
+     if (*source == '\"')
+     {
+         source ++;
+-        while (*source && *source != '\"') target[i++] = *source++;
+-        target[i] = 0;
++        for (; *source && *source != '\"'; source++) if (i < MAX_PATH) target[i++] = *source;
++        target[i < MAX_PATH ? i : 0] = 0;
+         if (*source) source++;
+     }
+     else
+     {
+-        while (*source && *source != ',') target[i++] = *source++;
+-        target[i] = 0;
++        for (; *source && *source != ','; source++) if (i < MAX_PATH) target[i++] = *source;
++        target[i < MAX_PATH ? i : 0] = 0;
+     }
+     PathRemoveBackslashW(target);
+     return source;
+@@ -856,13 +1294,36 @@
+     const size_t len_select = wcslen(arg_select);
+     const size_t len_desktop = wcslen(arg_desktop);
+     const size_t len_desktop_quotes = wcslen(arg_desktop_quotes);
++    static const WCHAR arg_own[] = L"/neutron-own";        /* from ShellExecuteEx() in shell32 */
++    static const WCHAR arg_files[] = L"/neutron-select,";  /* from SHOpenFolderAndSelectItems() in shell32 */
+ 
+     LPWSTR p = commandline;
+ 
+     while (*p)
+     {
+         while (iswspace(*p)) p++;
+-        if (wcsnicmp(p, arg_n, len_n )==0)
++        if (!wcsnicmp(p, arg_own, ARRAY_SIZE(arg_own) - 1))
++        {
++            parameters->own_window = TRUE;
++            p += ARRAY_SIZE(arg_own) - 1;
++        }
++        else if (!wcsnicmp(p, arg_files, ARRAY_SIZE(arg_files) - 1))
++        {
++            /* "file" "file" ... */
++            p += ARRAY_SIZE(arg_files) - 1;
++            while (*p == '"')
++            {
++                WCHAR *end = wcschr(p + 1, '"');
++
++                if (!end) break;
++                add_selected_file(parameters, p + 1, end - p - 1);
++                for (p = end + 1; iswspace(*p); p++) /* nothing */;
++            }
++            if (parameters->select_count && lstrlenW(parameters->select[0]) < MAX_PATH)
++                copy_path_root(parameters->root, parameters->select[0]);
++            break;
++        }
++        else if (wcsnicmp(p, arg_n, len_n )==0)
+         {
+             parameters->explorer_mode = FALSE;
+             p += len_n;
+@@ -876,11 +1337,13 @@
+         else if (wcsnicmp(p, arg_cd, len_cd )==0)
+         {
+             p += len_cd;
++            parameters->own_window = TRUE;
+             p = copy_path_string(parameters->root,p);
+         }
+         else if (wcsnicmp(p, arg_root, len_root )==0)
+         {
+             p += len_root;
++            parameters->own_window = TRUE;
+             p = copy_path_string(parameters->root,p);
+         }
+         else if (wcsnicmp(p, arg_select, len_select )==0)
+@@ -890,6 +1353,7 @@
+             if (!parameters->root[0])
+                 copy_path_root(parameters->root,
+                                parameters->selection);
++            add_selected_file(parameters, parameters->selection, lstrlenW(parameters->selection));
+         }
+         else if (wcsnicmp(p, arg_desktop, len_desktop )==0)
+         {
+@@ -940,6 +1404,7 @@
+         ERR( "Could not initialize Comctl\n" );
+         ExitProcess(EXIT_FAILURE);
+     }
++    if (open_native_file_manager(&parameters)) ExitProcess(EXIT_SUCCESS);
+     register_explorer_window_class();
+     make_explorer_window(&parameters);
+     return 0;

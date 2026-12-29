@@ -46,7 +46,11 @@ development. `test-vkenc.sh` tests the encoder on its own;
   DirectComposition bridge, exactly what the validated dxgi carried. `0002` (11.10-121) stores and
   returns the swap chain's background color instead of failing with E_NOTIMPL: Premiere 2026's
   DirectX display calls SetBackgroundColor every frame and never presents while it fails
-  (Neutron#21). `patches/dxvk` also changes dxgi (forwarding the bounded-wait handshake, tracing),
+  (Neutron#21). `0009` with DXVK's `0016` (11.10-273) hands the bridge a frame presented with dirty rects only
+  after it was completed from the previous one, so a WebView2 page no longer turns black or shows older content around
+  a small change (kill switch `NEUTRON_DXVK_COMPLETE_FRAME=0`). DXVK's `0017` (Willian Zanella,
+  willzmkv, pull request 31) gives Wine's opencl.dll linear buffers in GPU memory that ROCm can map; nothing uses it unless
+  `NEUTRON_CL_D3D11_LINEAR_SHARE=1` is set. `patches/dxvk` also changes dxgi (forwarding the bounded-wait handshake, tracing),
   but those changes never ran in daily use, so dxgi is built without them and the build checks that.
 - **vkd3d-proton** (`patches/vkd3d-proton/`): the blit-to-window present path
   (`libs/vkd3d/blit_to_window.h`) and `NEUTRON_DISABLE_BTW`, which apps that draw better without
@@ -56,7 +60,12 @@ development. `test-vkenc.sh` tests the encoder on its own;
   `NEUTRON_VKD3D_SHARED_BUFFERS=0`). `0003` (11.10-151) keeps a command allocator alive while a
   closed command list recorded into it still exists, so a list executed after its allocator was
   released (Illustrator's Image Trace) no longer submits freed command buffers (kill switch
-  `NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR=0`).
+  `NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR=0`). `0007` accepts the compute-only minimum feature levels
+  `D3D_FEATURE_LEVEL_1_0_CORE` / `1_0_GENERIC` in D3D12CreateDevice, as Windows does on a GPU, so
+  DirectML-based features start (Photoshop's on-device Select Subject / Remove Background,
+  neutron-wine#14; kill switch `NEUTRON_VKD3D_FL_1_0_CORE=0`). `0008` makes the one-line-per-present
+  `vkd3d-presentlog` diagnostic opt-in (`NEUTRON_VKD3D_PRESENT_LOG=1`); it had shipped on, one line per frame in every
+  Premiere Pro 2026 log (GitHub Neutron#82).
 - **nvcuda** (`patches/nvcuda/`): `cuGraphicsD3D11RegisterResource` and the D3D11/CUDA interop
   that After Effects needs to render compositions. `0002` (11.10-122) imports D3D12 heaps,
   resources and fences (and D3D11 resources and fences) through their D3DKMT objects: Premiere
@@ -79,6 +88,13 @@ The ucrtbase shim (`ucrtshim/`) forwards every export to Microsoft's UCRT, which
 downloads from Microsoft and installs as `ucrtbase_orig.dll`. On top of that it adds
 `__CxxFrameHandler4` and lets `_wstat64` accept `\\?\` paths, which Premiere's hardware-export
 muxer needs. `ucrtbase-10.0.10586.15.exports` is the list of export names it forwards.
+
+The Windows Media encoders (`wmenc/`) are `libneutron-wmenc.so`: a small library with six calls (`wmenc.h`) around FFmpeg's
+`wmv1`, `wmv2` and `wmav2` encoders, for 64-bit and 32-bit programs. Our `wmvcore.dll` loads it to write Windows Media Video 7
+and 8 and Windows Media Audio 9.2. FFmpeg is configured LGPL-only and linked in statically with its symbols hidden, so the
+FFmpeg of the machine is neither needed nor used. The source is one pinned release tarball (`wmenc/ffmpeg.conf`); the build
+never downloads it. Put it in `external/wmenc/dl/` or set `NEUTRON_FFMPEG_TARBALL`; without it the build stops and says so.
+Kill switch at run time: `NEUTRON_WM_ENCODERS=0`.
 
 ## Building
 

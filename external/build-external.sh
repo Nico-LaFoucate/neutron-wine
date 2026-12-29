@@ -5,7 +5,8 @@
 #   external/build-external.sh <wine-tree>
 #
 # Sources: sources.conf (upstream URL + pinned commit per project) + patches/<project>/*.patch,
-# plus our ucrtbase shim in ucrtshim/ and our AMD encoder runtime in amfrt64/. Installs into <wine-tree>:
+# plus our ucrtbase shim in ucrtshim/, our AMD encoder runtime in amfrt64/ and the Windows Media encoders in wmenc/
+# (from one pinned FFmpeg tarball that nothing here downloads: external/wmenc/tarball.sh). Installs into <wine-tree>:
 #   lib/wine/dxvk/{x86_64,i386}-windows/{d3d8,d3d9,d3d10core,d3d11,dxgi}.dll
 #   lib/wine/vkd3d-proton/{x86_64,i386}-windows/{d3d12,d3d12core}.dll
 #   lib/wine/nvapi/x86_64-windows/{nvapi64,nvofapi64}.dll   lib/wine/nvapi/i386-windows/nvapi.dll
@@ -13,6 +14,7 @@
 #   lib/wine/neutron/x86_64-windows/ucrtbase.dll
 #   lib/wine/neutron/x86_64-unix/amfrt64.dll   (ELF winelib: AMD AMF on Mesa Vulkan Video)
 #   lib/wine/neutron/x86_64-unix/libmfx64-gen.dll   (ELF winelib: Intel Quick Sync / oneVPL on VA-API)
+#   lib/wine/neutron/{x86_64,i386}-unix/libneutron-wmenc.so   (Windows Media encoders wmvcore loads: FFmpeg, LGPL)
 #   share/neutron/natives.json   what `neutron prefix provision` stages: file, prefix dir,
 #                                DLL override, project, commit, sha256
 #   licenses/<project>/          each project's license files, submodules included
@@ -48,9 +50,13 @@ while read -r name url commit patches; do
     URL[$name]="$url"; COMMIT[$name]="$commit"; PATCHES[$name]="$patches"; NAMES+=("$name")
 done < "$HERE/sources.conf"
 
+# The Windows Media encoders are built from a tarball that must already be here. Checked first, also when the
+# outputs are reused: build/source-archive.sh ships it (LGPL).
+FFMPEG_TARBALL="$(bash "$HERE/wmenc/tarball.sh")" || die "no FFmpeg source for external/wmenc (see above)"
+
 # Rebuild only when something that feeds the build changed.
 KEY="$( { cat "$HERE/sources.conf" "$REPO/build/WINE_BASE"
-          find "$HERE/patches" "$HERE/ucrtshim" "$HERE/amfrt64" "$HERE/libmfx64-gen" -type f -print0 | sort -z | xargs -0 sha256sum
+          find "$HERE/patches" "$HERE/ucrtshim" "$HERE/amfrt64" "$HERE/libmfx64-gen" "$HERE/wmenc" -path "$HERE/wmenc/dl" -prune -o -type f -print0 | sort -z | xargs -0 sha256sum
           sha256sum "$0"; } | sha256sum | cut -c1-16 )"
 OUT="$WORK/out-$KEY"
 B="$WORK/build"
@@ -161,6 +167,12 @@ else
         || { tail -30 "$B/libmfx64-gen.build.log" >&2; die "libmfx64-gen: build failed (log: $B/libmfx64-gen.build.log)"; }
     take libmfx64-gen libmfx64-gen.dll.so "$L/neutron/x86_64-unix"
 
+    # wmenc (ours + FFmpeg's wmv1/wmv2/wmav2 encoders, LGPL): what wmvcore encodes Windows Media with. Its own gates
+    # check the configuration (LGPL, only these encoders), the exports and that it needs nothing but the C library.
+    # Not a prefix DLL, so it is not in natives.json.
+    echo "  building libneutron-wmenc (x86_64, i386)"
+    bash "$HERE/wmenc/build.sh" "$B/wmenc" "$OUT" || die "wmenc: build failed"
+
     # Licenses: every LICENSE/COPYING/NOTICE file in each source tree, submodules included.
     declare -A PROJ=( [dxvk]=dxvk [dxvk-dxgi]=dxvk [dxvk-stock]=dxvk [vkd3d-proton]=vkd3d-proton [vkd3d-x86]=vkd3d-proton
                       [nvcuda]=nvcuda [nvenc]=nvenc [wine-nvoptix]=wine-nvoptix [dxvk-nvapi]=dxvk-nvapi )
@@ -238,22 +250,30 @@ must = {
                                       b"NEUTRON_DXVK_INTEL_DEVINFO",          # 0010, released in 11.10-206.1/207 as 0009 (#53)
                                       b"NEUTRON_D3D11_SHARED_CLEAR_FLUSH",    # 0012: clears on shared images go out with the flush
                                       b"NEUTRON_DXVK_BAR_BUDGET",             # 0013: per-process share of a small (non-ReBAR) BAR
-                                      b"NEUTRON_DXVK_PRESENT_INCOMPLETE"],    # 0014: format-count retry; present only an acquired image
+                                      b"NEUTRON_DXVK_PRESENT_INCOMPLETE",     # 0014: format-count retry; present only an acquired image
+                                      b"NEUTRON_DXVK_COMPLETE_FRAME",         # 0016: a dirty-rect frame is whole before the bridge copies it
+                                      b"neutron-linear-share"],               # 0017: linear buffers that OpenCL can map (PR 31)
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
-                                     b"NEUTRON_DXVK_HIDE_NVIDIA"],            # dxvk-dxgi 0007: the real GPU vendor
+                                     b"NEUTRON_DXVK_HIDE_NVIDIA",             # dxvk-dxgi 0007: the real GPU vendor
+                                     b"NEUTRON_DXVK_SINGLETON_RETRY",         # dxvk-dxgi 0008: a failed instance is not counted (#78)
+                                     b"NEUTRON_DXVK_COMPLETE_FRAME"],         # dxvk-dxgi 0009: the bridge gets the completed frame
     # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.
-    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA"],
+    # patches/dxvk-stock 0005 (#78): a DXVK instance that failed to start is not counted (dxgi + d3d9, both arches).
+    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA", b"NEUTRON_DXVK_SINGLETON_RETRY"],
     # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
     # patches/dxvk-stock 0003: D3D9 opens D3D11 shared textures and keeps an opened texture's contents; GetRenderTargetData source check.
     # patches/dxvk-stock 0004: transform state values that name no matrix never index the transform array.
-    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range"],
-    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range"],
+    # patches/dxvk-stock 0007: without a usable Vulkan device Direct3DCreate9 answers NULL instead of ending the process.
+    "dxvk/x86_64-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range", b"NEUTRON_DXVK_SINGLETON_RETRY", b"NEUTRON_D3D9_CREATE_CATCH"],
+    "dxvk/i386-windows/d3d9.dll": [b"NEUTRON_D3D9_ONE_SURFACE", b"NEUTRON_D3D9_SHARED_OPEN", b"NEUTRON_D3D9_RTD_SOURCE_CHECK", b"neutron-d3d9-transform-range", b"NEUTRON_DXVK_SINGLETON_RETRY", b"NEUTRON_D3D9_CREATE_CATCH"],
     "vkd3d-proton/x86_64-windows/d3d12core.dll": [b"NEUTRON_DISABLE_BTW", b"NEUTRON_VKD3D_RT_PROBE",
                                                   b"NEUTRON_VKD3D_SHARED_BUFFERS",    # 0002, 11.10-122
                                                   b"NEUTRON_VKD3D_LIST_KEEPS_ALLOCATOR",    # 0003, 11.10-151
                                                   b"NEUTRON_VKD3D_BTW_IDLE_WAIT",           # 0004, 11.10-186
                                                   b"NEUTRON_VKD3D_LINEAR_ALIAS_FLAG",       # 0005, 11.10-215
-                                                  b"NEUTRON_D3D12_HIDDEN_NOWAIT"],          # 0006: hidden-window presents never wait (PS Liquify)
+                                                  b"NEUTRON_D3D12_HIDDEN_NOWAIT",           # 0006: hidden-window presents never wait (PS Liquify)
+                                                  b"NEUTRON_VKD3D_FL_1_0_CORE",             # 0007: compute-only minimum feature levels (#14)
+                                                  b"NEUTRON_VKD3D_PRESENT_LOG"],            # 0008: the per-present log line is opt-in (Neutron#82)
     "nvidia-libs/x86_64-unix/nvcuda.dll": [b"NEUTRON_CUDA_PLAYBACK_EXPERIMENT",
                                            b"NEUTRON_CUDA_D3D_INTEROP",                # 0002, 11.10-122
                                            b"NEUTRON_CUDA_D3D_ANY_ADAPTER",            # 0003, 11.10-187
@@ -292,7 +312,9 @@ dxgi_never = [b"\xa1\xf6\xd0\xb5\x4e\x7c\x2a\x4d\x9b\x8e\x3f\x5a\x2c\x1d\x0e\x9f
 # 0006 (11.10-188) never reports a vblank early or twice.
 dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN",
                  b"NEUTRON_DXVK_VBLANK_EARLY",   # 0006 (11.10-188): =1 brings back 0005's single sleep
-                 b"NEUTRON_DXVK_HIDE_NVIDIA"}    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
+                 b"NEUTRON_DXVK_HIDE_NVIDIA",    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
+                 b"NEUTRON_DXVK_SINGLETON_RETRY",  # 0008 (#78): =0 brings back upstream's count-before-construct
+                 b"NEUTRON_DXVK_COMPLETE_FRAME"}  # 0009: =0 calls the bridge before the frame is complete, as before
 home_needles = [home.encode() + b"/", (home + "/").encode("utf-16-le"),
                 home.replace("/", "\\").encode(), home.replace("/", "\\").encode("utf-16-le")]
 # DXVK's version is `git describe --dirty=+`; the hash abbreviation length varies by clone.
@@ -347,6 +369,10 @@ print(f"build-external: gates passed, {len(files)} DLLs")
 PY
     touch "$OUT/.complete"
 fi
+
+# The FFmpeg source travels with the other external sources (build/source-archive.sh packs $WORK/src).
+rm -rf "$WORK/src/ffmpeg"; mkdir -p "$WORK/src/ffmpeg"
+cp "$FFMPEG_TARBALL" "$HERE/wmenc/ffmpeg.conf" "$WORK/src/ffmpeg/"
 
 # --- install into the Wine tree -----------------------------------------------
 rm -rf "$TREE"/lib/wine/{dxvk,vkd3d-proton,nvapi,nvidia-libs,neutron} "$TREE/share/neutron"

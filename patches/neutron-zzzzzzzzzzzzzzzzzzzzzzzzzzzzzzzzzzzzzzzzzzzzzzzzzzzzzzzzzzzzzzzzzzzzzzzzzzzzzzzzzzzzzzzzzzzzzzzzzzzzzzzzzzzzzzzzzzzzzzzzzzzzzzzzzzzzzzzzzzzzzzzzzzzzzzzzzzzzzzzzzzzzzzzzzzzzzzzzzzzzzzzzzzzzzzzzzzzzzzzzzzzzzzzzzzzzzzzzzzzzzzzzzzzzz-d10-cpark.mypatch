@@ -1,0 +1,185 @@
+winewayland: a client surface outside a window is parked, never without a Wayland role (client-park)
+
+A program that presented with Vulkan to a window that was not shown yet took down the whole GNOME 48 session. The client surface was a
+bare wl_surface until its toplevel existed. Since Mesa 24.3 FIFO presents carry a target time (commit-timing-v1), and Mutter 48 looks for
+the frame clock of the surface's actor, which only a surface that has had a role owns: NULL, gnome-shell crashes. Mutter 49 no longer
+crashes there. A window hidden or moved to another parent while presenting lost its subsurface again: Mutter (48 and 51 tested) then
+keeps the surface's updates back forever, and a later target time is a protocol error ("Commit already has timestamp") that ends the
+program.
+
+Now a client surface that is not in a toplevel is a desync subsurface of one wl_surface per process that never gets a role. It is made
+before the host driver sees the surface, taken back when the surface goes into a toplevel, and made again when it leaves. Nothing is
+shown. wl_subsurface stays NULL while parked, so all code asking whether the surface is in a window (the hidden OpenGL swaps, the
+restack, the resize gate) gets the same answer as before. For every compositor alike; plain core protocol.
+
+That parking surface has a buffer, one transparent pixel. The first version of this patch had none, and on KWin (6.8.4) a surface that got its
+first picture while parked was lost when it moved into a window already on screen: never drawn, no frame callback and no presentation
+feedback for any later commit. vkWaitForPresentKHR then never returned, and Illustrator 2026 hung making a new document; a child window
+that presented before it was shown stayed blank. The cause inside KWin is inferred from tests, its source was not read: a first buffer
+under a parent without one seems to leave the child unmapped, and the move does not look again.
+
+Tested with software Vulkan (Mesa 25.0.7) on nested desktops, 271 / patched, FIFO, three runs each of a window never shown, shown late,
+and a child of a hidden parent: GNOME 48.7 session lost 9 of 9 / 0 of 9, with the switch off 9 of 9 again. Hide and show, and a child
+moved between windows, while presenting: the program was ended on GNOME 48.7 and 51 in every run / in none. KWin and sway: same frame
+rates and pictures as 271, hidden and shown.
+
+Tested again with the buffer. NVIDIA driver, KWin: a child of a hidden window waits for its present and moves into a shown window, finished
+3 of 3, without the buffer 4 of 4 stuck; Illustrator 2026 new document by script 3 of 3 and by keyboard and mouse 2 of 2,
+without the buffer stuck 6 of 6. NVIDIA driver, GNOME 48.7 and 51: the same wait finished 3 of 3 on each, shown or hidden while waiting
+finished, no session lost. Software Vulkan: child shown late, hidden and shown, or moved into a shown window has its picture on KWin 3 of 3
+(without the buffer 0 of 3), GNOME 48.7 and 51; the GNOME 48.7 cases above lost no session.
+
+Not covered: a FIFO present to a hidden window still blocks forever where the compositor has no fifo-v1 (sway here), and on GNOME a window
+that presented faster than the refresh rate while hidden stays still after it is shown until Mesa's target times are reached. Both are
+the same on 271. GNOME 51 loses its session now and then when a program with several windows that presented FIFO ends; with the switch off
+just as often (12 of 120 runs, 11 of 120 with it on). Not tested: AMD and Intel drivers, Illustrator on GNOME, present-wait on software Vulkan (Mesa 25.0.7 there does not offer
+it) and on sway, other compositors, the i386 module (built only).
+
+Kill switch NEUTRON_CLIENT_PARK=0: no role outside a toplevel, as before.
+
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -419,6 +419,9 @@
+      * its wl_surface) is recreated by a role change, e.g. toplevel->popup. */
+     struct wl_surface *toplevel_wl_surface;
+     struct wl_subsurface *wl_subsurface;
++    /* NEUTRON client-park: the subsurface of the never-shown parking surface it is while wl_subsurface is NULL
++     * (never both; see neutron_client_park) */
++    struct wl_subsurface *neutron_park_subsurface;
+     struct wp_viewport *wp_viewport;
+     /* NEUTRON GPU-D2D-UI: dcomp-bridge-managed windows keep their subsurface MAPPED
+      * (so the swapchain's Wayland WSI stays healthy — frame callbacks + buffer
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5005,6 +5005,83 @@
+     return CONTAINING_RECORD(client, struct wayland_client_surface, client);
+ }
+ 
++/* NEUTRON client-park: a client surface always has a Wayland role.
++ *
++ * An application may present to a window that is not shown (yet). Its client surface was then a bare wl_surface: it
++ * became a subsurface only once its toplevel existed, and lost that again when the window was hidden. The host Vulkan
++ * driver commits to the surface all the same, and since Mesa 24.3 its FIFO presents carry a target time
++ * (commit-timing-v1). GNOME 48 looks for the frame clock of a surface that never had a role and crashes: the whole
++ * session is gone. After wl_subsurface.destroy Mutter keeps the surface's updates back forever, and one of the next
++ * target times is a protocol error ("Commit already has timestamp") that ends our connection.
++ * So whenever a client surface is not in a toplevel it is a desync subsurface of one wl_surface per process that never
++ * gets a role. Nothing is shown (a surface without a role is not), its content updates apply at once as those of a bare
++ * surface did, and wl_subsurface stays NULL, so all code asking whether the client is in a toplevel gets the same answer
++ * as before. Every compositor gets the same: plain core protocol. Kill switch NEUTRON_CLIENT_PARK=0.
++ *
++ * The parking surface has a buffer, one transparent pixel, committed once before the first child. Without it a client
++ * surface that got its picture while parked stayed invisible on KWin (6.8.4) after the move into a window already on
++ * screen, and its commits were no longer answered: vkWaitForPresentKHR never returned (Illustrator 2026 hung). Inferred
++ * from tests, not read in KWin's source: a first buffer under a parent without one leaves the child unmapped, and the
++ * move does not look again. Mutter and sway behave the same with and without the buffer.
++ *
++ * Between wl_subsurface.destroy and the next get_subsurface + set_desync the surface has no parent for an instant; one
++ * present of another thread landing there is held back by the compositor and applied by set_desync.
++ * No user-lock calls: called under win_data_mutex, also on present threads. */
++static struct wl_surface *neutron_park_parent(void)
++{
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    static struct wl_surface *parent;
++    static int on = -1;
++    struct wl_surface *ret;
++
++    pthread_mutex_lock(&mutex);
++    if (on < 0)
++    {
++        on = neutron_gate("NEUTRON_CLIENT_PARK", TRUE) && process_wayland.wl_subcompositor;
++        /* kept until the connection goes: the client surfaces of other threads may use it to the end */
++        if (on && (parent = wl_compositor_create_surface(process_wayland.wl_compositor)))
++        {
++            struct wayland_shm_buffer *pixel = wayland_shm_buffer_create(1, 1, WL_SHM_FORMAT_ARGB8888);
++
++            if (pixel)   /* kept as long as the surface */
++            {
++                memset(pixel->map_data, 0, pixel->map_size);
++                wl_surface_attach(parent, pixel->wl_buffer, 0, 0);
++                wl_surface_damage_buffer(parent, 0, 0, 1, 1);
++                wl_surface_commit(parent);
++            }
++            else ERR("neutron-park: no buffer for the parking surface\n");
++        }
++        ERR("neutron-park: client surfaces outside a toplevel are %s\n",
++            parent ? "subsurfaces of a parking surface" : "left without a role");
++    }
++    ret = parent;
++    pthread_mutex_unlock(&mutex);
++    return ret;
++}
++
++static void neutron_client_park(struct wayland_client_surface *client)
++{
++    struct wl_surface *parent;
++
++    if (client->neutron_park_subsurface || client->wl_subsurface || !client->wl_surface) return;
++    if (!(parent = neutron_park_parent())) return;
++    if (!(client->neutron_park_subsurface =
++          wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor, client->wl_surface, parent)))
++    {
++        ERR("neutron-park: hwnd=%p cannot create the subsurface\n", client->client.hwnd);
++        return;
++    }
++    wl_subsurface_set_desync(client->neutron_park_subsurface);
++}
++
++static void neutron_client_unpark(struct wayland_client_surface *client)
++{
++    if (!client->neutron_park_subsurface) return;
++    wl_subsurface_destroy(client->neutron_park_subsurface);
++    client->neutron_park_subsurface = NULL;
++}
++
+ static void wayland_client_surface_destroy(struct client_surface *client)
+ {
+     struct wayland_client_surface *surface = impl_from_client_surface(client);
+@@ -5015,6 +5092,7 @@
+         wp_viewport_destroy(surface->wp_viewport);
+     if (surface->wl_subsurface)
+         wl_subsurface_destroy(surface->wl_subsurface);
++    neutron_client_unpark(surface);
+     if (surface->wl_surface)
+         wl_surface_destroy(surface->wl_surface);
+ }
+@@ -6359,6 +6437,7 @@
+         goto err;
+     }
+     wl_surface_set_user_data(client->wl_surface, hwnd);
++    neutron_client_park(client);   /* before anything can present to it */
+ 
+     /* Let parent handle all pointer events. */
+     empty_region = wl_compositor_create_region(process_wayland.wl_compositor);
+@@ -6816,6 +6895,7 @@
+             wl_subsurface_destroy(client->wl_subsurface);
+             client->wl_subsurface = NULL;
+         }
++        neutron_client_park(client);
+ 
+         client->toplevel = 0;
+         client->toplevel_wl_surface = NULL;
+@@ -6840,7 +6920,13 @@
+      * the client subsurface parented to a now-destroyed wl_surface). */
+     if (client->toplevel != toplevel || client->toplevel_wl_surface != surface->wl_surface)
+     {
+-        wayland_client_surface_attach(client, NULL);
++        /* NEUTRON client-park: out of its old toplevel or the parking surface, straight into the new one */
++        if (neutron_vpbuf()) neutron_client_unset_source(client);
++        if (client->wl_subsurface) wl_subsurface_destroy(client->wl_subsurface);
++        client->wl_subsurface = NULL;
++        client->toplevel = 0;
++        client->toplevel_wl_surface = NULL;
++        neutron_client_unpark(client);
+ 
+         client->wl_subsurface =
+             wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
+@@ -6850,6 +6936,7 @@
+         {
+             neutron_client_clamp_source_to_buffer(client);
+             ERR("Failed to create client wl_subsurface\n");
++            neutron_client_park(client);
+             return;
+         }
+         /* Present contents independently of the parent surface. */

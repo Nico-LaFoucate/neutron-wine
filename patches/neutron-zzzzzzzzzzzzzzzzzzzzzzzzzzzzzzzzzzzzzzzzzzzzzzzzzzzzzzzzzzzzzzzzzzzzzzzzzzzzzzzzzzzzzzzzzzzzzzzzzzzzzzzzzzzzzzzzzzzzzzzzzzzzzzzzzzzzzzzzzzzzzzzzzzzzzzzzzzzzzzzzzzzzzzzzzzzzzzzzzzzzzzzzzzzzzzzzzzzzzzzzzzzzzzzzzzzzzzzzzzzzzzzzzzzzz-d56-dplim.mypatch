@@ -1,0 +1,449 @@
+win32u, winewayland: the limit for nested WM_DPICHANGED heals by itself, and a window's place after a scale change is judged when it is carried out
+
+Repairs d55.
+1. The limit for nested WM_DPICHANGED kept a chain of the messages being answered. A handler left by longjmp or an exception never took its entry out:
+that message never came again, and the chain pointed into a dead stack frame. A handler that runs a message loop of its own lost real changes of the scale
+(100 -> 175 -> 100 -> 175 % within 9 s: 168, 96 and nothing more). Now each thread counts: more than 8 messages caused by moves of one window, each less
+than 100 ms after the one before, are not sent; after a pause of 100 ms it starts afresh. Changes of the scale itself are never dropped. A dropped message
+does not count as told, so the next one starts from the dpi the program knows, and after a live change the program is told once more if it ended on another dpi.
+2. A system-aware program that sizes its window in WM_DISPLAYCHANGE: its new place was chosen by the desktop process with the old size. 700 wide it was the
+second monitor's, 640 wide the first one's, and the window jumped there. The window's thread now places it, after WM_DISPLAYCHANGE, and judges the place
+again with the size it has then: it stays when the place would be another monitor's.
+3. A program that is busy while the scale changes several times carries out the moves late and one by one. The desktop process knew only the last place and took
+the window's place for the user's: at 100 % again it was at 2559 instead of 2120. It now remembers the places of the last changes, and a place that was made for
+another scale than the monitor has by then is left out.
+4. On a busy machine the commit of a new size could place the frame after the scale had changed and before the window's thread had been told that the window
+cannot follow (2000 -> 2823, 1 of 40 changes). Such a placement now waits for that message.
+
+How tested. Nested KWin, software rendering, second monitor 100 <-> 125/150/175 %. Handler that runs its own loop for 9 s: 168, 96, 168 (d55: 168, 96). Handler left by
+longjmp or by an exception: 12 of 12 changes told in each. From maximized, another rect as the answer: 9 messages of the window (before d55: 67). Program that sizes its window in
+WM_DISPLAYCHANGE, 200 px from the edge: 12 of 12 states on its own monitor and at home at 100 % (d55: on the first monitor at 175 % 7 of 7 times). Program with owned windows, busy
+for 0.9 s, bursts of five changes: at home 5 of 5 (d55: 0 of 10). System-aware window near the edge, random changes: 0 of 40 single and 0 of 60 bursts wrong; the same with eight
+busy loops on 12 cores: 0 of 64. Photoshop 2026 un-maximized, one round trip: right, menu clicks 6 of 6. Popups as d55 (monitor 1: 0 of 40
+wrong, monitor 2: 9 of 40, small popups without an owner). Regression set right; user32 win tests, 64 and 32 bit: win.c:9202 as in 277, and 1787, see below.
+Not tested: a graphics card, a real desk, GNOME.
+
+What stays, worse than runtime 277: a system-aware or unaware program that makes its own window smaller while a monitor right of the first one is at 175 %
+(700x500 -> 600x400 at 2120,150, 200 px from the edge; corner5.py, 1 of 1 each). In its coordinates the window then counts as the first monitor's (1297,150),
+the frame stays at 2120,150, and later changes of the scale no longer bring the two together. 277 has it right at each return to 100 %.
+user32 win tests, 32 bit: win.c:1787 (a Z order check) failed in 2 of 3 runs with this patch, in 1 of 5 with 278, and is in older 276 and 277 logs too: not from here.
+
+Kill switches as before: NEUTRON_DPICHG_NEST=0 (1), NEUTRON_SCALE_STATE=0 (2, 3, 4). Needs d55. Files: win32u/window.c, winewayland.drv/{window.c,waylanddrv.h}.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -3321,17 +3321,21 @@
+  * on the 1080-tall screen. Sent after the move (the previous order), the notification came too late for that.
+  * A maximized window keeps its monitor's maximized rect, the move's rect, as its suggestion (pm-move-monitor);
+  * the caller's size, which is the compositor's frame for a KWin move, is what the move then applies. */
+-/* NEUTRON dpichg-nest: a program that answers WM_DPICHANGED with a placement on a monitor of the dpi it comes from got the
+- * messages for both dpis in turn, nested, until the stack or its own guard ended it (MEASURED: 65 in 20 ms, on a live change of
+- * a second monitor's scale). A window is not told a change of dpis again while it is still answering that same change.
+- * Kill switch NEUTRON_DPICHG_NEST=0. */
+-struct dpichg_scope { struct dpichg_scope *prev; HWND hwnd; UINT from, to; };
+-static __thread struct dpichg_scope *dpichg_scopes;
++/* NEUTRON dpichg-limit: a program that answers WM_DPICHANGED with a placement on a monitor of the dpi it comes from got the
++ * messages for both dpis in turn, nested, until the stack or its own guard ended it (MEASURED: 65 in 20 ms). More than
++ * DPICHG_LIMIT messages caused by moves of one window, each less than DPICHG_PAUSE ms after the one before, are not sent;
++ * after such a pause it starts afresh. No state that a handler must put back: one may take seconds, or be left by an
++ * exception or longjmp. A dropped message is not counted as told, so the next change starts from the dpi the program knows.
++ * Changes of the scale itself are never dropped. Kill switch NEUTRON_DPICHG_NEST=0. */
++#define DPICHG_LIMIT 8
++#define DPICHG_PAUSE 100
++static __thread struct { HWND hwnd; DWORD time; UINT count; } dpichg_sent[4];
+ 
+-static BOOL dpichg_enter( struct dpichg_scope *scope, HWND hwnd, UINT from, UINT to )
++static BOOL dpichg_limit( HWND hwnd, UINT old_raw, UINT raw )
+ {
+     static int on = -1;
+-    struct dpichg_scope *s;
++    DWORD now = NtGetTickCount();
++    UINT i, slot = 0;
+ 
+     if (on < 0)
+     {
+@@ -3339,19 +3343,31 @@
+         on = !e || e[0] != '0';
+         if (!on) ERR( "neutron-gateresolved: NEUTRON_DPICHG_NEST = 0 (environment)\n" );
+     }
+-    for (s = dpichg_scopes; on && s; s = s->prev)
+-        if (s->hwnd == hwnd && s->from == from && s->to == to) return FALSE;
+-    scope->prev = dpichg_scopes;
+-    scope->hwnd = hwnd;
+-    scope->from = from;
+-    scope->to = to;
+-    dpichg_scopes = scope;
+-    return TRUE;
++    if (!on) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(dpichg_sent); i++)
++    {
++        if (dpichg_sent[i].hwnd == hwnd) { slot = i; break; }
++        if (now - dpichg_sent[i].time > now - dpichg_sent[slot].time) slot = i;   /* the oldest */
++    }
++    if (dpichg_sent[slot].hwnd != hwnd || now - dpichg_sent[slot].time >= DPICHG_PAUSE)
++    {
++        dpichg_sent[slot].hwnd = hwnd;
++        dpichg_sent[slot].count = 0;
++    }
++    if (dpichg_sent[slot].count >= DPICHG_LIMIT)
++    {
++        if (dpichg_sent[slot].count++ == DPICHG_LIMIT)
++            ERR( "neutron-dpichg: hwnd=%p dpi %u->%u: %u messages in a row, no more for now\n", hwnd, old_raw, raw, DPICHG_LIMIT );
++        neutron_told_dpi( hwnd, old_raw, FALSE );
++        return TRUE;
++    }
++    dpichg_sent[slot].count++;
++    dpichg_sent[slot].time = now;
++    return FALSE;
+ }
+ 
+-static void pm_move_dpi_changed( HWND hwnd, RECT pending, UINT old_raw, UINT raw, UINT swp_flags )
++static void pm_move_dpi_changed( HWND hwnd, RECT pending, UINT old_raw, UINT raw, UINT swp_flags, BOOL live )
+ {
+-    struct dpichg_scope scope;
+     RECT suggested = pending, old_rect;
+     int w = pending.right - pending.left, h = pending.bottom - pending.top;
+     UINT context = get_window_dpi_awareness_context( hwnd );
+@@ -3363,7 +3379,7 @@
+     if (old_raw == raw) return;
+     get_window_rect_rel( hwnd, COORDS_PARENT, &old_rect, get_thread_dpi() );
+     if (neutron_dpichg_skip_unplaced() && IsRectEmpty( &old_rect )) return; /* first placement, not a move (dpichg-skip-unplaced) */
+-    if (!dpichg_enter( &scope, hwnd, old_raw, raw )) return;   /* NEUTRON dpichg-nest */
++    if (!live && dpichg_limit( hwnd, old_raw, raw )) return;   /* NEUTRON dpichg-limit */
+ 
+     if (!(neutron_pm_move_monitor_enabled() && maximized))
+     {
+@@ -3387,7 +3403,6 @@
+     if (neutron_dpi_child_notify()) neutron_dpi_notify_children( hwnd, WM_DPICHANGED_BEFOREPARENT, TRUE, 0 );
+     send_message( hwnd, WM_DPICHANGED, MAKELONG( raw, raw ), (LPARAM)&suggested );
+     if (neutron_dpi_child_notify()) neutron_dpi_notify_children( hwnd, WM_DPICHANGED_AFTERPARENT, FALSE, 0 );
+-    dpichg_scopes = scope.prev;
+ }
+ 
+ /* NEUTRON live-scale-keepmax: After Effects 2027 lost its maximized state at every change of its monitor's scale and was
+@@ -3465,7 +3480,11 @@
+         /* NEUTRON live-scale-keepmax */
+         live_scale_max_hwnd = (get_window_long( hwnd, GWL_STYLE ) & WS_MAXIMIZE) ? hwnd : 0;
+         live_scale_max_rect = rect;
+-        pm_move_dpi_changed( hwnd, rect, old_raw, raw, 0 );
++        pm_move_dpi_changed( hwnd, rect, old_raw, raw, 0, TRUE );
++        /* NEUTRON dpichg-limit: when messages were dropped meanwhile the program may know another dpi than the window ended on */
++        if (is_window( hwnd ) && (old_raw = neutron_told_dpi( hwnd, 0, TRUE )) && get_win_monitor_dpi( hwnd, &raw ) &&
++            old_raw != raw && get_window_rect( hwnd, &rect, get_thread_dpi() ))
++            pm_move_dpi_changed( hwnd, rect, old_raw, raw, 0, TRUE );
+         live_scale_max_hwnd = prev_hwnd;
+         live_scale_max_rect = prev_rect;
+     }
+@@ -4156,8 +4175,7 @@
+             !(neutron_dpichg_skip_unplaced() && IsRectEmpty( &old_rects.window )) &&
+             NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( get_window_dpi_awareness_context( hwnd ) ))
+         {
+-            struct dpichg_scope scope;   /* NEUTRON dpichg-nest */
+-            BOOL tell = dpichg_enter( &scope, hwnd, old_raw_dpi, raw_dpi );
++            BOOL tell = !dpichg_limit( hwnd, old_raw_dpi, raw_dpi );   /* NEUTRON dpichg-limit */
+             RECT suggested = new_rects->window;
+             int w = suggested.right - suggested.left, h = suggested.bottom - suggested.top;
+             /* suggest a rect scaled by the dpi ratio (keep the window physically the same size),
+@@ -4178,7 +4196,6 @@
+             if (tell && neutron_dpi_child_notify()) neutron_dpi_notify_children( hwnd, WM_DPICHANGED_BEFOREPARENT, TRUE, 0 );
+             if (tell) send_message( hwnd, WM_DPICHANGED, MAKELONG( raw_dpi, raw_dpi ), (LPARAM)&suggested );
+             if (tell && neutron_dpi_child_notify()) neutron_dpi_notify_children( hwnd, WM_DPICHANGED_AFTERPARENT, FALSE, 0 );
+-            if (tell) dpichg_scopes = scope.prev;
+         }
+     }
+ 
+@@ -6315,7 +6332,7 @@
+             pm_move_dpi_keep( &pm_move_scope );
+         /* always called otherwise: it records the scope to restore at done (a nested SetWindowPos must not drop its caller's) */
+         else if (pm_move_dpi_enter( winpos->hwnd, pending, &pm_move_scope, &old_raw, &new_raw ))
+-            pm_move_dpi_changed( winpos->hwnd, pending, old_raw, new_raw, winpos->flags );
++            pm_move_dpi_changed( winpos->hwnd, pending, old_raw, new_raw, winpos->flags, FALSE );
+     }
+ 
+     if (!calc_winpos( winpos, &old_rects, &new_rects )) goto done;
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -136,6 +136,9 @@
+     /* NEUTRON live-scale: the user changed the scale of the monitor this top-level is on; wparam old, lparam new dpi
+      * (posted from the desktop process, see window.c neutron_live_scale_broadcast) */
+     WM_WAYLAND_MONITOR_DPI,
++    /* NEUTRON scale-group: the window's place after a change of its monitor's scale (wparam its new dpi, lparam the
++     * place in the window's coordinates; posted before WM_WAYLAND_MONITOR_DPI, see window.c neutron_scale_place) */
++    WM_WAYLAND_SCALE_PLACE,
+ };
+ 
+ /* NEUTRON frame-fit: why WM_WAYLAND_FRAME_FIT was posted (wparam) */
+@@ -599,8 +602,11 @@
+     DWORD neutron_kp_drag, neutron_kp_time, neutron_kp_n;
+     /* NEUTRON scale-group: Win32 place (own coordinates) of a window that could not go with its monitor at the last change of the
+      * scale: as long as it is there the place says nothing about the monitor, and the frame is not put there */
+-    BOOL neutron_scale_refused;
++    BOOL neutron_scale_refused, neutron_scale_misplaced;
+     POINT neutron_scale_refused_at;
++    /* and the monitor (raw corner, dpi) its frame was placed for last */
++    POINT neutron_scale_corner;
++    UINT neutron_scale_dpi;
+     BOOL neutron_sd_due;   /* NEUTRON snap-drag-keep: the in-move read waits for the restore's commit */
+     /* NEUTRON crop-place (window.c): the conversion kwin-place last used for this xdg_toplevel (output, its logical
+      * corner, the Win32 point at that corner and px per logical px; scale 0 = none yet), so a commit that changes the
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -7080,6 +7080,38 @@
+     return on && (NtUserGetAsyncKeyState(VK_LBUTTON) & 0x8000);
+ }
+ 
++static BOOL neutron_scale_state_on(void);
++
++/* NEUTRON scale-group: corner (raw pixels) and dpi of the monitor the window is on; 0: none */
++static UINT neutron_scale_monitor(HWND hwnd, POINT *corner)
++{
++    UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE), x = 0, y = 0;
++    HMONITOR monitor = NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++    MONITORINFO mi = {.cbSize = sizeof(mi)};
++
++    if (!monitor || !NtUserGetMonitorInfo(monitor, &mi) || !NtUserGetDpiForMonitor(monitor, 0, &x, &y)) x = 0;
++    corner->x = mi.rcMonitor.left;
++    corner->y = mi.rcMonitor.top;
++    NtUserSetThreadDpiAwarenessContext(context);
++    return x;
++}
++
++/* the frame is placed for this monitor and scale, or the change of the scale has been dealt with */
++static void neutron_scale_placed(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    POINT corner = {0};
++    UINT dpi = neutron_scale_monitor(hwnd, &corner);
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface)
++    {
++        data->wayland_surface->neutron_scale_dpi = dpi;
++        data->wayland_surface->neutron_scale_corner = corner;
++    }
++    wayland_win_data_release(data);
++}
++
+ /* Win32 -> KWin for a mapped toplevel: the frame goes to the Win32 rect (verify: only when it is elsewhere) */
+ static void neutron_kp_place(HWND hwnd, const char *why, BOOL verify)
+ {
+@@ -7096,6 +7128,7 @@
+     uint32_t center_out = 0;
+ 
+     if (!neutron_kwin_place_on()) return;
++    neutron_scale_placed(hwnd);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     data->neutron_kp_posted = FALSE;
+     if (neutron_kp_usable(surface = data->wayland_surface))
+@@ -7790,18 +7823,27 @@
+     if (post) NtUserPostMessage(top, WM_WAYLAND_KWIN_READBACK, 4, 0);
+ }
+ 
+-/* NEUTRON scale-group: the window still is where it could not follow its monitor from (see neutron_scale_state_place) */
++/* NEUTRON scale-group: the window still is where it could not follow its monitor from (see neutron_scale_state_place), or the
++ * scale of its monitor changed since its frame was placed and WM_WAYLAND_MONITOR_DPI, which says whether it can, is still to come
++ * (MEASURED on a busy machine: 100 -> 175 %, the size commit came first and the frame went from 2000 to 2823) */
+ static BOOL neutron_scale_refused(HWND hwnd)
+ {
++    BOOL aware = NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE(NtUserGetWindowDpiAwarenessContext(hwnd));
+     struct wayland_win_data *data;
++    POINT corner = {0};
+     RECT rect = {0};
+     BOOL ret = FALSE;
++    UINT dpi = aware ? 0 : neutron_scale_monitor(hwnd, &corner);
+ 
+     NtUserGetWindowRect(hwnd, &rect, NtUserGetDpiForWindow(hwnd));
+     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+     if (data->wayland_surface && data->wayland_surface->neutron_scale_refused)
+         ret = data->wayland_surface->neutron_scale_refused_at.x == rect.left &&
+               data->wayland_surface->neutron_scale_refused_at.y == rect.top;
++    if (data->wayland_surface && dpi && data->wayland_surface->neutron_scale_dpi && neutron_scale_state_on() &&
++        data->wayland_surface->neutron_scale_dpi != dpi && data->wayland_surface->neutron_scale_corner.x == corner.x &&
++        data->wayland_surface->neutron_scale_corner.y == corner.y)
++        ret = TRUE;
+     wayland_win_data_release(data);
+     return ret;
+ }
+@@ -8348,7 +8390,7 @@
+ struct neutron_live_scale { HWND hwnd; POINT corner; UINT dpi; UINT win_dpi; RECT rect;
+     /* NEUTRON scale-group: the new dpi (0: no change), the owner on top of the chain, the place in points on the monitor, the
+      * rect now and the one to go to in the window's coordinates, and whether that one counts as this monitor's */
+-    UINT changed; HWND owner; double x, y; RECT cur, target; BOOL fits; };
++    UINT changed; HWND owner; double x, y; RECT cur, target; BOOL fits, stays; };
+ 
+ static BOOL neutron_live_scale_on(void)
+ {
+@@ -8416,10 +8458,26 @@
+ /* NEUTRON scale-group (desktop process): where the windows placed below really are. A refused window's Win32 place says nothing
+  * about its place on the monitor any more, and a placement is carried out by the window's own thread, later than the next
+  * change when several come quickly: working from the rect alone made the next change carry the error on (MEASURED: 2000 ->
+- * 2823 after 100 -> 175 -> 100 %). Valid as long as the window is where it was then or where it was sent. */
+-struct neutron_scale_known { HWND hwnd; POINT was, sent; double x, y; };
++ * 2823 after 100 -> 175 -> 100 %). Valid as long as the window is where it was then or where it was sent; a busy program
++ * carries out several of these late, one by one, so all places of the last changes count (MEASURED: busy for 0.9 s, five
++ * changes: 2120 -> 2559; with a table of only the last one). An older one than that is forgotten after ten seconds. */
++struct neutron_scale_known { HWND hwnd; struct { POINT pos; DWORD time; } places[16]; UINT count; double x, y; };
+ static struct neutron_scale_known neutron_scale_known[64];
+ 
++static BOOL neutron_scale_is_known(const struct neutron_scale_known *known, const RECT *cur)
++{
++    DWORD now = NtGetTickCount();
++    UINT i, n = min(known->count, ARRAY_SIZE(known->places));
++
++    for (i = 1; i <= n; i++)   /* the last two: where it was and where it was sent at the last change */
++    {
++        UINT k = (known->count - i) % ARRAY_SIZE(known->places);
++        if (known->places[k].pos.x == cur->left && known->places[k].pos.y == cur->top &&
++            (i <= 2 || now - known->places[k].time < 10000)) return TRUE;
++    }
++    return FALSE;
++}
++
+ /* the window's new place in its own coordinates: FALSE when it would count as another monitor's there */
+ static BOOL neutron_scale_state_target(struct neutron_live_scale *before, const struct neutron_live_scale *now)
+ {
+@@ -8435,8 +8493,7 @@
+     before->y = (before->rect.top - before->corner.y) * 96.0 / before->dpi;
+     for (i = 0; i < ARRAY_SIZE(neutron_scale_known); i++)
+         if (neutron_scale_known[i].hwnd == before->hwnd) known = &neutron_scale_known[i];
+-    if (known && ((known->was.x == cur.left && known->was.y == cur.top) ||
+-                  (known->sent.x == cur.left && known->sent.y == cur.top)))
++    if (known && neutron_scale_is_known(known, &cur))
+     {
+         before->x = known->x;
+         before->y = known->y;
+@@ -8463,11 +8520,17 @@
+     for (i = 0; i < ARRAY_SIZE(neutron_scale_known); i++)
+         if (neutron_scale_known[i].hwnd == entry->hwnd) known = &neutron_scale_known[i];
+     if (!known) known = &neutron_scale_known[next++ % ARRAY_SIZE(neutron_scale_known)];
++    if (known->hwnd != entry->hwnd || !neutron_scale_is_known(known, &entry->cur)) known->count = 0;
+     known->hwnd = entry->hwnd;
+-    known->was.x = entry->cur.left;
+-    known->was.y = entry->cur.top;
+-    known->sent.x = sent ? entry->target.left : entry->cur.left;
+-    known->sent.y = sent ? entry->target.top : entry->cur.top;
++    for (i = 0; i < 2; i++)
++    {
++        const RECT *rect = i && sent ? &entry->target : &entry->cur;
++        UINT k = known->count++ % ARRAY_SIZE(known->places);
++
++        known->places[k].pos.x = rect->left;
++        known->places[k].pos.y = rect->top;
++        known->places[k].time = NtGetTickCount();
++    }
+     known->x = entry->x;
+     known->y = entry->y;
+ }
+@@ -8487,24 +8550,59 @@
+ {
+     struct neutron_live_scale *entry = &entries[index];
+     BOOL refused = FALSE;
+-    UINT context, i;
++    UINT i;
+ 
+     if (!neutron_scale_state_on() || !entry->win_dpi || !entry->changed) return FALSE;
+     for (i = 0; i < count; i++)
+         if (entries[i].changed && entries[i].win_dpi && !entries[i].fits && entries[i].owner == entry->owner) refused = TRUE;
++    if (abs(entry->target.left - entry->cur.left) + abs(entry->target.top - entry->cur.top) <= 2)
++        entry->target = entry->cur;   /* only rounding */
+     neutron_scale_state_known(entry, !refused);
+-    if (abs(entry->target.left - entry->cur.left) + abs(entry->target.top - entry->cur.top) <= 2) return refused;
+-    ERR("neutron-scale-state: hwnd=%p %s -> %ld,%ld%s\n", entry->hwnd, wine_dbgstr_rect(&entry->cur),
+-        (long)entry->target.left, (long)entry->target.top,
+-        refused ? " would be another monitor's place (or an owned window's would): stays" : "");
++    if (!EqualRect(&entry->target, &entry->cur))
++        ERR("neutron-scale-state: hwnd=%p %s -> %ld,%ld%s\n", entry->hwnd, wine_dbgstr_rect(&entry->cur),
++            (long)entry->target.left, (long)entry->target.top,
++            refused ? " would be another monitor's place (or an owned window's would): stays" : "");
+     if (refused) return TRUE;
+-    context = NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(entry->hwnd));
+-    NtUserSetWindowPos(entry->hwnd, 0, entry->target.left, entry->target.top, 0, 0,
+-                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+-    NtUserSetThreadDpiAwarenessContext(context);
++    /* also when it is there already: an older one may still wait to be carried out */
++    NtUserPostMessage(entry->hwnd, WM_WAYLAND_SCALE_PLACE, entry->changed, MAKELONG(entry->target.left, entry->target.top));
+     return FALSE;
+ }
+ 
++/* window thread: the program has had WM_DISPLAYCHANGE by now and may have sized its window in it. MEASURED: 700 wide the place
++ * was this monitor's, 640 wide the other's, and the window jumped there. So the place is judged again with the size of now: it
++ * must be on a monitor of the dpi it was made for (monitors of the same dpi do not overlap). That also leaves out a place that
++ * comes too late, after another change, because the program was busy. */
++static void neutron_scale_place(HWND hwnd, UINT dpi, POINT place)
++{
++    struct wayland_win_data *data;
++    UINT context, x = 0, y = 0;
++    HMONITOR monitor;
++    RECT rect, cur;
++    BOOL ok;
++
++    context = NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(hwnd));
++    if (NtUserGetWindowRect(hwnd, &cur, NtUserGetDpiForWindow(hwnd)))
++    {
++        rect = cur;
++        OffsetRect(&rect, place.x - rect.left, place.y - rect.top);
++        monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
++        NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++        ok = monitor && NtUserGetDpiForMonitor(monitor, 0, &x, &y) && x == dpi;
++        NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(hwnd));
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            if (data->wayland_surface) data->wayland_surface->neutron_scale_misplaced = !ok;
++            wayland_win_data_release(data);
++        }
++        if (!ok) ERR("neutron-scale-state: hwnd=%p %s is not a place on a monitor of dpi %u now: stays\n", hwnd,
++                     wine_dbgstr_rect(&rect), dpi);
++        else if (cur.left != place.x || cur.top != place.y)
++            NtUserSetWindowPos(hwnd, 0, place.x, place.y, 0, 0,
++                               SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
++    }
++    NtUserSetThreadDpiAwarenessContext(context);
++}
++
+ /* NEUTRON scale-displaychange (desktop process): a changed scale is a changed display, and every top-level window is told so.
+  * Here only the desktop window was. Photoshop 2026 keeps a list of the monitors with their dpi and renews it on that message:
+  * without it the live WM_DPICHANGED changed nothing, its bars and its window kept their pixels (MEASURED: 1975x1082 px, shown
+@@ -8547,13 +8645,12 @@
+     for (i = 0; i < count; i++)
+         if (before[i].changed) break;
+     if (i < count) neutron_scale_display_change();
++    for (i = 0; i < count; i++)   /* all windows are placed before the first one is told */
++        if (before[i].changed) before[i].stays = neutron_scale_state_place(before, count, i);
+     for (i = 0; i < count; i++)
+         if (before[i].changed)
+-        {
+-            BOOL stays = neutron_scale_state_place(before, count, i);
+             NtUserPostMessage(before[i].hwnd, WM_WAYLAND_MONITOR_DPI, before[i].dpi,
+-                              before[i].changed | (stays ? NEUTRON_SCALE_STAYS : 0));
+-        }
++                              before[i].changed | (before[i].stays ? NEUTRON_SCALE_STAYS : 0));
+     NtUserSetThreadDpiAwarenessContext(context);
+     free(before);
+ }
+@@ -8632,10 +8729,13 @@
+     before = data->rects.window;
+     wayland_win_data_release(data);
+     NtUserGetWindowRect(hwnd, &place, NtUserGetDpiForWindow(hwnd));
++    neutron_scale_placed(hwnd);
+     if ((data = wayland_win_data_get(hwnd)))   /* NEUTRON scale-group */
+     {
+         if (data->wayland_surface)
+         {
++            if (data->wayland_surface->neutron_scale_misplaced) stays = TRUE;
++            data->wayland_surface->neutron_scale_misplaced = FALSE;
+             data->wayland_surface->neutron_scale_refused = stays;
+             data->wayland_surface->neutron_scale_refused_at.x = place.left;
+             data->wayland_surface->neutron_scale_refused_at.y = place.top;
+@@ -8732,6 +8832,12 @@
+         }
+         neutron_maxfollow_broadcast();   /* NEUTRON maxfollow */
+         return 0;
++    case WM_WAYLAND_SCALE_PLACE:   /* NEUTRON scale-group */
++    {
++        POINT place = {(short)LOWORD(lp), (short)HIWORD(lp)};
++        neutron_scale_place(hwnd, (UINT)wp, place);
++        return 0;
++    }
+     case WM_WAYLAND_MONITOR_DPI:
+         neutron_live_scale(hwnd, (UINT)wp, LOWORD(lp), !!(lp & NEUTRON_SCALE_STAYS));
+         return 0;

@@ -1,0 +1,831 @@
+opencl: share D3D11 objects with ROCm through GPU memory.
+
+cl_khr_d3d11_sharing copied every acquired and released object through host
+memory on AMD, because ROCm's OpenCL can't import D3D11 textures. For a 4K RGBA8
+frame that is 12 ms per acquire + release.
+
+Now DXVK (external/patches/dxvk/0017) creates a linear buffer in exportable
+Vulkan memory and copies the resource to it on the GPU. The unix side opens the
+buffer's file descriptor and maps it with ROCr's hsa_amd_interop_map_buffer(),
+and an HSA copy moves it to or from the cl_mem. Nothing goes through host memory.
+
+Whether this is possible is decided once per context, before anything is
+allocated: our DXVK, ROCm's OpenCL with a single device, and the GPU ROCr will
+copy with at the PCI address of the D3D11 device. When that cannot be told, or
+when a later copy fails or does not finish within 5 seconds, the objects use the
+host copies.
+
+Off by default for now. NEUTRON_CL_D3D11_LINEAR_SHARE=1 turns it on.
+
+--- a/dlls/opencl/make_opencl
++++ b/dlls/opencl/make_opencl
+@@ -669,6 +669,11 @@
+ }
+ # NEUTRON: not an OpenCL function: delivers the host driver's context notify messages (unix_wrappers.c)
+ print UNIX "    wrap_notify_wait,\n";
++# NEUTRON: ROCm mapping of D3D11 memory (unix_wrappers.c)
++print UNIX "    wrap_linear_share_check,\n";
++print UNIX "    wrap_linear_share_open,\n";
++print UNIX "    wrap_linear_share_copy,\n";
++print UNIX "    wrap_linear_share_close,\n";
+ print UNIX "};\n";
+ 
+ close(UNIX);
+@@ -697,6 +702,33 @@
+     UINT64 user_data;
+ };
+ 
++/* NEUTRON: D3D11 memory mapped by ROCm's runtime (unix_wrappers.c, cl_khr_d3d11_sharing) */
++struct linear_share_check_params
++{
++    cl_context context;
++    UINT domain, bus, device, function;   /* the GPU D3D11 runs on */
++};
++
++struct linear_share_open_params
++{
++    cl_context context;
++    HANDLE memory;       /* NT handle of the exported Vulkan memory */
++    UINT64 size;
++    UINT64* share;
++    cl_mem* buffer;      /* device memory of the context, copied to and from the shared memory */
++};
++
++struct linear_share_copy_params
++{
++    UINT64 share;
++    uint32_t to_cl;
++};
++
++struct linear_share_close_params
++{
++    UINT64 share;
++};
++
+ EOF
+ ;
+ 
+@@ -707,6 +739,10 @@
+     print UNIXHEADER "    unix_$_,\n";
+ }
+ print UNIXHEADER "    unix_notify_wait,\n";
++print UNIXHEADER "    unix_linear_share_check,\n";
++print UNIXHEADER "    unix_linear_share_open,\n";
++print UNIXHEADER "    unix_linear_share_copy,\n";
++print UNIXHEADER "    unix_linear_share_close,\n";
+ print UNIXHEADER "};\n";
+ 
+ close(UNIXHEADER);
+--- a/dlls/opencl/pe_d3d11.c
++++ b/dlls/opencl/pe_d3d11.c
+@@ -105,6 +105,22 @@
+ struct IDXGIVkInteropAdapter { const IDXGIVkInteropAdapterVtbl *lpVtbl; };
+ DEFINE_GUID( IID_IDXGIVkInteropAdapter, 0x3a6d8f2c, 0xb0e8, 0x4ab4, 0xb4, 0xdc, 0x4f, 0xd2, 0x48, 0x91, 0xbf, 0xa5 );
+ 
++/* private interface of our DXVK (d3d11_neutron_share.h) */
++typedef struct INeutronLinearShare INeutronLinearShare;
++typedef struct INeutronLinearShareVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( INeutronLinearShare *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( INeutronLinearShare *iface );
++    ULONG (WINAPI *Release)( INeutronLinearShare *iface );
++    HRESULT (WINAPI *CreateLinearBuffer)( INeutronLinearShare *iface, UINT size, ID3D11Buffer **buffer, HANDLE *memory,
++                                          UINT64 *memory_size, void **token );
++    void (WINAPI *DestroyLinearBuffer)( INeutronLinearShare *iface, void *token );
++    HRESULT (WINAPI *CopyTexture)( INeutronLinearShare *iface, ID3D11DeviceContext *context, ID3D11Buffer *buffer,
++                                   ID3D11Resource *texture, UINT subresource, BOOL to_buffer );
++} INeutronLinearShareVtbl;
++struct INeutronLinearShare { const INeutronLinearShareVtbl *lpVtbl; };
++DEFINE_GUID( IID_INeutronLinearShare, 0x5d0c1c0e, 0x6f0a, 0x4b1f, 0x9a, 0x36, 0x3f, 0x6f, 0x2f, 0x1f, 0x7c, 0x21 );
++
+ struct gpu_id
+ {
+     UINT vendor;
+@@ -123,6 +139,7 @@
+     ID3D11DeviceContext *immediate;
+     ID3D11Multithread *multithread;
+     LONG mems;                    /* shared memory objects still alive */
++    BOOL linear_share;            /* device-only copies are possible, see linear_share_supported */
+     BOOL released;                /* the application released it at least once */
+ };
+ 
+@@ -140,6 +157,12 @@
+     ID3D11Resource *staging;
+     cl_mem host_buffer;           /* CL_MEM_ALLOC_HOST_PTR, tightly packed copy of the object, see copy_to_host */
+     size_t element_size;          /* bytes per texel (1 for buffers) */
++    BOOL linear_tried;
++    UINT64 linear_share;          /* unix side of the shared linear memory, 0: copies through host memory */
++    ID3D11Buffer *linear_buffer;  /* D3D11 side; host_buffer is then its OpenCL counterpart in device memory */
++    void *linear_token;
++    INeutronLinearShare *linear;
++    ID3D11Query *linear_query;
+     BOOL acquired;
+     BOOL released;
+ };
+@@ -536,9 +559,10 @@
+ }
+ 
+ /* called with d3d11_cs held: take the objects nobody but us references any more off the lists */
+-static void collect_unused_objects( struct list *mems, struct list *contexts )
+-{
+-    struct d3d11_context *context, *next_context;
++static void destroy_linear_share( struct d3d11_mem *mem );
++
++static void collect_unused_mems( struct list *mems )
++{
+     struct d3d11_mem *mem, *next_mem;
+     cl_uint count;
+ 
+@@ -547,8 +571,14 @@
+         if (!mem->released || host_mem_refcount( mem->mem, &count ) || count > 1) continue;
+         list_remove( &mem->entry );
+         list_add_tail( mems, &mem->entry );
+-        mem->context->mems--;
+-    }
++    }
++}
++
++static void collect_unused_contexts( struct list *contexts )
++{
++    struct d3d11_context *context, *next_context;
++    cl_uint count;
++
+     LIST_FOR_EACH_ENTRY_SAFE( context, next_context, &d3d11_contexts, struct d3d11_context, entry )
+     {
+         if (!context->released || context->mems || host_context_refcount( context->context, &count ) || count > 1)
+@@ -558,21 +588,31 @@
+     }
+ }
+ 
+-static void free_unused_objects( struct list *mems, struct list *contexts )
+-{
+-    struct d3d11_context *context, *next_context;
++static void free_unused_mems( struct list *mems )
++{
+     struct d3d11_mem *mem, *next_mem;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( mem, next_mem, mems, struct d3d11_mem, entry )
+     {
+         TRACE( "freeing memory object %p\n", mem->mem );
+         if (mem->staging) ID3D11Resource_Release( mem->staging );
++        if (mem->linear) destroy_linear_share( mem );
+         if (mem->host_buffer) host_release_mem( mem->host_buffer );
+         ID3D11Resource_Release( mem->resource );
+         host_release_mem( mem->mem );
+         InterlockedDecrement( &d3d11_objects );
++        /* only now: destroy_linear_share uses the context, another thread may free it as soon as mems is 0 */
++        EnterCriticalSection( &d3d11_cs );
++        mem->context->mems--;
++        LeaveCriticalSection( &d3d11_cs );
+         free( mem );
+     }
++}
++
++static void free_unused_contexts( struct list *contexts )
++{
++    struct d3d11_context *context, *next_context;
++
+     LIST_FOR_EACH_ENTRY_SAFE( context, next_context, contexts, struct d3d11_context, entry )
+     {
+         TRACE( "freeing context %p\n", context->context );
+@@ -590,9 +630,14 @@
+     struct list mems = LIST_INIT( mems ), contexts = LIST_INIT( contexts );
+ 
+     EnterCriticalSection( &d3d11_cs );
+-    collect_unused_objects( &mems, &contexts );
++    collect_unused_mems( &mems );
+     LeaveCriticalSection( &d3d11_cs );
+-    free_unused_objects( &mems, &contexts );
++    free_unused_mems( &mems );
++
++    EnterCriticalSection( &d3d11_cs );
++    collect_unused_contexts( &contexts );
++    LeaveCriticalSection( &d3d11_cs );
++    free_unused_contexts( &contexts );
+ }
+ 
+ static struct d3d11_context *find_context( cl_context handle )
+@@ -635,6 +680,8 @@
+     LeaveCriticalSection( &d3d11_cs );
+     if (mem) release_unused_objects();
+ }
++
++static BOOL linear_share_supported( cl_context context, ID3D11Device *device, const struct gpu_id *adapter );
+ 
+ static cl_int check_context_devices( cl_context context, const struct gpu_id *adapter )
+ {
+@@ -777,6 +824,7 @@
+     record->context = context;
+     record->device = device;
+     record->d3d10 = d3d10;
++    record->linear_share = linear_share_supported( context, device, &id );
+     ID3D11Device_GetImmediateContext( device, &record->immediate );
+     /* our copies go through the application's immediate context, possibly from another thread than its own
+      * D3D11 work: turn on the D3D11 runtime's own locking (ID3D11Multithread) and take it around each use */
+@@ -1339,18 +1387,18 @@
+ 
+     if (!(wait = malloc( (num_events + 1) * sizeof(*wait) ))) return CL_OUT_OF_HOST_MEMORY;
+     if (num_events) memcpy( wait, events, num_events * sizeof(*wait) );
+-    wait[num_events] = unmapped;
++    if (unmapped) wait[num_events++] = unmapped;
+ 
+     if (mem->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+     {
+         struct clEnqueueCopyBuffer_params params = { queue, mem->host_buffer, mem->mem, 0, 0, mem->size,
+-                                                     num_events + 1, wait, &event };
++                                                     num_events, num_events ? wait : NULL, &event };
+         ret = OPENCL_CALL( clEnqueueCopyBuffer, &params );
+     }
+     else
+     {
+         struct clEnqueueCopyBufferToImage_params params = { queue, mem->host_buffer, mem->mem, 0, origin, region,
+-                                                            num_events + 1, wait, &event };
++                                                            num_events, num_events ? wait : NULL, &event };
+         ret = OPENCL_CALL( clEnqueueCopyBufferToImage, &params );
+     }
+     free( wait );
+@@ -1376,6 +1424,183 @@
+                                                             num_events, events, event };
+         return OPENCL_CALL( clEnqueueCopyImageToBuffer, &params );
+     }
++}
++
++/* NEUTRON: device-only copies on ROCm.
++ *
++ * The staging copies below move every frame GPU -> host -> GPU, on the application's display thread. With our DXVK and
++ * ROCm's OpenCL (see linear_share in unix_wrappers.c) the D3D11 resource is copied by the GPU into a linear buffer whose
++ * memory ROCm has mapped, and from there on the GPU to the shared object. Anything else (another OpenCL or D3D11
++ * implementation, dynamic resources, formats DXVK does not copy) keeps the staging copies.
++ * Off by default, NEUTRON_CL_D3D11_LINEAR_SHARE=1 turns this on. */
++static BOOL linear_share_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        const char *env = getenv( "NEUTRON_CL_D3D11_LINEAR_SHARE" );
++        enabled = env && env[0] == '1';
++        if (enabled) WARN( "NEUTRON_CL_D3D11_LINEAR_SHARE: transfers through GPU memory on ROCm\n" );
++    }
++    return enabled;
++}
++
++/* called once per context: our DXVK, and ROCm on the GPU D3D11 uses. When that cannot be told, the answer is no. */
++static BOOL linear_share_supported( cl_context context, ID3D11Device *device, const struct gpu_id *adapter )
++{
++    struct linear_share_check_params params = { context, adapter->domain, adapter->bus, adapter->device, adapter->function };
++    INeutronLinearShare *linear;
++
++    if (!linear_share_enabled() || direct_copy_enabled()) return FALSE;
++    if (!adapter->pci_valid || !adapter->domain_valid) return FALSE;
++    if (FAILED(ID3D11Device_QueryInterface( device, &IID_INeutronLinearShare, (void **)&linear ))) return FALSE;
++    linear->lpVtbl->Release( linear );
++    return !OPENCL_CALL( linear_share_check, &params );
++}
++
++/* the immediate context is locked by the caller */
++static HRESULT copy_d3d11_linear( struct d3d11_mem *mem, BOOL to_linear )
++{
++    ID3D11DeviceContext *immediate = mem->context->immediate;
++    ID3D11Resource *linear = (ID3D11Resource *)mem->linear_buffer;
++
++    if (mem->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
++        return mem->linear->lpVtbl->CopyTexture( mem->linear, immediate, mem->linear_buffer, mem->resource,
++                                                 mem->subresource, to_linear );
++    ID3D11DeviceContext_CopySubresourceRegion( immediate, to_linear ? linear : mem->resource, 0, 0, 0, 0,
++                                               to_linear ? mem->resource : linear, 0, NULL );
++    return S_OK;
++}
++
++/* waits until the GPU finished everything submitted so far */
++static BOOL wait_d3d11_idle( struct d3d11_mem *mem )
++{
++    struct d3d11_context *context = mem->context;
++    ULONGLONG start = GetTickCount64();
++    unsigned int spins = 0;
++    HRESULT hr;
++
++    lock_d3d11( context );
++    ID3D11DeviceContext_End( context->immediate, (ID3D11Asynchronous *)mem->linear_query );
++    ID3D11DeviceContext_Flush( context->immediate );
++    unlock_d3d11( context );
++    for (;;)
++    {
++        lock_d3d11( context );
++        hr = ID3D11DeviceContext_GetData( context->immediate, (ID3D11Asynchronous *)mem->linear_query, NULL, 0,
++                                          D3D11_ASYNC_GETDATA_DONOTFLUSH );
++        unlock_d3d11( context );
++        if (hr == S_OK) return TRUE;
++        if (FAILED(hr) || GetTickCount64() - start > 5000)
++        {
++            ERR( "waiting for D3D11 failed, hr %#lx\n", hr );
++            return FALSE;
++        }
++        if (++spins > 32) Sleep( 0 );
++        else YieldProcessor();
++    }
++}
++
++static void destroy_linear_share( struct d3d11_mem *mem )
++{
++    struct linear_share_close_params params = { mem->linear_share };
++
++    if (mem->linear_query)
++    {
++        if (mem->linear_buffer) wait_d3d11_idle( mem );
++        ID3D11Query_Release( mem->linear_query );
++    }
++    if (mem->linear_share)
++    {
++        mem->host_buffer = NULL;  /* belongs to the share */
++        OPENCL_CALL( linear_share_close, &params );
++    }
++    if (mem->linear_buffer) ID3D11Buffer_Release( mem->linear_buffer );
++    if (mem->linear_token) mem->linear->lpVtbl->DestroyLinearBuffer( mem->linear, mem->linear_token );
++    mem->linear->lpVtbl->Release( mem->linear );
++    mem->linear_query = NULL;
++    mem->linear_share = 0;
++    mem->linear_buffer = NULL;
++    mem->linear_token = NULL;
++    mem->linear = NULL;
++}
++
++/* called by the first acquire: a release always follows an acquire */
++static void create_linear_share( struct d3d11_mem *mem )
++{
++    D3D11_QUERY_DESC query_desc = { D3D11_QUERY_EVENT, 0 };
++    size_t size = host_buffer_size( mem );
++    struct linear_share_open_params params = { mem->context->context, NULL, size, &mem->linear_share, &mem->host_buffer };
++    HANDLE memory = NULL;
++    UINT64 memory_size;
++    NTSTATUS status = STATUS_UNSUCCESSFUL;
++    HRESULT hr;
++
++    if (mem->linear_tried) return;
++    mem->linear_tried = TRUE;
++    if (!mem->context->linear_share || mem->usage != D3D11_USAGE_DEFAULT) return;
++    if (!size || size > 0x7fffffff || mem->host_buffer) return;
++    if (FAILED(ID3D11Device_QueryInterface( mem->context->device, &IID_INeutronLinearShare, (void **)&mem->linear )))
++    {
++        mem->linear = NULL;
++        return;
++    }
++
++    if (SUCCEEDED(hr = mem->linear->lpVtbl->CreateLinearBuffer( mem->linear, size, &mem->linear_buffer, &memory,
++                                                                &memory_size, &mem->linear_token )))
++    {
++        params.memory = memory;
++        status = OPENCL_CALL( linear_share_open, &params );
++        CloseHandle( memory );
++        if (!status) hr = ID3D11Device_CreateQuery( mem->context->device, &query_desc, &mem->linear_query );
++        /* finds out whether DXVK copies this texture; the content is the one the acquire wants anyway */
++        if (!status && SUCCEEDED(hr))
++        {
++            lock_d3d11( mem->context );
++            hr = copy_d3d11_linear( mem, TRUE );
++            unlock_d3d11( mem->context );
++        }
++    }
++    if (status || FAILED(hr))
++    {
++        WARN( "%p uses host memory copies, status %#lx, hr %#lx\n", mem->app_resource, status, hr );
++        destroy_linear_share( mem );
++        return;
++    }
++    TRACE( "%p: %Iu bytes shared on the device\n", mem->app_resource, size );
++}
++
++/* D3D11 resource -> linear buffer -> host_buffer, complete on return */
++static BOOL copy_resource_to_linear( struct d3d11_mem *mem )
++{
++    struct linear_share_copy_params params = { mem->linear_share, TRUE };
++    HRESULT hr;
++
++    lock_d3d11( mem->context );
++    hr = copy_d3d11_linear( mem, TRUE );
++    unlock_d3d11( mem->context );
++    return SUCCEEDED(hr) && wait_d3d11_idle( mem ) && !OPENCL_CALL( linear_share_copy, &params );
++}
++
++/* host_buffer -> linear buffer -> D3D11 resource; D3D11 is done with the linear buffer, the acquire waited for it */
++static BOOL copy_linear_to_resource( struct d3d11_mem *mem )
++{
++    struct linear_share_copy_params params = { mem->linear_share, FALSE };
++    HRESULT hr;
++
++    if (OPENCL_CALL( linear_share_copy, &params )) return FALSE;
++    lock_d3d11( mem->context );
++    hr = copy_d3d11_linear( mem, FALSE );
++    unlock_d3d11( mem->context );
++    return SUCCEEDED(hr);
++}
++
++/* a copy failed: this object uses host memory from now on (linear_tried stays set) */
++static void abandon_linear_share( struct d3d11_mem *mem )
++{
++    WARN( "device copy of %p failed, using host memory copies\n", mem->app_resource );
++    destroy_linear_share( mem );
+ }
+ 
+ /* acquire: D3D11 resource -> staging -> (CPU) host buffer -> (device copy) shared object */
+@@ -1388,6 +1613,13 @@
+     void *host;
+     HRESULT hr;
+ 
++    create_linear_share( mem );
++    if (mem->linear_share)
++    {
++        if (copy_resource_to_linear( mem ) && !copy_host_buffer_to_mem( queue, mem, num_events, events, NULL ))
++            return CL_SUCCESS;
++        abandon_linear_share( mem );
++    }
+     if (direct_copy_enabled()) return copy_to_host_direct( queue, mem, num_events, events );
+     if (!mem->staging && FAILED(create_staging( mem ))) return CL_OUT_OF_RESOURCES;
+     if (!mem->host_buffer && (ret = create_host_buffer( mem ))) return ret;
+@@ -1435,6 +1667,17 @@
+     void *host;
+     HRESULT hr;
+ 
++    if (mem->linear_share)
++    {
++        if (!copy_mem_to_host_buffer( queue, mem, num_events, events, &copied ) && !wait_event( copied )
++                && copy_linear_to_resource( mem ))
++            return CL_SUCCESS;
++        /* the shared object still has the content; the acquire made no staging resource */
++        abandon_linear_share( mem );
++        if (!mem->staging && FAILED(create_staging( mem ))) return CL_OUT_OF_RESOURCES;
++        target = mem->staging;
++        copied = NULL;
++    }
+     if (direct_copy_enabled()) return copy_from_host_direct( queue, mem, num_events, events );
+     if (!target) return CL_OUT_OF_RESOURCES;
+     if (!mem->host_buffer && (ret = create_host_buffer( mem ))) return ret;
+--- a/dlls/opencl/unixlib.h
++++ b/dlls/opencl/unixlib.h
+@@ -818,6 +818,33 @@
+     UINT64 user_data;
+ };
+ 
++/* NEUTRON: D3D11 memory mapped by ROCm's runtime (unix_wrappers.c, cl_khr_d3d11_sharing) */
++struct linear_share_check_params
++{
++    cl_context context;
++    UINT domain, bus, device, function;   /* the GPU D3D11 runs on */
++};
++
++struct linear_share_open_params
++{
++    cl_context context;
++    HANDLE memory;       /* NT handle of the exported Vulkan memory */
++    UINT64 size;
++    UINT64* share;
++    cl_mem* buffer;      /* device memory of the context, copied to and from the shared memory */
++};
++
++struct linear_share_copy_params
++{
++    UINT64 share;
++    uint32_t to_cl;
++};
++
++struct linear_share_close_params
++{
++    UINT64 share;
++};
++
+ enum opencl_funcs
+ {
+     unix_clBuildProgram,
+@@ -908,4 +935,8 @@
+     unix_clUnloadPlatformCompiler,
+     unix_clWaitForEvents,
+     unix_notify_wait,
++    unix_linear_share_check,
++    unix_linear_share_open,
++    unix_linear_share_copy,
++    unix_linear_share_close,
+ };
+--- a/dlls/opencl/unix_private.h
++++ b/dlls/opencl/unix_private.h
+@@ -47,6 +47,10 @@
+ NTSTATUS wrap_clCreateContext( void *args );
+ NTSTATUS wrap_clCreateContextFromType( void *args );
+ NTSTATUS wrap_notify_wait( void *args );
++NTSTATUS wrap_linear_share_check( void *args );
++NTSTATUS wrap_linear_share_open( void *args );
++NTSTATUS wrap_linear_share_copy( void *args );
++NTSTATUS wrap_linear_share_close( void *args );
+ NTSTATUS wrap_clEnqueueNativeKernel( void *args );
+ NTSTATUS wrap_clSetEventCallback( void *args );
+ NTSTATUS wrap_clSetMemObjectDestructorCallback( void *args );
+--- a/dlls/opencl/unix_thunks.c
++++ b/dlls/opencl/unix_thunks.c
+@@ -663,4 +663,8 @@
+     wrap_clUnloadPlatformCompiler,
+     wrap_clWaitForEvents,
+     wrap_notify_wait,
++    wrap_linear_share_check,
++    wrap_linear_share_open,
++    wrap_linear_share_copy,
++    wrap_linear_share_close,
+ };
+--- a/dlls/opencl/unix_wrappers.c
++++ b/dlls/opencl/unix_wrappers.c
+@@ -21,11 +21,15 @@
+ #endif
+ 
+ #include "config.h"
++#include <dlfcn.h>
+ #include <pthread.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
++#include <unistd.h>
+ #include "unix_private.h"
++#include "wine/server.h"
+ #include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(opencl);
+@@ -290,3 +294,281 @@
+     free( lengths );
+     return STATUS_SUCCESS;
+ }
++
++/* NEUTRON: cl_khr_d3d11_sharing without a trip through host memory, for ROCm.
++ *
++ * ROCm's OpenCL has no cl_khr_external_memory, but its runtime below (ROCr, libhsa-runtime64) maps the memory of
++ * another API from a file descriptor: hsa_amd_interop_map_buffer. DXVK gives us a linear buffer in exportable device
++ * memory; the memory is mapped here and copied, on the GPU, to and from an SVM allocation of the OpenCL context, which
++ * is also the buffer object the rest of opencl.dll works with. ROCr's API is used only when ROCm's OpenCL has already
++ * loaded it into the process, so there is no new dependency. */
++#ifdef _WIN64
++
++typedef struct { uint64_t handle; } hsa_agent_t;
++typedef struct { uint64_t handle; } hsa_signal_t;
++
++/* hsa_amd_pointer_info_t, with room for later members */
++struct hsa_pointer_info
++{
++    uint32_t size;
++    uint32_t type;
++    void *agent_base;
++    void *host_base;
++    size_t bytes;
++    void *user_data;
++    hsa_agent_t owner;
++    uint64_t reserved[8];
++};
++#define HSA_POINTER_INFO_SIZE offsetof( struct hsa_pointer_info, reserved )
++#define HSA_EXT_POINTER_TYPE_HSA 1
++#define HSA_SIGNAL_CONDITION_LT 2
++#define HSA_WAIT_STATE_BLOCKED 0
++#define HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY 3
++#define HSA_AMD_AGENT_INFO_BDFID 0xa006
++#define HSA_AMD_AGENT_INFO_DOMAIN 0xa00f
++
++#define LINEAR_SHARE_TIMEOUT 5000  /* ms, as wait_d3d11_idle in pe_d3d11.c */
++
++static struct
++{
++    uint32_t (*init)(void);
++    uint32_t (*system_info)( uint32_t attribute, void *value );
++    uint32_t (*agent_info)( hsa_agent_t agent, uint32_t attribute, void *value );
++    uint32_t (*pointer_info)( const void *ptr, struct hsa_pointer_info *info, void *alloc, uint32_t *count, void *agents );
++    uint32_t (*map)( uint32_t count, hsa_agent_t *agents, int fd, uint32_t flags, size_t *size, void **ptr,
++                     size_t *metadata_size, const void **metadata );
++    uint32_t (*unmap)( void *ptr );
++    uint32_t (*signal_create)( int64_t value, uint32_t count, const hsa_agent_t *consumers, hsa_signal_t *signal );
++    uint32_t (*signal_destroy)( hsa_signal_t signal );
++    void (*signal_store)( hsa_signal_t signal, int64_t value );
++    int64_t (*signal_wait)( hsa_signal_t signal, uint32_t condition, int64_t value, uint64_t timeout, uint32_t state );
++    uint32_t (*copy)( void *dst, hsa_agent_t dst_agent, const void *src, hsa_agent_t src_agent, size_t size,
++                      uint32_t count, const hsa_signal_t *deps, hsa_signal_t signal );
++    void *(*svm_alloc)( cl_context context, cl_bitfield flags, size_t size, cl_uint alignment );
++    void (*svm_free)( cl_context context, void *ptr );
++} hsa;
++
++struct linear_share
++{
++    cl_context context;
++    cl_mem buffer;
++    void *svm;
++    void *mapped;
++    size_t size;
++    hsa_agent_t agent;
++    hsa_signal_t signal;
++    BOOL stuck;           /* a copy did not finish in time and may still be running */
++};
++
++static BOOL hsa_loaded;
++static uint64_t hsa_ticks_per_ms;
++
++static void load_hsa(void)
++{
++    void *lib = dlopen( "libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD );
++    uint64_t frequency = 0;
++
++    if (!lib) return;
++#define LOAD( member, name ) if (!(hsa.member = dlsym( lib, #name ))) { WARN( "%s not found\n", #name ); return; }
++    LOAD( init, hsa_init );
++    LOAD( system_info, hsa_system_get_info );
++    LOAD( agent_info, hsa_agent_get_info );
++    LOAD( pointer_info, hsa_amd_pointer_info );
++    LOAD( map, hsa_amd_interop_map_buffer );
++    LOAD( unmap, hsa_amd_interop_unmap_buffer );
++    LOAD( signal_create, hsa_signal_create );
++    LOAD( signal_destroy, hsa_signal_destroy );
++    LOAD( signal_store, hsa_signal_store_relaxed );
++    LOAD( signal_wait, hsa_signal_wait_scacquire );
++    LOAD( copy, hsa_amd_memory_async_copy );
++#undef LOAD
++    if (!(hsa.svm_alloc = dlsym( RTLD_DEFAULT, "clSVMAlloc" ))) return;
++    if (!(hsa.svm_free = dlsym( RTLD_DEFAULT, "clSVMFree" ))) return;
++    /* a reference of our own; never dropped, OpenCL keeps the runtime for the life of the process */
++    if (hsa.init()) return;
++    if (hsa.system_info( HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &frequency ) || frequency < 1000) return;
++    hsa_ticks_per_ms = frequency / 1000;
++    hsa_loaded = TRUE;
++}
++
++/* the file descriptor behind the NT handle winevulkan made for exported memory */
++static int get_memory_fd( HANDLE memory )
++{
++    unsigned int status, runtime_size = 0;
++    HANDLE object = NULL;
++    void *runtime = NULL;
++    int fd = -1;
++
++    SERVER_START_REQ( d3dkmt_object_query )
++    {
++        req->type   = D3DKMT_RESOURCE;
++        req->global = 0;
++        req->handle = wine_server_obj_handle( memory );
++        status = wine_server_call( req );
++        runtime_size = reply->runtime_size;
++    }
++    SERVER_END_REQ;
++    if (status) return -1;
++    if (runtime_size && !(runtime = malloc( runtime_size ))) return -1;
++
++    SERVER_START_REQ( d3dkmt_object_open )
++    {
++        req->type   = D3DKMT_RESOURCE;
++        req->global = 0;
++        req->handle = wine_server_obj_handle( memory );
++        if (runtime) wine_server_set_reply( req, runtime, runtime_size );
++        status = wine_server_call( req );
++        object = wine_server_ptr_handle( reply->handle );
++    }
++    SERVER_END_REQ;
++    free( runtime );
++    if (status || !object) return -1;
++
++    if (wine_server_handle_to_fd( object, GENERIC_ALL, &fd, NULL )) fd = -1;
++    NtClose( object );
++    return fd;
++}
++
++static void close_share( struct linear_share *share )
++{
++    /* the GPU may still read and write this memory and set the signal: leak them. The mapping has its own reference to
++     * the Vulkan memory, so D3D11 can free its side. */
++    if (share->stuck) return;
++    if (share->mapped) hsa.unmap( share->mapped );
++    if (share->signal.handle) hsa.signal_destroy( share->signal );
++    if (share->buffer) clReleaseMemObject( share->buffer );
++    if (share->svm) hsa.svm_free( share->context, share->svm );
++    free( share );
++}
++
++/* called once per context, before anything is allocated for sharing: is this ROCm, on the GPU D3D11 uses? */
++NTSTATUS wrap_linear_share_check( void *args )
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    struct linear_share_check_params *params = args;
++    struct hsa_pointer_info info = { HSA_POINTER_INFO_SIZE };
++    uint32_t bdf = 0, domain = 0, err;
++    cl_uint devices = 0;
++    void *svm;
++
++    pthread_once( &once, load_hsa );
++    if (!hsa_loaded) return STATUS_NOT_SUPPORTED;
++    if (clGetContextInfo( params->context, CL_CONTEXT_NUM_DEVICES, sizeof(devices), &devices, NULL ) || devices != 1)
++        return STATUS_NOT_SUPPORTED;
++
++    /* only ROCr knows this pointer: another vendor's OpenCL ends here */
++    if (!(svm = hsa.svm_alloc( params->context, CL_MEM_READ_WRITE, 4096, 0 ))) return STATUS_NOT_SUPPORTED;
++    err = hsa.pointer_info( svm, &info, NULL, NULL, NULL );
++    hsa.svm_free( params->context, svm );
++    if (err || info.type != HSA_EXT_POINTER_TYPE_HSA) return STATUS_NOT_SUPPORTED;
++
++    if (hsa.agent_info( info.owner, HSA_AMD_AGENT_INFO_BDFID, &bdf ) ||
++        hsa.agent_info( info.owner, HSA_AMD_AGENT_INFO_DOMAIN, &domain ))
++        return STATUS_NOT_SUPPORTED;
++    if (domain != params->domain || bdf != ((params->bus << 8) | (params->device << 3) | params->function))
++    {
++        WARN( "OpenCL uses GPU %04x:%04x, D3D11 %04x:%02x:%02x.%x\n", domain, bdf, params->domain, params->bus,
++              params->device, params->function );
++        return STATUS_NOT_SUPPORTED;
++    }
++    return STATUS_SUCCESS;
++}
++
++/* only for a context that passed wrap_linear_share_check */
++NTSTATUS wrap_linear_share_open( void *args )
++{
++    struct linear_share_open_params *params = args;
++    struct hsa_pointer_info info = { HSA_POINTER_INFO_SIZE };
++    struct linear_share *share;
++    size_t mapped_size = 0, metadata_size = 0;
++    const void *metadata = NULL;
++    cl_int err;
++    int fd;
++
++    if (!(share = calloc( 1, sizeof(*share) ))) return STATUS_NO_MEMORY;
++    share->context = params->context;
++    share->size = params->size;
++
++    if (!(share->svm = hsa.svm_alloc( params->context, CL_MEM_READ_WRITE, params->size, 0 ))) goto failed;
++    if (hsa.pointer_info( share->svm, &info, NULL, NULL, NULL ) || info.type != HSA_EXT_POINTER_TYPE_HSA) goto failed;
++    share->agent = info.owner;
++    share->buffer = clCreateBuffer( params->context, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR, params->size, share->svm, &err );
++    if (err) share->buffer = NULL;
++    if (!share->buffer || hsa.signal_create( 1, 0, NULL, &share->signal )) goto failed;
++
++    if ((fd = get_memory_fd( params->memory )) < 0)
++    {
++        WARN( "no file descriptor for memory %p\n", params->memory );
++        goto failed;
++    }
++    err = hsa.map( 1, &share->agent, fd, 0, &mapped_size, &share->mapped, &metadata_size, &metadata );
++    close( fd );
++    if (err || mapped_size < params->size)
++    {
++        WARN( "mapping failed, status %#x, size %zu\n", err, mapped_size );
++        if (err) share->mapped = NULL;
++        goto failed;
++    }
++    *params->share = (UINT_PTR)share;
++    *params->buffer = share->buffer;
++    return STATUS_SUCCESS;
++
++failed:
++    close_share( share );
++    return STATUS_UNSUCCESSFUL;
++}
++
++static uint64_t get_time_ms(void)
++{
++    struct timespec ts;
++
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++/* complete when it returns success; the caller serializes the copies of one share and closes it after a failure */
++NTSTATUS wrap_linear_share_copy( void *args )
++{
++    struct linear_share_copy_params *params = args;
++    struct linear_share *share = (struct linear_share *)(UINT_PTR)params->share;
++    void *dst = params->to_cl ? share->svm : share->mapped, *src = params->to_cl ? share->mapped : share->svm;
++    uint64_t start, elapsed = 0;
++    int64_t value;
++
++    hsa.signal_store( share->signal, 1 );
++    if (hsa.copy( dst, share->agent, src, share->agent, share->size, 0, NULL, share->signal )) return STATUS_UNSUCCESSFUL;
++    /* the HSA specification lets a wait return early; a negative value reports a failed copy */
++    start = get_time_ms();
++    do
++    {
++        value = hsa.signal_wait( share->signal, HSA_SIGNAL_CONDITION_LT, 1,
++                                 (LINEAR_SHARE_TIMEOUT - elapsed) * hsa_ticks_per_ms, HSA_WAIT_STATE_BLOCKED );
++        elapsed = get_time_ms() - start;
++    }
++    while (value >= 1 && elapsed < LINEAR_SHARE_TIMEOUT);
++
++    if (value >= 1)
++    {
++        ERR( "copy of %zu bytes not finished after %u ms\n", share->size, LINEAR_SHARE_TIMEOUT );
++        share->stuck = TRUE;
++        return STATUS_TIMEOUT;
++    }
++    return value < 0 ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
++}
++
++NTSTATUS wrap_linear_share_close( void *args )
++{
++    struct linear_share_close_params *params = args;
++
++    close_share( (struct linear_share *)(UINT_PTR)params->share );
++    return STATUS_SUCCESS;
++}
++
++#else
++
++NTSTATUS wrap_linear_share_check( void *args ) { return STATUS_NOT_SUPPORTED; }
++NTSTATUS wrap_linear_share_open( void *args ) { return STATUS_NOT_SUPPORTED; }
++NTSTATUS wrap_linear_share_copy( void *args ) { return STATUS_NOT_SUPPORTED; }
++NTSTATUS wrap_linear_share_close( void *args ) { return STATUS_NOT_SUPPORTED; }
++
++#endif

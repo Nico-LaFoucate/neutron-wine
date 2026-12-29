@@ -1,0 +1,309 @@
+winewayland: a window with a GPU picture that is shown again gets a new wl_surface (fresh-surface)
+
+A program that draws with vsync ended on GNOME when it minimized and restored its own window, or hid and showed it: "wl_surface already
+has a buffer committed", the connection is closed. 256 and 271 do it too, on GNOME 48.7 and 51, with Vulkan FIFO.
+Direct3D 11 programs were not hit by minimizing: DXVK reports the window as occluded and stops presenting.
+
+What was sent (trace): xdg_toplevel.destroy, xdg_surface.destroy, attach(NULL), commit, get_xdg_surface on the same wl_surface.
+xdg-shell calls get_xdg_surface on "a wl_surface which has a buffer attached or committed" a client error, and wl_surface.commit does not
+take the buffer away at once: the content update "is placed at the end of a per-surface queue until it becomes active". The window's
+earlier commits carry the position and order of the GPU subsurface, so they wait for the subsurface's own queue, where a FIFO present
+waits for its time and for the frame before it. The commit without a buffer waits behind them, and Mutter still has the old buffer when
+get_xdg_surface arrives. KWin and sway raised no error in the same runs.
+
+No event tells when that commit became active, so no order of requests on the old wl_surface is safe. A window whose wl_surface ever had a
+subsurface (a GPU picture of the window or of a child, or an owned window) now gets a new wl_surface before its next xdg_toplevel,
+xdg_popup or layer surface: the GPU subsurfaces are parked first and put into the new one after the role is there, also those of child
+windows that do not present again; owned windows shown as subsurfaces move with their contents; focus, pointer constraint, input region,
+viewport and scale start again as for a new window. Windows without a subsurface keep their wl_surface: nothing changes for them.
+The window counts as shown before in the desktop's session, so a place stored by an earlier run is not restored in the middle of a run.
+The same for every compositor.
+
+How tested: nested desktops, software Vulkan, 1920x1080, a test program (build/tests/client-park, vkt.c mode mm) that compares the window
+rectangles and the picture before and after three rounds. Minimized by itself, by the desktop, and hidden and shown; FIFO and paced MAILBOX;
+presenting and idle; normal and maximized; with a dialog and with a child window; every case three times. KWin 90 of 90 the same, GNOME 48.7 and
+51 89 of 90 each, no protocol error. The two others, not explained and not seen again: on 48.7 a maximized window came back maximized at
+0,0 with another normal size (not in 180 more rounds; 271 cannot run that case); on 51 the reported position was 32 pixels off, picture
+right, minimized by the desktop, where this patch does nothing (not in 6 more runs). KWin at 1.75: 9 of 9. Minimize, and hide and show every
+few ms from a second thread, FIFO and MAILBOX: 3 of 3 on GNOME 48.7, 51, KWin and sway; with the switch off the FIFO runs end again on both
+GNOMEs, 3 of 3. Direct3D 11 Present(1) minimized: 3 of 3 on GNOME 48.7, 51 and KWin, as in 271. Click and key arrive after a restore on both GNOMEs.
+sway has no minimize; its scratchpad was used. There a FIFO program still hangs while it is hidden, 11 of 30 cases, the same 11 as in 271: without
+fifo-v1 the driver's present waits for a frame that does not come. The 32-bit file is built, not run. No graphics card driver and no real
+application tested. OpenGL not covered.
+Kill switch NEUTRON_FRESH_SURFACE=0: the old wl_surface again.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -503,6 +503,10 @@
+     /* NEUTRON session-strict: a commit has been sent on wl_surface since it was created (neutron_surface_commit).
+      * xdg_session_v1.restore_toplevel is only valid on a toplevel whose wl_surface has never been committed. */
+     BOOL neutron_wl_committed;
++    /* NEUTRON fresh-surface: wl_surface has had a subsurface (a client surface or an owned window) since it was created:
++     * its commits may wait in the compositor for that child's frames (wayland_surface_renew) */
++    BOOL neutron_had_child;
++    BOOL neutron_renewed;   /* NEUTRON fresh-surface: wl_surface replaced one that had been committed */
+     BOOL neutron_xmon_front_checked;        /* NEUTRON xmon-front: decided once per toplevel (see wayland_surface.c) */
+     /* NEUTRON follow-output-normal (window.c): the compositor restored this toplevel's stored state (session), and
+      * the output it first settled on (0: not yet, ~0: it has left it) -- per xdg_toplevel, reset when it is destroyed */
+@@ -794,6 +798,7 @@
+ 
+ struct wayland_surface *wayland_surface_create(HWND hwnd);
+ void wayland_surface_destroy(struct wayland_surface *surface);
++BOOL wayland_surface_renew(struct wayland_surface *surface);
+ void wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_decor);
+ void wayland_surface_set_toplevel_parent(struct wayland_surface *surface,
+                                          struct wayland_surface *parent);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1453,12 +1453,8 @@
+     return NULL;
+ }
+ 
+-/**********************************************************************
+- *          wayland_surface_destroy
+- *
+- * Destroys a wayland surface.
+- */
+-void wayland_surface_destroy(struct wayland_surface *surface)
++/* Destroying a wl_surface loses its leave events: forget the input focus and pointer constraint of its window now. */
++static void wayland_surface_forget_input(struct wayland_surface *surface)
+ {
+     pthread_mutex_lock(&process_wayland.pointer.mutex);
+     if (process_wayland.pointer.focused_hwnd == surface->hwnd)
+@@ -1486,7 +1482,118 @@
+     if (process_wayland.text_input.focused_hwnd == surface->hwnd)
+         process_wayland.text_input.focused_hwnd = NULL;
+     pthread_mutex_unlock(&process_wayland.text_input.mutex);
++}
++
++static void neutron_subsurface_position(struct wayland_surface *surface, struct wayland_surface *toplevel_surface,
++                                        const RECT *content, int *x, int *y);
++
++/**********************************************************************
++ *          wayland_surface_renew
++ *
++ * NEUTRON fresh-surface. Give a window that has no role object now a new, never committed wl_surface.
++ *
++ * Win32 windows are hidden and shown again, and a window the application restores from minimized is mapped as a new
++ * xdg_toplevel. Both used the old wl_surface again: attach NULL, commit, get_xdg_surface. xdg-shell forbids
++ * get_xdg_surface on "a wl_surface which has a buffer attached or committed", and wl_surface.commit does not take the
++ * buffer away: it puts a content update "at the end of a per-surface queue until it becomes active". A window with a
++ * GPU picture has commits in that queue that carry state of its client subsurface (position, order), and those wait
++ * for the subsurface's own queue, where a FIFO present waits for its time and for the previous frame. The commit with
++ * the NULL buffer waits behind them. Mutter 48 and 51 then still have the old buffer when get_xdg_surface arrives:
++ * "wl_surface already has a buffer committed", the connection is closed and the program ends. No event tells a client
++ * when that commit became active (a frame callback does not come for an unmapped surface), so no order of requests on
++ * the old wl_surface is safe. A new wl_surface has no queue.
++ *
++ * Client surfaces must have been detached (window.c, neutron_fresh_surface). The owned windows that are subsurfaces of
++ * the old wl_surface move to the new one with their contents. Caller holds win_data_mutex; no user-lock calls.
++ * Returns FALSE, with nothing changed, when the new objects cannot be made. */
++BOOL wayland_surface_renew(struct wayland_surface *surface)
++{
++    struct wl_surface *wl_surface, *old = surface->wl_surface;
++    struct wp_viewport *wp_viewport = NULL;
++    HWND hwnds[256];
++    UINT i, n;
++
++    if (surface->xdg_surface || surface->layer_surface) return FALSE;
++    if (!(wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor)) ||
++        !(wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter, wl_surface)))
++    {
++        ERR("neutron-fresh: hwnd=%p cannot create a surface, the old one is used again\n", surface->hwnd);
++        if (wl_surface) wl_surface_destroy(wl_surface);
++        return FALSE;
++    }
++    wl_surface_set_user_data(wl_surface, surface->hwnd);
++    wl_surface_add_listener(wl_surface, &wl_surface_listener, surface->hwnd);
++
++    wayland_surface_forget_input(surface);
++
++    /* the surface's helpers go before it */
++    if (surface->wp_fractional_scale) wp_fractional_scale_v1_destroy(surface->wp_fractional_scale);
++    surface->wp_fractional_scale = NULL;
++    if (surface->wp_viewport) wp_viewport_destroy(surface->wp_viewport);
++    if (surface->short_filler_sub) wl_subsurface_destroy(surface->short_filler_sub);
++    surface->short_filler_sub = NULL;
++    if (surface->short_filler) wl_surface_destroy(surface->short_filler);
++    surface->short_filler = NULL;
++    if (surface->short_filler_buf) wayland_shm_buffer_unref(surface->short_filler_buf);
++    surface->short_filler_buf = NULL;
++
++    surface->wl_surface = wl_surface;
++    surface->wp_viewport = wp_viewport;
++    if (process_wayland.wp_fractional_scale_manager_v1 &&
++        (surface->wp_fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
++            process_wayland.wp_fractional_scale_manager_v1, wl_surface)))
++        wp_fractional_scale_v1_add_listener(surface->wp_fractional_scale, &fractional_scale_listener, surface);
++
++    /* per wl_surface */
++    surface->entered_output_count = 0;
++    /* NEUTRON session: this window was shown before, so its next toplevel is no first one: a place stored by an earlier
++     * run must not be restored over the one it had a moment ago */
++    if (surface->neutron_wl_committed) surface->neutron_renewed = TRUE;
++    surface->neutron_wl_committed = FALSE;
++    surface->neutron_had_child = FALSE;
++    surface->neutron_ce_w = surface->neutron_ce_h = 0;
++    surface->neutron_pace_cb = surface->neutron_wsp_cb = NULL;   /* a destroyed surface's callbacks never come */
++    surface->neutron_pace_dirty = surface->neutron_wsp_deferred = FALSE;
++
++    n = wayland_owned_subsurfaces_of(surface->hwnd, hwnds, ARRAY_SIZE(hwnds));
++    for (i = 0; i < n; i++)
++    {
++        struct wayland_win_data *d = wayland_win_data_get_nolock(hwnds[i]);
++        struct wayland_surface *owned = d ? d->wayland_surface : NULL;
++        RECT crop;
++        int x, y;
+ 
++        if (!owned || owned->subsurface_parent != old) continue;
++        wl_subsurface_destroy(owned->wl_subsurface);
++        if (!(owned->wl_subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
++                                                                     owned->wl_surface, wl_surface)))
++        {
++            wayland_surface_clear_role(owned);
++            continue;
++        }
++        owned->subsurface_parent = wl_surface;
++        wl_subsurface_set_desync(owned->wl_subsurface);
++        SetRect(&crop, owned->content_x, owned->content_y, owned->content_x, owned->content_y);
++        neutron_subsurface_position(owned, surface, (owned->content_x || owned->content_y) ? &crop : NULL, &x, &y);
++        wl_subsurface_set_position(owned->wl_subsurface, x, y);
++        surface->neutron_had_child = TRUE;
++        surface->neutron_attached_iconic = TRUE;   /* placed again against the rect of the next buffer */
++    }
++    neutron_zorder_changed();
++
++    wl_surface_destroy(old);
++    TRACE("hwnd=%p wl_surface %p -> %p, %u owned subsurfaces moved\n", surface->hwnd, old, wl_surface, n);
++    return TRUE;
++}
++
++/**********************************************************************
++ *          wayland_surface_destroy
++ *
++ * Destroys a wayland surface.
++ */
++void wayland_surface_destroy(struct wayland_surface *surface)
++{
++    wayland_surface_forget_input(surface);
+     wayland_surface_clear_role(surface);
+ 
+     if (surface->wp_fractional_scale)
+@@ -1646,7 +1753,7 @@
+      * the position set below. Windows created at CW_USEDEFAULT keep the session restore. */
+     surface->neutron_toplevel_session = surface->neutron_kp_first_valid ? NULL :
+         neutron_session_restore_toplevel(surface->hwnd, surface->xdg_toplevel, surface->neutron_session_base,
+-                                         surface->neutron_wl_committed);
++                                         surface->neutron_wl_committed || surface->neutron_renewed);
+     surface->neutron_session_first_configure = surface->neutron_toplevel_session != NULL;
+ 
+     if (!NtUserInternalGetWindowText(surface->hwnd, text, ARRAY_SIZE(text)))
+@@ -1842,6 +1949,7 @@
+     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
+     surface->toplevel_hwnd = parent->hwnd;
+     surface->subsurface_parent = parent->wl_surface;
++    parent->neutron_had_child = TRUE;   /* NEUTRON fresh-surface */
+     /* NEUTRON zgen: the owned-subsurface set changed. Bumped AFTER the fields it is read from are set: a scan
+      * cached between a bump and the change it announces would keep the old set until the next bump. */
+     neutron_zorder_changed();
+@@ -6930,6 +7038,7 @@
+ 
+         client->toplevel = toplevel;
+         client->toplevel_wl_surface = surface->wl_surface;
++        surface->neutron_had_child = TRUE;   /* NEUTRON fresh-surface */
+ 
+         /* NEUTRON round-35: fresh wl_subsurface = default top-of-stack;
+          * force the native stacker to reapply the win32 order. */
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1067,6 +1067,53 @@
+     return on;
+ }
+ 
++/***********************************************************************
++ *           neutron_fresh_surface
++ *
++ * NEUTRON fresh-surface: before a window that has no role object gets an xdg_toplevel, xdg_popup or layer surface, take
++ * its client surfaces off its wl_surface and give it a new one (why: wayland_surface_renew). Only for a window whose
++ * wl_surface had a subsurface; any other has nothing its commits could wait for and keeps its wl_surface. The windows
++ * whose client surfaces were taken off are returned in list: neutron_fresh_reattach puts them back once the role is
++ * there, also for a child window that does not present again. The same for every compositor.
++ * Caller holds win_data_mutex. Kill switch NEUTRON_FRESH_SURFACE=0. */
++#define NEUTRON_FRESH_MAX 256
++
++static UINT neutron_fresh_surface(struct wayland_win_data *data, struct wayland_surface *surface, HWND *list)
++{
++    static int on = -1;
++    struct wl_surface *old = surface->wl_surface;
++    UINT i, n;
++
++    if (on < 0) on = neutron_gate("NEUTRON_FRESH_SURFACE", TRUE);
++    if (!on || !surface->neutron_had_child || surface->xdg_surface || surface->layer_surface) return 0;
++
++    n = wayland_client_subsurfaces_of(old, list, NEUTRON_FRESH_MAX);
++    for (i = 0; i < n; i++)
++    {
++        struct wayland_win_data *d = wayland_win_data_get_nolock(list[i]);
++        if (d && d->client_surface) wayland_client_surface_attach(d->client_surface, NULL);
++    }
++    if (!wayland_surface_renew(surface)) return n;
++    {
++        static unsigned int nlog;
++        if (nlog++ < 32)
++            ERR("neutron-fresh: hwnd=%p is shown again on a new wl_surface (%u client surfaces move)\n", data->hwnd, n);
++    }
++    return n;
++}
++
++static void neutron_fresh_reattach(struct wayland_win_data *data, const HWND *list, UINT n)
++{
++    UINT i;
++
++    for (i = 0; i < n; i++)
++    {
++        struct wayland_win_data *d = wayland_win_data_get_nolock(list[i]);
++        if (d && d != data && d->client_surface && !d->client_surface->wl_subsurface)
++            wayland_client_surface_attach(d->client_surface, data->hwnd);
++    }
++}
++
+ /**********************************************************************
+  *          neutron_window_work_area_part
+  *
+@@ -1443,6 +1490,8 @@
+     BOOL visible, server_decor = FALSE;
+     DWORD exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
+     DWORD style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
++    HWND fresh[NEUTRON_FRESH_MAX];   /* NEUTRON fresh-surface */
++    UINT fresh_count = 0;
+ 
+     TRACE("hwnd=%p\n", data->hwnd);
+ 
+@@ -1514,6 +1563,10 @@
+         wayland_surface_clear_role(surface);
+     }
+ 
++    /* NEUTRON fresh-surface: shown again */
++    if (role != WAYLAND_SURFACE_ROLE_NONE && role != WAYLAND_SURFACE_ROLE_SUBSURFACE)
++        fresh_count = neutron_fresh_surface(data, surface, fresh);
++
+     wayland_surface_update_input_region(surface, exstyle);
+ 
+     /* win32u shrinks the visible (surface-backed) rect below the full window rect
+@@ -1558,6 +1611,8 @@
+             "toplevel, the compositor has no request to un-minimize the old one\n", data->hwnd, (unsigned)style);
+         neutron_detach_popups_of(surface, 0);   /* NEUTRON popup-before-parent */
+         wayland_surface_clear_role(surface);
++        fresh_count = neutron_fresh_surface(data, surface, fresh);   /* NEUTRON fresh-surface */
++        wayland_surface_update_input_region(surface, exstyle);
+     }
+ 
+     /* If the window is a visible toplevel make it a wayland
+@@ -1669,6 +1724,7 @@
+     }
+ 
+     if (visible && client) wayland_client_surface_attach(client, data->hwnd);
++    if (fresh_count) neutron_fresh_reattach(data, fresh, fresh_count);   /* NEUTRON fresh-surface */
+     wayland_win_data_get_config(data, &surface->window);
+ 
+     /* Size/position changes affect the effective pointer constraint, so update

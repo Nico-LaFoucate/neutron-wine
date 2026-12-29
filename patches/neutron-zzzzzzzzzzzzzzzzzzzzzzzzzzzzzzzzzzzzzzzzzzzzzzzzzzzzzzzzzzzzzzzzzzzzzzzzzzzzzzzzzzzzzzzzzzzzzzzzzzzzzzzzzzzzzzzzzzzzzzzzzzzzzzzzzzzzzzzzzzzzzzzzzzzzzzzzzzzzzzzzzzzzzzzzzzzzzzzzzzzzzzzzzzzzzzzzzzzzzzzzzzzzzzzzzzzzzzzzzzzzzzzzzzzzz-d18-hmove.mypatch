@@ -1,0 +1,131 @@
+winewayland: a GPU panel that leaves a hidden window is drawn in the next one on KWin (hidden-move)
+
+A program that hides a floating window and then puts its GPU panel back into the main window (or the other way round) got an empty panel on
+KDE, until the main window was minimized or hidden and shown again. Presenting, resizing or a new swapchain did not bring it back. An OpenGL
+program with vsync hung in SwapBuffers. 256, 271 and 272 do it.
+
+KWin notes for each surface whether it is shown, and looks again only when the buffer of that surface or of its parent comes or goes, not when
+the surface gets another parent. That is measured with a small native client (build/tests/client-park/heal.c, KWin 6.8.4), not read in KWin's
+source. The panel is a subsurface of the floating window. When that is hidden its buffer goes, and the panel is noted as not shown. The main
+window, and the parking surface of client-park, have had their buffers all along, so nothing makes KWin look again: the panel is not drawn and gets no
+frame callbacks.
+
+Now a client surface that leaves a toplevel that is hidden, destroyed or not drawn yet (or is a subsurface of such a one) goes under a surface
+of its own for a moment, which gets its one transparent pixel after the client surface is under it; then both go again, in the same batch of
+requests. The other order, pixel first, does not help. The common parking surface is not touched, so other panels under it are not disturbed.
+Taking the panel out before the window is hidden would do as well, but then the panels of a window that is shown again would have to be found
+some other way (fresh-surface). A move between two windows on screen sends nothing new. The same on every compositor: valid protocol, nothing is shown.
+
+How tested: nested desktops, software Vulkan, 1920x1080, build/tests/client-park, one build, with the change / with NEUTRON_HIDDEN_MOVE=0.
+KWin, picture in the right window, vkt.c FIFO: hideold (floating window hidden, panel into the main one), hiderev (main window hidden, panel into
+the floating one), hidetwice (moved on at once through more windows), hideown (in a window owned by the hidden one), twopan (two panels in one
+floating window), fourpan (two panels parked, one leaves, one comes, one is destroyed): 5 of 5 / 0 of 3, each. hidethr, a second thread
+presents all the time, FIFO and MAILBOX: 6 of 6 / 0 of 6. MAILBOX, all seven: 2 of 2 each. OpenGL (glt.c hidemove), 64-bit and 32-bit
+modules: 4 of 4 / 0 of 4, hung; 272 hung 2 of 2. fourpan: with the change every panel presents 60 times per second in every step, the parked ones
+too, longest pause 35 ms; without it 30.
+With move-wait on: 25 kinds of vkt.c, FIFO, 2 runs each on KWin, GNOME 48.7 and 51: right picture, no protocol error. GNOME 51, 30 runs each
+of swap, reparent, undock, hideold: 0 with use after free messages, 0 sessions lost. race and hidethr, FIFO and MAILBOX, 3 runs each on both
+GNOMEs: right, none freed. sway: hiderev, twopan, fourpan MAILBOX right with and without; most FIFO kinds hang there, with 272 too.
+Not covered, older: on GNOME a one-threaded OpenGL program with vsync that moves its panel into a window it has just made can hang in
+SwapBuffers (glt.c hidemove, 24 runs each on GNOME 48.7 and 51 together: 272 15, this build 8, with this change off 11). The thread that would
+answer the new window's first configure waits for a frame of a panel in that window.
+Not tested: a graphics card driver, any real application, Hyprland, niri, Vulkan with the 32-bit modules.
+Needs client-park and move-wait. Kill switch NEUTRON_HIDDEN_MOVE=0.
+
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5137,6 +5137,8 @@
+  * Between wl_subsurface.destroy and the next get_subsurface + set_desync the surface has no parent for an instant; one
+  * present of another thread landing there is held back by the compositor and applied by set_desync.
+  * No user-lock calls: called under win_data_mutex, also on present threads. */
++static struct wayland_shm_buffer *neutron_park_pixel;   /* one transparent pixel, set with the parking surface */
++
+ static struct wl_surface *neutron_park_parent(void)
+ {
+     static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -5159,6 +5161,7 @@
+                 wl_surface_attach(parent, pixel->wl_buffer, 0, 0);
+                 wl_surface_damage_buffer(parent, 0, 0, 1, 1);
+                 wl_surface_commit(parent);
++                neutron_park_pixel = pixel;
+             }
+             else ERR("neutron-park: no buffer for the parking surface\n");
+         }
+@@ -5255,16 +5258,77 @@
+     pthread_mutex_unlock(&neutron_move_mutex);
+ }
+ 
++/* NEUTRON hidden-move: `surface` and all it is a subsurface of are on screen, as far as we know; win_data_mutex held */
++static BOOL neutron_surface_shown(struct wayland_surface *surface)
++{
++    struct wayland_win_data *data;
++    int depth;
++
++    for (depth = 0; surface && surface->content_width > 0 && depth < 16; depth++)
++    {
++        switch (surface->role)
++        {
++        case WAYLAND_SURFACE_ROLE_TOPLEVEL:
++        case WAYLAND_SURFACE_ROLE_POPUP: return surface->xdg_surface != NULL;
++        case WAYLAND_SURFACE_ROLE_LAYER: return surface->layer_surface != NULL;
++        case WAYLAND_SURFACE_ROLE_SUBSURFACE: break;
++        default: return FALSE;
++        }
++        if (!surface->wl_subsurface || !(data = wayland_win_data_get_nolock(surface->toplevel_hwnd)) ||
++            !data->wayland_surface || data->wayland_surface->wl_surface != surface->subsurface_parent) return FALSE;
++        surface = data->wayland_surface;
++    }
++    return FALSE;
++}
++
++/* NEUTRON hidden-move: a GPU panel that leaves a hidden window stayed invisible in the next one on KWin.
++ *
++ * KWin (6.8.4 tested) notes for each surface whether it is shown, and looks again only when the buffer of the surface or
++ * of its parent comes or goes, not when the surface gets another parent. A client surface under a window that is hidden
++ * (no buffer) is noted as not shown. Moved into a window on screen, or under the parking surface, whose buffers are there
++ * all along, it stayed so: not drawn, no frame callbacks, whatever it presented, until its new window was hidden and shown
++ * once. That is a floating window hidden first and its panel docked then; 256 did it too.
++ * So such a client surface goes under a parent of its own for a moment, whose buffer comes after it: KWin looks again.
++ * The common parking surface is not touched, other client surfaces may be under it. Nothing is shown (no role), and
++ * nothing in it is special to KWin, so every compositor gets it. Not needed for a window that is on screen.
++ * NEUTRON_HIDDEN_MOVE=0 leaves it out. win_data_mutex held, the client surface is in no toplevel and not parked. */
++static void neutron_client_hidden_move(struct wayland_client_surface *client)
++{
++    struct wl_subsurface *subsurface;
++    struct wl_surface *parent;
++    static unsigned int nlog;
++    static int on = -1;
++
++    if (on < 0) on = neutron_gate("NEUTRON_HIDDEN_MOVE", TRUE);
++    if (!on || client->neutron_park_subsurface || !neutron_park_parent() || !neutron_park_pixel) return;
++    if (!(parent = wl_compositor_create_surface(process_wayland.wl_compositor))) return;
++    if ((subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor, client->wl_surface, parent)))
++    {
++        wl_subsurface_set_desync(subsurface);
++        wl_surface_attach(parent, neutron_park_pixel->wl_buffer, 0, 0);
++        wl_surface_damage_buffer(parent, 0, 0, 1, 1);
++        wl_surface_commit(parent);
++        wl_subsurface_destroy(subsurface);
++        if (nlog++ < 16) ERR("neutron-hidden-move: hwnd=%p left a hidden toplevel\n", client->client.hwnd);
++    }
++    wl_surface_destroy(parent);
++}
++
+ /* out of its toplevel; win_data_mutex held */
+ static void neutron_client_leave(struct wayland_client_surface *client)
+ {
+     if (client->wl_subsurface)
+     {
++        struct wayland_win_data *data = wayland_win_data_get_nolock(client->toplevel);
++        struct wayland_surface *left = data ? data->wayland_surface : NULL;
++        BOOL shown = left && left->wl_surface == client->toplevel_wl_surface && neutron_surface_shown(left);
++
+         wl_subsurface_destroy(client->wl_subsurface);
+         client->wl_subsurface = NULL;
+         client->neutron_left_surface = client->toplevel_wl_surface;
+         client->neutron_left_hwnd = client->toplevel;
+         client->neutron_left_ms = NtGetTickCount();
++        if (!shown) neutron_client_hidden_move(client);   /* NEUTRON hidden-move */
+     }
+     client->toplevel = 0;
+     client->toplevel_wl_surface = NULL;

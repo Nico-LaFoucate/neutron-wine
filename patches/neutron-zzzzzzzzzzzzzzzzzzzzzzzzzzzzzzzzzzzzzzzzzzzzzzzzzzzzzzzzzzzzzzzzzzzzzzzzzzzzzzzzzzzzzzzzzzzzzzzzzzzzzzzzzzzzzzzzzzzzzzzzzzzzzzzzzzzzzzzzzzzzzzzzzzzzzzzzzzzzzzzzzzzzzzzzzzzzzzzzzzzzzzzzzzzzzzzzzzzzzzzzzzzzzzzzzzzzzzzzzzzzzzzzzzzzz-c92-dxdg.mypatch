@@ -1,0 +1,734 @@
+dxdiagn, win32u: DirectX 12 and the host driver's real date and version, as Windows 11's dxdiagn reports them (dxdiag-modern, GitHub neutron-wine#22)
+
+Reported in the issue named above.
+
+What was seen: programs that read the system through dxdiagn (Illustrator's AISniffer reads the DirectX version, the CEP
+engine's libcef the display devices) got "DirectX 9.0c (4.09.0000.0904)" and a driver date of 1/1/2016 on every PC.
+
+Mechanism (SOLID, source): dxdiagn returned fixed strings. The registry could not supply a better date: win32u wrote the
+current day into the display class key's DriverDate / DriverDateData and into DEVPKEY_Device_DriverDate, so WMI's
+Win32_VideoController.DriverDate and SetupAPI showed a driver that was new every day.
+
+Windows behavior (measured on Windows 11 with a read-only probe, NVIDIA driver): dwDirectXVersionMajor 12, Minor 0, Letter
+one space, English empty, LongEnglish "DirectX 12". szDriverVersion is the class key's DriverVersion written as
+"32.00.0016.1088" for "32.0.16.1088". szDriverDateEnglish is the class key's DriverDate (midnight UTC) in local time as
+"M/D/YYYY h:mm:ss PM", szDriverDateLocalized the same with a 24-hour clock. The local time uses the PC's current UTC offset
+and not the one valid on that date, as FileTimeToLocalFileTime does (INFERRED from the numbers of one PC). dwDDIVersion 12,
+szDriverModel "WDDM 3.2".
+
+The change:
+ - win32u: the class key and the device property get the date of the host's Vulkan driver library, i.e. the day the
+   distribution built the driver package. The library is found among the ones this process has loaded, by file name, so no
+   path is assumed: libGLX_nvidia.so (or libEGL_nvidia.so), libvulkan_radeon.so, libvulkan_intel*.so, libvulkan_nouveau.so,
+   libvulkan_lvp.so, amdvlk*.so. Every GPU gets the date of its own driver. Files with a placeholder time (OSTree and Nix
+   systems: 0 or 1 second after 1970) use the file's creation time instead, the day the driver was put on this disk.
+   The date of NVIDIA's kernel module is not used: for the open module it is the day it was compiled for the kernel.
+ - dxdiagn: the DirectX version fields as measured; driver version, date, chip type and DAC type from the adapter's class
+   key; szDriverModelEnglish / Localized (new) from D3DKMT's driver version, so both agree ("WDDM 3.1" in this Wine);
+   dwDDIVersion / szDDIVersion 12; "unknown" / "Unknown" for the VxD fields; ids in upper case hex; memory in whole MB.
+ - win32u: "Integrated RAMDAC" was misspelled in the class key (WMI AdapterDACType).
+
+Kill switches: NEUTRON_DXDIAG_MODERN=0 (dxdiagn: the old fixed values), NEUTRON_GPU_DRIVER_DATE=0 (registry: the current
+day). The registry is written by the first process that opens the display, so the second one needs a restart of the prefix.
+
+Not covered:
+ - without a usable Vulkan driver, or for a driver not in the list, the registry keeps Wine's current day;
+ - dxdiagn without Direct3D 9 (no display): the reduced fallback list has no driver date, as before;
+ - the first two fields of the driver version stay Wine's "35.0"; Mesa's version stays Wine's fixed string;
+ - still different from Windows 11: about 90 more SystemInfo and 30 more display properties exist there; szDxDiagVersion
+   is empty; bDriverSigned / bDriverSignedValid are true (false there when WHQL checks were not asked for); lDriverSize is a
+   constant; szDisplayMemory is the free video memory and not dedicated + shared; dwDDIVersion is 12 for every GPU.
+
+Lab evidence (11.10-267 and 267 + this patch, own scratch prefixes, Wayland, software OpenGL):
+ - Wine's dxdiagn tests as they were: 1303 + 14 tests, 0 failures, both arches, both runtimes. With the new test lines:
+   18 failures on 267, 0 here (1367 tests), both arches; 18 again here with NEUTRON_DXDIAG_MODERN=0 (64-bit). The new checks accept
+   the values measured on Windows.
+ - driver date in the class key = WMI in every run: NVIDIA library = its package's build day; Fedora's Mesa library (llvmpipe)
+   = its package's day; the same file with a time of 1 second after 1970 = the day it was copied; NVIDIA + Mesa together =
+   two GPUs with their own dates; no Vulkan driver or NEUTRON_GPU_DRIVER_DATE=0 = the current day. 267: always the current
+   day. RADV, ANV, NVK and AMDVLK were not run (no such GPU in the lab); they differ only in the file name.
+
+
+--- a/dlls/dxdiagn/Makefile.in
++++ b/dlls/dxdiagn/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = dxdiagn.dll
+-IMPORTS   = strmiids dxguid d3d9 ddraw dsound version ole32 oleaut32 user32 advapi32
++IMPORTS   = strmiids dxguid d3d9 ddraw dsound version ole32 oleaut32 user32 advapi32 gdi32
+ 
+ VER_FILEDESCRIPTION_STR = "Wine DxDiag 8"
+ VER_PRODUCTVERSION      = 5,3,1,904
+--- a/dlls/dxdiagn/provider.c
++++ b/dlls/dxdiagn/provider.c
+@@ -36,6 +36,7 @@
+ #include "psapi.h"
+ #include "wbemcli.h"
+ #include "dsound.h"
++#include "ddk/d3dkmthk.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -44,6 +45,15 @@
+ static HRESULT build_information_tree(IDxDiagContainerImpl_Container **pinfo_root);
+ static void free_information_tree(IDxDiagContainerImpl_Container *node);
+ 
++/* NEUTRON: report what Windows 11's dxdiagn reports (DirectX 12, the driver's own version, date and WDDM model).
++ * NEUTRON_DXDIAG_MODERN=0 restores Wine's fixed DirectX 9.0c values. */
++static BOOL use_modern_values(void)
++{
++    WCHAR value[2];
++
++    return !(GetEnvironmentVariableW(L"NEUTRON_DXDIAG_MODERN", value, ARRAY_SIZE(value)) && value[0] == '0');
++}
++
+ struct IDxDiagProviderImpl
+ {
+   IDxDiagProvider IDxDiagProvider_iface;
+@@ -612,8 +622,9 @@
+     DWORD count, usedpage_mb, availpage_mb;
+     WCHAR buffer[MAX_PATH], computer_name[MAX_COMPUTERNAME_LENGTH + 1], print_buf[200], localized_pagefile_fmt[200];
+     DWORD_PTR args[2];
++    BOOL modern = use_modern_values();
+ 
+-    hr = add_ui4_property(node, L"dwDirectXVersionMajor", 9);
++    hr = add_ui4_property(node, L"dwDirectXVersionMajor", modern ? 12 : 9);
+     if (FAILED(hr))
+         return hr;
+ 
+@@ -621,15 +632,16 @@
+     if (FAILED(hr))
+         return hr;
+ 
+-    hr = add_bstr_property(node, L"szDirectXVersionLetter", L"c");
++    hr = add_bstr_property(node, L"szDirectXVersionLetter", modern ? L" " : L"c");
+     if (FAILED(hr))
+         return hr;
+ 
+-    hr = add_bstr_property(node, L"szDirectXVersionEnglish", L"4.09.0000.0904");
++    hr = add_bstr_property(node, L"szDirectXVersionEnglish", modern ? L"" : L"4.09.0000.0904");
+     if (FAILED(hr))
+         return hr;
+ 
+-    hr = add_bstr_property(node, L"szDirectXVersionLongEnglish", L"= \"DirectX 9.0c (4.09.0000.0904)");
++    hr = add_bstr_property(node, L"szDirectXVersionLongEnglish",
++            modern ? L"DirectX 12" : L"= \"DirectX 9.0c (4.09.0000.0904)");
+     if (FAILED(hr))
+         return hr;
+ 
+@@ -833,6 +845,96 @@
+     return L"Unknown";
+ }
+ 
++struct driver_info
++{
++    WCHAR version[32];
++    WCHAR date_english[64];
++    WCHAR date_localized[128];
++    WCHAR model[32];
++    WCHAR chip_type[256];
++    WCHAR dac_type[64];
++};
++
++/* The adapter's driver information, from the display class key (what WMI and SetupAPI read as well) and d3dkmt. */
++static void get_driver_info(const WCHAR *device_name, struct driver_info *info)
++{
++    static const WCHAR machine_prefix[] = L"\\Registry\\Machine\\";
++    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open_desc = {0};
++    WCHAR date_str[80], time_str[40], version[32];
++    DISPLAY_DEVICEW device = {.cb = sizeof(device)};
++    unsigned int v[4];
++    FILETIME date, local;
++    SYSTEMTIME st;
++    HKEY key = 0;
++    DWORD i, size;
++
++    memset(info, 0, sizeof(*info));
++    wcscpy(info->date_english, L"Unknown");
++    wcscpy(info->date_localized, L"unknown");
++    wcscpy(info->model, L"Unknown");
++
++    for (i = 0; EnumDisplayDevicesW(NULL, i, &device, 0); ++i)
++    {
++        if (wcsicmp(device.DeviceName, device_name)) continue;
++        if (!wcsnicmp(device.DeviceKey, machine_prefix, ARRAY_SIZE(machine_prefix) - 1))
++            RegOpenKeyExW(HKEY_LOCAL_MACHINE, device.DeviceKey + ARRAY_SIZE(machine_prefix) - 1, 0,
++                    KEY_QUERY_VALUE, &key);
++        break;
++    }
++
++    if (key)
++    {
++        size = sizeof(version);
++        if (!RegGetValueW(key, NULL, L"DriverVersion", RRF_RT_REG_SZ, NULL, version, &size)
++                && swscanf(version, L"%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]) == 4)
++            swprintf(info->version, ARRAY_SIZE(info->version), L"%u.%02u.%04u.%04u", v[0], v[1], v[2], v[3]);
++
++        /* Midnight UTC, which Windows shows in local time: an evening of the day before west of Greenwich. */
++        size = sizeof(date);
++        if (!RegGetValueW(key, NULL, L"DriverDateData", RRF_RT_REG_BINARY, NULL, &date, &size)
++                && size == sizeof(date) && FileTimeToLocalFileTime(&date, &local)
++                && FileTimeToSystemTime(&local, &st))
++        {
++            const LCID english = MAKELCID(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), SORT_DEFAULT);
++
++            GetDateFormatW(english, 0, &st, L"M'/'d'/'yyyy", date_str, ARRAY_SIZE(date_str));
++            GetTimeFormatW(english, 0, &st, L"h':'mm':'ss tt", time_str, ARRAY_SIZE(time_str));
++            swprintf(info->date_english, ARRAY_SIZE(info->date_english), L"%s %s", date_str, time_str);
++
++            GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, date_str, ARRAY_SIZE(date_str));
++            GetTimeFormatW(LOCALE_NEUTRAL, 0, &st, L"HH':'mm':'ss", time_str, ARRAY_SIZE(time_str));
++            swprintf(info->date_localized, ARRAY_SIZE(info->date_localized), L"%s %s", date_str, time_str);
++        }
++
++        size = sizeof(info->chip_type);
++        if (RegGetValueW(key, NULL, L"HardwareInformation.ChipType", RRF_RT_REG_SZ, NULL, info->chip_type, &size))
++            info->chip_type[0] = 0;
++        size = sizeof(info->dac_type);
++        if (RegGetValueW(key, NULL, L"HardwareInformation.DacType", RRF_RT_REG_SZ, NULL, info->dac_type, &size))
++            info->dac_type[0] = 0;
++        RegCloseKey(key);
++    }
++    else WARN("No class key for %s.\n", debugstr_w(device_name));
++
++    lstrcpynW(open_desc.DeviceName, device_name, ARRAY_SIZE(open_desc.DeviceName));
++    if (!D3DKMTOpenAdapterFromGdiDisplayName(&open_desc))
++    {
++        D3DKMT_DRIVERVERSION driver_model = 0;
++        D3DKMT_QUERYADAPTERINFO query = {0};
++        D3DKMT_CLOSEADAPTER close_desc;
++
++        query.hAdapter = open_desc.hAdapter;
++        query.Type = KMTQAITYPE_DRIVERVERSION;
++        query.pPrivateDriverData = &driver_model;
++        query.PrivateDriverDataSize = sizeof(driver_model);
++        if (!D3DKMTQueryAdapterInfo(&query) && driver_model)
++            swprintf(info->model, ARRAY_SIZE(info->model), L"WDDM %u.%u", driver_model / 1000,
++                    driver_model / 100 % 10);
++        close_desc.hAdapter = open_desc.hAdapter;
++        D3DKMTCloseAdapter(&close_desc);
++    }
++}
++
+ static HRESULT fill_display_information_d3d(IDxDiagContainerImpl_Container *node)
+ {
+     IDxDiagContainerImpl_Container *display_adapter;
+@@ -840,6 +942,7 @@
+     IDirect3D9 *pDirect3D9;
+     WCHAR buffer[256];
+     UINT index, count;
++    BOOL modern = use_modern_values();
+ 
+     pDirect3D9 = Direct3DCreate9(D3D_SDK_VERSION);
+     if (!pDirect3D9)
+@@ -851,6 +954,7 @@
+         D3DADAPTER_IDENTIFIER9 adapter_info;
+         D3DDISPLAYMODE adapter_mode;
+         D3DCAPS9 device_caps;
++        struct driver_info driver_info = {0};
+         DWORD available_mem = 0;
+         BOOL hardware_accel;
+ 
+@@ -877,6 +981,9 @@
+             MultiByteToWideChar(CP_ACP, 0, adapter_info.DeviceName, -1, devicenameW,
+                                 ARRAY_SIZE(devicenameW));
+ 
++            if (modern)
++                get_driver_info(devicenameW, &driver_info);
++
+             hr = add_bstr_property(display_adapter, L"szDriverName", driverW);
+             if (FAILED(hr))
+                 goto cleanup;
+@@ -889,20 +996,21 @@
+             if (FAILED(hr))
+                 goto cleanup;
+ 
+-            swprintf(buffer, ARRAY_SIZE(buffer), L"%u.%u.%04u.%04u",
++            swprintf(buffer, ARRAY_SIZE(buffer), modern ? L"%u.%02u.%04u.%04u" : L"%u.%u.%04u.%04u",
+                     HIWORD(adapter_info.DriverVersion.HighPart), LOWORD(adapter_info.DriverVersion.HighPart),
+                     HIWORD(adapter_info.DriverVersion.LowPart), LOWORD(adapter_info.DriverVersion.LowPart));
+ 
+-            hr = add_bstr_property(display_adapter, L"szDriverVersion", buffer);
++            hr = add_bstr_property(display_adapter, L"szDriverVersion",
++                    driver_info.version[0] ? driver_info.version : buffer);
+             if (FAILED(hr))
+                 goto cleanup;
+ 
+-            swprintf(buffer, ARRAY_SIZE(buffer), L"0x%04x", adapter_info.VendorId);
++            swprintf(buffer, ARRAY_SIZE(buffer), modern ? L"0x%04X" : L"0x%04x", adapter_info.VendorId);
+             hr = add_bstr_property(display_adapter, L"szVendorId", buffer);
+             if (FAILED(hr))
+                 goto cleanup;
+ 
+-            swprintf(buffer, ARRAY_SIZE(buffer), L"0x%04x", adapter_info.DeviceId);
++            swprintf(buffer, ARRAY_SIZE(buffer), modern ? L"0x%04X" : L"0x%04x", adapter_info.DeviceId);
+             hr = add_bstr_property(display_adapter, L"szDeviceId", buffer);
+             if (FAILED(hr))
+                 goto cleanup;
+@@ -968,11 +1076,11 @@
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szChipType", L"");
++        hr = add_bstr_property(display_adapter, L"szChipType", driver_info.chip_type);
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szDACType", L"");
++        hr = add_bstr_property(display_adapter, L"szDACType", driver_info.dac_type);
+         if (FAILED(hr))
+             goto cleanup;
+ 
+@@ -983,7 +1091,10 @@
+         if (!get_texture_memory(&adapter_info.DeviceIdentifier, &available_mem))
+             WARN("get_texture_memory helper failed\n");
+ 
+-        swprintf(buffer, ARRAY_SIZE(buffer), L"%.1f MB", available_mem / 1000000.0f);
++        if (modern)
++            swprintf(buffer, ARRAY_SIZE(buffer), L"%u MB", (UINT)(available_mem / (1024 * 1024)));
++        else
++            swprintf(buffer, ARRAY_SIZE(buffer), L"%.1f MB", available_mem / 1000000.0f);
+ 
+         hr = add_bstr_property(display_adapter, L"szDisplayMemoryLocalized", buffer);
+         if (FAILED(hr))
+@@ -1048,27 +1159,40 @@
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szDriverDateEnglish", L"1/1/2016 10:00:00");
++        hr = add_bstr_property(display_adapter, L"szDriverDateEnglish",
++                modern ? driver_info.date_english : L"1/1/2016 10:00:00");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szDriverDateLocalized", L"1/1/2016 10:00:00 AM");
++        hr = add_bstr_property(display_adapter, L"szDriverDateLocalized",
++                modern ? driver_info.date_localized : L"1/1/2016 10:00:00 AM");
+         if (FAILED(hr))
+             goto cleanup;
+ 
++        if (modern)
++        {
++            hr = add_bstr_property(display_adapter, L"szDriverModelEnglish", driver_info.model);
++            if (FAILED(hr))
++                goto cleanup;
++
++            hr = add_bstr_property(display_adapter, L"szDriverModelLocalized", driver_info.model);
++            if (FAILED(hr))
++                goto cleanup;
++        }
++
+         hr = add_i4_property(display_adapter, L"lDriverSize", 10 * 1024 * 1024);
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szMiniVdd", L"n/a");
++        hr = add_bstr_property(display_adapter, L"szMiniVdd", modern ? L"unknown" : L"n/a");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szMiniVddDateLocalized", L"n/a");
++        hr = add_bstr_property(display_adapter, L"szMiniVddDateLocalized", modern ? L"unknown" : L"n/a");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szMiniVddDateEnglish", L"n/a");
++        hr = add_bstr_property(display_adapter, L"szMiniVddDateEnglish", modern ? L"Unknown" : L"n/a");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+@@ -1076,7 +1200,7 @@
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szVdd", L"n/a");
++        hr = add_bstr_property(display_adapter, L"szVdd", modern ? L"unknown" : L"n/a");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+@@ -1096,19 +1220,19 @@
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szDriverSignDate", L"n/a");
++        hr = add_bstr_property(display_adapter, L"szDriverSignDate", modern ? L"Unknown" : L"n/a");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_ui4_property(display_adapter, L"dwDDIVersion", 11);
++        hr = add_ui4_property(display_adapter, L"dwDDIVersion", modern ? 12 : 11);
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szDDIVersionEnglish", L"11");
++        hr = add_bstr_property(display_adapter, L"szDDIVersionEnglish", modern ? L"12" : L"11");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+-        hr = add_bstr_property(display_adapter, L"szDDIVersionLocalized", L"11");
++        hr = add_bstr_property(display_adapter, L"szDDIVersionLocalized", modern ? L"12" : L"11");
+         if (FAILED(hr))
+             goto cleanup;
+ 
+--- a/dlls/dxdiagn/tests/container.c
++++ b/dlls/dxdiagn/tests/container.c
+@@ -780,6 +780,136 @@
+     }
+ }
+ 
++static void get_string_prop(IDxDiagContainer *container, const WCHAR *name, WCHAR *buffer, DWORD count)
++{
++    VARIANT var;
++    HRESULT hr;
++
++    buffer[0] = 0;
++    VariantInit(&var);
++    hr = IDxDiagContainer_GetProp(container, name, &var);
++    ok(hr == S_OK, "%s: got 0x%08lx.\n", wine_dbgstr_w(name), hr);
++    if (hr == S_OK && V_VT(&var) == VT_BSTR) lstrcpynW(buffer, V_BSTR(&var), count);
++    VariantClear(&var);
++}
++
++static DWORD get_ui4_prop(IDxDiagContainer *container, const WCHAR *name)
++{
++    DWORD ret = ~0u;
++    VARIANT var;
++    HRESULT hr;
++
++    VariantInit(&var);
++    hr = IDxDiagContainer_GetProp(container, name, &var);
++    ok(hr == S_OK, "%s: got 0x%08lx.\n", wine_dbgstr_w(name), hr);
++    if (hr == S_OK && V_VT(&var) == VT_UI4) ret = V_UI4(&var);
++    VariantClear(&var);
++    return ret;
++}
++
++static void check_directx_version(DWORD major, DWORD minor, const WCHAR *letter, const WCHAR *english,
++        const WCHAR *long_english)
++{
++    /* Windows 11 */
++    ok(major == 12 || broken(major < 12), "Got major version %lu.\n", major);
++    if (major < 12)
++    {
++        win_skip("DirectX 12 is not available.\n");
++        return;
++    }
++    ok(!minor, "Got minor version %lu.\n", minor);
++    ok(!wcscmp(letter, L" "), "Got letter %s.\n", wine_dbgstr_w(letter));
++    ok(!english[0], "Got version %s.\n", wine_dbgstr_w(english));
++    ok(!wcscmp(long_english, L"DirectX 12"), "Got long version %s.\n", wine_dbgstr_w(long_english));
++}
++
++/* Windows shows "32.00.0016.1088" for the class key's "32.0.16.1088" */
++static void check_driver_version(const WCHAR *version, const WCHAR *reg_version)
++{
++    unsigned int v[4];
++    WCHAR expect[64];
++
++    if (swscanf(reg_version, L"%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]) != 4)
++    {
++        skip("Got registry driver version %s.\n", wine_dbgstr_w(reg_version));
++        return;
++    }
++    swprintf(expect, ARRAY_SIZE(expect), L"%u.%02u.%04u.%04u", v[0], v[1], v[2], v[3]);
++    ok(!wcscmp(version, expect), "Got driver version %s, expected %s.\n",
++            wine_dbgstr_w(version), wine_dbgstr_w(expect));
++}
++
++/* The registry has the date at midnight UTC, dxdiagn shows it as local time: "7/21/2026 7:00:00 PM" */
++static void check_driver_date(const WCHAR *english, const FILETIME *reg_date)
++{
++    static const LONGLONG hour_ticks = 36000000000;
++    ULARGE_INTEGER expect, date;
++    unsigned int hour;
++    SYSTEMTIME st = {0};
++    WCHAR half[3];
++    LONGLONG diff;
++    FILETIME ft;
++    int count;
++
++    count = swscanf(english, L"%hu/%hu/%hu %hu:%hu:%hu %2s", &st.wMonth, &st.wDay, &st.wYear,
++            &st.wHour, &st.wMinute, &st.wSecond, half);
++    ok(count == 7, "Got date %s.\n", wine_dbgstr_w(english));
++    if (count != 7) return;
++
++    hour = st.wHour;
++    ok(hour >= 1 && hour <= 12, "Got date %s.\n", wine_dbgstr_w(english));
++    ok(!wcscmp(half, L"AM") || !wcscmp(half, L"PM"), "Got date %s.\n", wine_dbgstr_w(english));
++    st.wHour = hour % 12 + (half[0] == 'P' ? 12 : 0);
++    ok(SystemTimeToFileTime(&st, &ft), "Got date %s.\n", wine_dbgstr_w(english));
++
++    date.LowPart = ft.dwLowDateTime;
++    date.HighPart = ft.dwHighDateTime;
++    expect.LowPart = reg_date->dwLowDateTime;
++    expect.HighPart = reg_date->dwHighDateTime;
++    diff = date.QuadPart - expect.QuadPart;
++    ok(diff >= -12 * hour_ticks && diff <= 14 * hour_ticks, "Got date %s, %I64d ticks from the registry's.\n",
++            wine_dbgstr_w(english), diff);
++}
++
++static void test_display_driver_info(IDxDiagContainer *container)
++{
++    static const WCHAR prefix[] = L"\\Registry\\Machine\\";
++    DISPLAY_DEVICEW device = {.cb = sizeof(device)};
++    WCHAR name[64], version[64], reg_version[64], date[64], model[64];
++    FILETIME reg_date;
++    DWORD i, size;
++    LSTATUS ret;
++    HKEY key;
++
++    get_string_prop(container, L"szDriverModelEnglish", model, ARRAY_SIZE(model));
++    ok(!wcsncmp(model, L"WDDM ", 5), "Got driver model %s.\n", wine_dbgstr_w(model));
++    get_string_prop(container, L"szDriverModelLocalized", model, ARRAY_SIZE(model));
++    ok(!wcsncmp(model, L"WDDM ", 5), "Got driver model %s.\n", wine_dbgstr_w(model));
++
++    get_string_prop(container, L"szDeviceName", name, ARRAY_SIZE(name));
++    for (i = 0; EnumDisplayDevicesW(NULL, i, &device, 0); ++i)
++        if (!wcsicmp(device.DeviceName, name)) break;
++    if (wcsicmp(device.DeviceName, name) || wcsnicmp(device.DeviceKey, prefix, ARRAY_SIZE(prefix) - 1)
++            || RegOpenKeyExW(HKEY_LOCAL_MACHINE, device.DeviceKey + ARRAY_SIZE(prefix) - 1, 0, KEY_READ, &key))
++    {
++        skip("No registry key for %s.\n", wine_dbgstr_w(name));
++        return;
++    }
++
++    size = sizeof(reg_version);
++    ret = RegGetValueW(key, NULL, L"DriverVersion", RRF_RT_REG_SZ, NULL, reg_version, &size);
++    ok(!ret, "Got error %ld.\n", ret);
++    get_string_prop(container, L"szDriverVersion", version, ARRAY_SIZE(version));
++    if (!ret) check_driver_version(version, reg_version);
++
++    size = sizeof(reg_date);
++    ret = RegGetValueW(key, NULL, L"DriverDateData", RRF_RT_REG_BINARY, NULL, &reg_date, &size);
++    ok(!ret, "Got error %ld.\n", ret);
++    get_string_prop(container, L"szDriverDateEnglish", date, ARRAY_SIZE(date));
++    if (!ret) check_driver_date(date, &reg_date);
++    RegCloseKey(key);
++}
++
+ static void test_DxDiag_SystemInfo(void)
+ {
+     static const struct property_test property_tests[] =
+@@ -820,6 +950,7 @@
+         {L"szProcessorEnglish", VT_BSTR},
+     };
+ 
++    WCHAR letter[64], english[64], long_english[64];
+     IDxDiagContainer *container, *container2;
+     HRESULT hr;
+ 
+@@ -840,6 +971,12 @@
+         trace("Testing container DxDiag_SystemInfo\n");
+         test_container_properties(container, property_tests, ARRAY_SIZE(property_tests));
+ 
++        get_string_prop(container, L"szDirectXVersionLetter", letter, ARRAY_SIZE(letter));
++        get_string_prop(container, L"szDirectXVersionEnglish", english, ARRAY_SIZE(english));
++        get_string_prop(container, L"szDirectXVersionLongEnglish", long_english, ARRAY_SIZE(long_english));
++        check_directx_version(get_ui4_prop(container, L"dwDirectXVersionMajor"),
++                get_ui4_prop(container, L"dwDirectXVersionMinor"), letter, english, long_english);
++
+         container2 = NULL;
+         hr = IDxDiagContainer_GetChildContainer(container, L"", &container2);
+         ok(hr == S_OK, "Expected IDxDiagContainer::GetChildContainer to return S_OK, got 0x%08lx\n", hr);
+@@ -883,6 +1020,12 @@
+         {L"bAGPExists", VT_BOOL},
+         {L"bDDAccelerationEnabled", VT_BOOL},
+         {L"iAdapter", VT_UI4},
++        {L"szDriverDateEnglish", VT_BSTR},
++        {L"szDriverDateLocalized", VT_BSTR},
++        {L"szDriverModelEnglish", VT_BSTR},
++        {L"szDriverModelLocalized", VT_BSTR},
++        {L"dwDDIVersion", VT_UI4},
++        {L"szDDIVersionEnglish", VT_BSTR},
+     };
+ 
+     IDxDiagContainer *display_cont = NULL;
+@@ -927,6 +1070,7 @@
+         {
+             trace("Testing container %s\n", wine_dbgstr_w(child_container));
+             test_container_properties(child, property_tests, ARRAY_SIZE(property_tests));
++            test_display_driver_info(child);
+         }
+         IDxDiagContainer_Release(child);
+     }
+--- a/dlls/dxdiagn/tests/Makefile.in
++++ b/dlls/dxdiagn/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = dxdiagn.dll
+-IMPORTS   = oleaut32 ole32
++IMPORTS   = oleaut32 ole32 user32 advapi32
+ 
+ SOURCES = \
+ 	container.c \
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -23,7 +23,11 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <fcntl.h>
++#include <link.h>
+ #include <pthread.h>
++#include <sys/stat.h>
++#include <time.h>
+ 
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -1020,6 +1024,94 @@
+     TRACE( "host driver %s (%#x) -> %s\n", debugstr_a(info->driver.driverInfo), version, buffer );
+ }
+ 
++struct driver_library
++{
++    const char *name;
++    char path[PATH_MAX];
++};
++
++static int find_driver_library( struct dl_phdr_info *info, size_t size, void *arg )
++{
++    struct driver_library *lib = arg;
++    const char *base;
++
++    if (!info->dlpi_name || !(base = strrchr( info->dlpi_name, '/' ))) return 0;
++    if (strncmp( base + 1, lib->name, strlen( lib->name ) )) return 0;
++    if (strlen( info->dlpi_name ) >= sizeof(lib->path)) return 0;
++    strcpy( lib->path, info->dlpi_name );
++    return 1;
++}
++
++/* NEUTRON: the host driver's date, for the DriverDate / DriverDateData of the display class key and for
++ * DEVPKEY_Device_DriverDate (read by WMI's Win32_VideoController, SetupAPI and dxdiagn). Windows writes the date
++ * of the driver package there. Wine wrote the current day, so the "driver date" changed every day.
++ *
++ * The date is the modification time of the Vulkan driver library this process has loaded for the GPU. Package
++ * managers keep the time from when the distribution built the driver package, so the date changes with a driver
++ * update and only then. The library is looked up among the loaded ones by its file name, which is the same on every
++ * distribution; its folder is not. The NVIDIA kernel module's own date (/proc/driver/nvidia/version) is not used: for
++ * the open module it is the day the module was compiled for the running kernel, and it changes with kernel updates.
++ *
++ * Image based systems (OSTree, Nix) store files with a time of 0 or 1 second after 1970. There the file's creation
++ * time is used, the day the driver was put on this disk. Without either, or for an unknown driver, the date stays 0
++ * and the caller keeps Wine's current day.
++ * NEUTRON_GPU_DRIVER_DATE=0 keeps the current day for every GPU. */
++static LONGLONG gpu_driver_date_from_host( const struct vk_physdev_info *info )
++{
++    static const time_t min_time = 946684800; /* 2000-01-01, anything older is a placeholder */
++    const char *env = getenv( "NEUTRON_GPU_DRIVER_DATE" );
++    struct driver_library lib = {0};
++    LONGLONG date;
++    struct stat st;
++    time_t t = 0;
++
++    if ((env && env[0] == '0') || !info->has_driver) return 0;
++
++    switch (info->driver.driverID)
++    {
++    case VK_DRIVER_ID_NVIDIA_PROPRIETARY:         lib.name = "libGLX_nvidia.so"; break;
++    case VK_DRIVER_ID_MESA_RADV:                  lib.name = "libvulkan_radeon.so"; break;
++    case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:     lib.name = "libvulkan_intel"; break; /* and libvulkan_intel_hasvk.so */
++    case VK_DRIVER_ID_MESA_NVK:                   lib.name = "libvulkan_nouveau.so"; break;
++    case VK_DRIVER_ID_MESA_LLVMPIPE:              lib.name = "libvulkan_lvp.so"; break;
++    case VK_DRIVER_ID_AMD_OPEN_SOURCE:            lib.name = "amdvlk"; break;
++    case VK_DRIVER_ID_AMD_PROPRIETARY:            lib.name = "amdvlk"; break;
++    default: break;
++    }
++    if (!lib.name) return 0;
++
++    dl_iterate_phdr( find_driver_library, &lib );
++    /* NVIDIA's Vulkan driver file can name the EGL library instead (systems without X11) */
++    if (!lib.path[0] && info->driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
++    {
++        lib.name = "libEGL_nvidia.so";
++        dl_iterate_phdr( find_driver_library, &lib );
++    }
++    if (!lib.path[0] || stat( lib.path, &st ))
++    {
++        WARN( "no library for %s\n", debugstr_a(info->driver.driverName) );
++        return 0;
++    }
++
++    if (st.st_mtime >= min_time) t = st.st_mtime;
++#ifdef STATX_BTIME
++    else
++    {
++        struct statx stx;
++
++        if (!statx( AT_FDCWD, lib.path, 0, STATX_BTIME, &stx ) && (stx.stx_mask & STATX_BTIME) &&
++            stx.stx_btime.tv_sec >= min_time)
++            t = stx.stx_btime.tv_sec;
++    }
++#endif
++    if (!t) return 0;
++
++    date = t / 86400 * 86400;
++    TRACE( "host driver %s: %s, day %s\n", debugstr_a(info->driver.driverName), debugstr_a(lib.path),
++           wine_dbgstr_longlong(date) );
++    return (date + 11644473600) * 10000000;
++}
++
+ static int compare_vulkan_physical_devices( const void *v1, const void *v2 )
+ {
+     static const int device_type_rank[6] = { 100, 1, 0, 2, 3, 200 };
+@@ -1080,6 +1172,7 @@
+         gpu->pci_id.vendor = devinfo[i].properties2.properties.vendorID;
+         gpu->pci_id.device = devinfo[i].properties2.properties.deviceID;
+         gpu_driver_version_from_host( &devinfo[i], gpu->driver_version, sizeof(gpu->driver_version) );
++        gpu->driver_date = gpu_driver_date_from_host( &devinfo[i] );
+         if (devinfo[i].has_pci_bus)
+         {
+             gpu->has_pci_location = TRUE;
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1484,7 +1484,8 @@
+ }
+ 
+ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *pci,
+-                                   ULONGLONG memory_size, const char *host_driver_version )
++                                   ULONGLONG memory_size, const char *host_driver_version,
++                                   LONGLONG host_driver_date )
+ {
+     /* NEUTRON: the host driver's version when it maps onto the vendor's Windows numbering, else Wine's fixed one */
+     const char *driver_version = host_driver_version && host_driver_version[0]
+@@ -1518,8 +1519,8 @@
+     static const WCHAR dac_typeW[] =
+         {'H','a','r','d','w','a','r','e','I','n','f','o','r','m','a','t','i','o','n','.',
+          'D','a','c','T','y','p','e',0};
+-    static const WCHAR ramdacW[] =
+-        {'I','n','t','e','r','g','r','a','t','e','d',' ','R','A','M','D','A','C',0};
++    static const WCHAR ramdacW[] = /* NEUTRON: Windows' spelling, shown by WMI and dxdiagn */
++        {'I','n','t','e','g','r','a','t','e','d',' ','R','A','M','D','A','C',0};
+     static const WCHAR driver_dateW[] = {'D','r','i','v','e','r','D','a','t','e',0};
+     static const WCHAR location_informationW[] =
+         {'L','o','c','a','t','i','o','n','I','n','f','o','r','m','a','t','i','o','n',0};
+@@ -1548,7 +1549,9 @@
+         NtClose( subkey );
+     }
+ 
+-    NtQuerySystemTime( &ft );
++    /* NEUTRON: the host driver's date, the current day only when it is not known */
++    if (host_driver_date) ft.QuadPart = host_driver_date;
++    else NtQuerySystemTime( &ft );
+     ft.QuadPart -= ft.QuadPart % 864000000000;
+     if ((subkey = reg_create_ascii_key( hkey, devpkey_device_driver_date, 0, NULL )))
+     {
+@@ -1902,7 +1905,8 @@
+     if (!memory && opengl_gpu) memory = opengl_gpu->memory;
+     if (!memory) memory = 1024 * 1024 * 1024;
+ 
+-    if (!write_gpu_to_registry( gpu, pci_id, memory, vulkan_gpu ? vulkan_gpu->driver_version : NULL ))
++    if (!write_gpu_to_registry( gpu, pci_id, memory, vulkan_gpu ? vulkan_gpu->driver_version : NULL,
++                                vulkan_gpu ? vulkan_gpu->driver_date : 0 ))
+     {
+         WARN( "Failed to write gpu %p to registry\n", gpu );
+         gpu_release( gpu );
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -267,6 +267,9 @@
+     /* NEUTRON: the host driver's version in Windows' display driver format ("35.0.16.2070"), or empty when
+      * there is no faithful mapping (see d3dkmt.c, gpu_driver_version_from_host). */
+     char driver_version[32];
++    /* NEUTRON: the host driver's date as a FILETIME at midnight UTC, 0 when it is not known (see d3dkmt.c,
++     * gpu_driver_date_from_host). */
++    LONGLONG driver_date;
+     /* NEUTRON: the GPU's PCI location from VK_EXT_pci_bus_info (see d3dkmt.c), valid when has_pci_location is set. */
+     BOOL has_pci_location;
+     UINT pci_bus, pci_device, pci_function;

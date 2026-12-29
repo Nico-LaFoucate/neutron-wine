@@ -1,0 +1,147 @@
+win32u: hide a window's owned popups whenever it is minimized, by any path, as Windows does (neutron-wine#12, c79)
+
+Seen in the lab while fixing neutron-wine#12 (QuickBooks setup.exe), then measured on Windows 11 by the owner
+(ownmin.exe vis|min2|min|hide swfirst, probe round r96). The app's own ShowWindow(owner, SW_MINIMIZE) left an owned
+dialog WS_VISIBLE under Wine; on Windows the dialog is hidden exactly as for WM_SYSCOMMAND SC_MINIMIZE.
+
+Windows (r96, all four modes, both paths): at the owner's ShowWindow(SW_MINIMIZE) the dialog gets
+WM_SHOWWINDOW(FALSE, SW_PARENTCLOSING), then the ShowWindow hide (WM_SHOWWINDOW lParam 0), and is vis=0 (style
+84080044); at ShowWindow(SW_RESTORE) it gets WM_SHOWWINDOW(TRUE, SW_PARENTOPENING) + the show, vis=1. SC_MINIMIZE /
+SC_RESTORE give the same lines. A dialog shown while its owner is minimized or hidden is visible and gets nothing
+when the owner comes back (it was not hidden by this mechanism).
+
+Mechanism. Upstream Wine called ShowOwnedPopups only inside DefWindowProc's SC_MINIMIZE / SC_RESTORE / SC_MAXIMIZE,
+so a minimize by ShowWindow (SW_MINIMIZE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_FORCEMINIMIZE) or
+SetWindowPlacement, and the matching restores, never hid or re-showed the owned popups.
+
+Fix. show_window() -- the one function every minimize and restore path goes through (SetWindowPlacement and the
+SC_* commands call it) -- calls ShowOwnedPopups at the owner's WS_MINIMIZE transition: FALSE when the window became
+minimized, TRUE when it left the minimized state (ReactOS does this in co_WinPosShowWindow too). The SC_* cases no
+longer call it themselves. Only popups this mechanism hid come back (WIN_NEEDS_SHOW_OWNEDPOPUP, set by
+DefWindowProc's WM_SHOWWINDOW handler). Order: hidden after the owner is minimized (as upstream's SC_MINIMIZE),
+re-shown after the owner is restored (upstream's SC_RESTORE re-showed them while the owner was still iconic; the
+Windows probe does not show which comes first, and the popups' messages are the same either way).
+
+Also covers (no extra code): neutron-wine#12's open item -- an owned window c78 made a toplevel, or any owned
+toplevel with NEUTRON_OWNED_SUBSURFACE=0, was lost at the app's SW_MINIMIZE and not back at SW_RESTORE (KWin
+minimized the xdg child with its parent; the restored owner maps a new toplevel). Now it gets a real Win32 hide and
+show, and the show re-decides its role with the owner on screen.
+
+Not covered: a minimize the COMPOSITOR does (KWin task bar / shortcut / script). xdg-shell gives a client no
+minimized state; KWin 6.8.4's xdg v6 "suspended" is sent for a minimize AND for a switch to another virtual desktop
+(lab probe susp.c), so Wine cannot tell it from a desktop switch, and Win32 never learns of it. KWin itself
+minimizes non-modal xdg children with the parent but keeps MODAL ones on screen (lab probe; Photoshop's New
+Document is set_modal), so a modal owned dialog stays visible after a KWin minimize of its owner. Windows' minimized
+rect (353x56 at the probe's DPI) vs Wine's 160x31 is unchanged.
+
+Lab (team/i12 NOTES "i12b", desk 175% + 100%, ownmin.exe swfirst, runtime 263 + this win32u.so, one prefix,
+fix vs kill switch on the same runtime; compared with run/cmpwin.py, rects ignored):
+- Win32 lines vs the Windows file: fix 0 lines differ in 17/17 runs (vis, min2 n=2; min n=4; hide n=6;
+  NEUTRON_OWNED_SUBSURFACE=0 vis/min/hide n=1). Kill switch: 21 lines differ, dialog vis=1 after SW_MINIMIZE, 11/11.
+- Screen (pixel count of the dialog after the app's SW_MINIMIZE / SW_RESTORE): fix hidden 17/17 and back after
+  SW_RESTORE 17/17. Kill switch: a c78 toplevel stayed on screen through SW_MINIMIZE (min2, 2/2) or was lost at
+  SW_RESTORE (min, hide: 4/4); with NEUTRON_OWNED_SUBSURFACE=0 lost at SW_RESTORE 3/3.
+
+Kill switch NEUTRON_MINIMIZE_OWNED=0 (= upstream: SC_* paths only). NEUTRON_WL_DIAG=1 prints one neutron-minown line
+per transition.
+
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -1083,6 +1083,8 @@
+     track_scroll_bar( hwnd, scrollbar, pt );
+ }
+ 
++BOOL neutron_minimize_owned_on(void);  /* NEUTRON minimize-owned (c79), window.c */
++
+ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
+ {
+     DWORD msgpos;
+@@ -1115,13 +1117,15 @@
+         sys_command_size_move( hwnd, wparam );
+         break;
+ 
++    /* NEUTRON minimize-owned (c79): show_window() hides / re-shows the owned popups at the WS_MINIMIZE
++     * transition for every path, so the SC_* cases call ShowOwnedPopups only with NEUTRON_MINIMIZE_OWNED=0. */
+     case SC_MINIMIZE:
+         NtUserShowWindow( hwnd, SW_MINIMIZE );
+-        NtUserShowOwnedPopups( hwnd, FALSE );
++        if (!neutron_minimize_owned_on()) NtUserShowOwnedPopups( hwnd, FALSE );
+         break;
+ 
+     case SC_MAXIMIZE:
+-        if (is_iconic(hwnd)) NtUserShowOwnedPopups( hwnd, TRUE );
++        if (!neutron_minimize_owned_on() && is_iconic(hwnd)) NtUserShowOwnedPopups( hwnd, TRUE );
+         NtUserShowWindow( hwnd, SW_MAXIMIZE );
+         break;
+ 
+@@ -1147,7 +1151,7 @@
+         break;
+ 
+     case SC_RESTORE:
+-        if (is_iconic( hwnd )) NtUserShowOwnedPopups( hwnd, TRUE );
++        if (!neutron_minimize_owned_on() && is_iconic( hwnd )) NtUserShowOwnedPopups( hwnd, TRUE );
+         NtUserShowWindow( hwnd, SW_RESTORE );
+         break;
+ 
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -7085,6 +7085,42 @@
+          via, hwnd, buf, (long)(rc.right - rc.left), (long)(rc.bottom - rc.top), root );
+ }
+ 
++/* NEUTRON minimize-owned (neutron-wine#12, c79): Windows hides a top-level window's owned popups whenever that
++ * window becomes minimized, by ANY path -- ShowWindow(SW_MINIMIZE / SW_SHOWMINIMIZED / SW_SHOWMINNOACTIVE /
++ * SW_FORCEMINIMIZE), SetWindowPlacement, WM_SYSCOMMAND SC_MINIMIZE -- with WM_SHOWWINDOW(FALSE, SW_PARENTCLOSING),
++ * and re-shows exactly those (WM_SHOWWINDOW(TRUE, SW_PARENTOPENING)) when it leaves the minimized state by any path
++ * (SW_RESTORE / SW_SHOWNORMAL / SW_SHOWMAXIMIZED / SetWindowPlacement / SC_RESTORE / SC_MAXIMIZE). Measured on
++ * Windows 11 (ownmin.exe "vis|min|min2|hide swfirst", r96): the app's own ShowWindow(owner, SW_MINIMIZE) gives the
++ * dialog the same two WM_SHOWWINDOW lines as SC_MINIMIZE (SW_PARENTCLOSING, then the ShowWindow hide) and vis=0;
++ * SW_RESTORE gives SW_PARENTOPENING + the show. Upstream Wine did this only inside DefWindowProc's SC_MINIMIZE /
++ * SC_RESTORE / SC_MAXIMIZE, so a minimize by ShowWindow or SetWindowPlacement left the owned dialog on screen.
++ * Now show_window() does it at the owner's WS_MINIMIZE transition (the one place every path goes through; ReactOS
++ * does it in co_WinPosShowWindow too), and the SC_* cases no longer call ShowOwnedPopups themselves. Order: the
++ * popups are hidden after the owner is minimized (as upstream's SC_MINIMIZE did) and re-shown after the owner is
++ * restored (upstream's SC_RESTORE re-showed them while the owner was still iconic; the Windows probe does not show
++ * the order). Only popups this mechanism hid come back (WIN_NEEDS_SHOW_OWNEDPOPUP, set by DefWindowProc's
++ * WM_SHOWWINDOW handler). Kill switch NEUTRON_MINIMIZE_OWNED=0 = upstream behavior (SC_* paths only).
++ * NEUTRON_WL_DIAG=1: one neutron-minown line per transition. */
++BOOL neutron_minimize_owned_on(void)
++{
++    static int on = -1;
++
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_MINIMIZE_OWNED" );
++        on = e ? (e[0] != '0') : 1;
++        ERR( "neutron-gateresolved: NEUTRON_MINIMIZE_OWNED = %d (%s)\n", on, e ? "environment" : "default" );
++    }
++    return on;
++}
++
++static BOOL neutron_minown_diag(void)
++{
++    static int v = -1;
++    if (v < 0) { const char *e = getenv( "NEUTRON_WL_DIAG" ); v = (e && e[0] == '1') ? 1 : 0; }
++    return v;
++}
++
+ static BOOL show_window( HWND hwnd, INT cmd )
+ {
+     WND *win;
+@@ -7248,6 +7284,16 @@
+             NtUserNotifyWinEvent( EVENT_SYSTEM_MINIMIZESTART, hwnd, OBJID_WINDOW, 0 );
+         else
+             NtUserNotifyWinEvent( EVENT_SYSTEM_MINIMIZEEND, hwnd, OBJID_WINDOW, 0 );
++
++        /* NEUTRON minimize-owned (c79): see neutron_minimize_owned_on(). Only a top-level window owns popups. */
++        if (neutron_minimize_owned_on() && !(new_style & WS_CHILD) && is_window( hwnd ))
++        {
++            if (neutron_minown_diag())
++                ERR( "neutron-minown: hwnd=%p cmd=%d %s: owned popups %s\n", hwnd, cmd,
++                     (new_style & WS_MINIMIZE) ? "minimized" : "left the minimized state",
++                     (new_style & WS_MINIMIZE) ? "hidden (SW_PARENTCLOSING)" : "re-shown (SW_PARENTOPENING)" );
++            NtUserShowOwnedPopups( hwnd, !(new_style & WS_MINIMIZE) );
++        }
+     }
+ 
+     if (cmd == SW_HIDE)

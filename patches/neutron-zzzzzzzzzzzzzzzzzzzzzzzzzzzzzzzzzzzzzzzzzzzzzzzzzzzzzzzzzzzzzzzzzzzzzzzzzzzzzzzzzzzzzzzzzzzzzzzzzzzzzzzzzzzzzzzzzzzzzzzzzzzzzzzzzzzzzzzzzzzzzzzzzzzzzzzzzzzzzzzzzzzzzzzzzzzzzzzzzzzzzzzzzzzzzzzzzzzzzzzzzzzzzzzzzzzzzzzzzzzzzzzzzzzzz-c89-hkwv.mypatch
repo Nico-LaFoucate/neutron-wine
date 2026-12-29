@@ -1,0 +1,259 @@
+kernelbase: a key below an HKCR handle stays in the handle's 32-bit or 64-bit view (hkcr-wow64-view, GitHub neutron-wine#21)
+
+Regression in our a58-hkcrmrg (runtimes 222 to 267), reported there with its cause.
+
+What was seen: a 32-bit MSI installed by the 64-bit msiexec registers its COM classes in the 64-bit view only, and 32-bit
+programs then get REGDB_E_CLASSNOTREG from CoCreateInstance.
+
+Mechanism (SOLID, source + measured): RegisterClassInfo opens HKCR\CLSID with KEY_WOW64_32KEY and creates the {clsid} key
+below that handle without a view flag. Before a58 the handle was simply the Wow6432Node\CLSID key. a58's hkcr_open looks a
+child up again by its path from the classes root and used only the child's own flags, so the parent's view was lost, for
+opens, creates, deletes, RegDeleteTree, RegSetKeyValue and RegGetValue with a subkey, in both directions (a 32-bit process
+with KEY_WOW64_64KEY too) and for every generation below. A flagless delete below a 32-bit handle removed the 64-bit key:
+uninstalling a 32-bit MSI took away a 64-bit registration of the same CLSID.
+
+Windows behavior: below HKLM\Software\Classes a child is in the parent handle's view; below a 32-bit handle KEY_WOW64_64KEY
+does not lead back to the 64-bit key, below a 64-bit one KEY_WOW64_32KEY does lead to the 32-bit key (advapi32 test_redirection,
+which passes on Windows). The same holds for handles opened through HKCR: MEASURED on Windows 11 (build 26200, 64-bit process,
+round 99, 6 classes): below HKCR\CLSID opened with KEY_WOW64_32KEY a child without a flag, with KEY_WOW64_32KEY and with
+KEY_WOW64_64KEY is the 32-bit key each time, and so are its own children; below a handle opened without a flag or with
+KEY_WOW64_64KEY a child with KEY_WOW64_32KEY is the 32-bit key, any other the 64-bit one. HKCR and HKLM\Software\Classes gave
+the same view in every line. This is also what Wine did before a58.
+
+The change: the HKLM side of a child is opened below the parent's real HKLM key, exactly as without the merged view. Only
+lookups that have to start from the classes root (the HKCU side; children of a key found under HKCU) use the path, now with
+the view worked out from the parent and the child by the rules above. The reported change (take the parent's flags when the
+child has none) was not used as is: it leaves the conflicting-flag cases different from before a58.
+
+No kill switch of its own: the HKLM side is back to what it was before a58; NEUTRON_HKCR_USER_MERGE=0 still turns the whole
+merged view off.
+
+Not covered (unchanged from a58):
+ - HKCU\Software\Classes without a Wow6432Node key: the 32-bit view then also shows (and writes to) the 64-bit per-user
+   class of the same CLSID;
+ - with a HKCU\Software\Classes\Wow6432Node key present, a per-user class that is not CLSID/Interface and is created by a
+   32-bit process is not found through HKCR (32-bit advapi32 test registry.c:3416);
+ - classes already registered in the wrong view stay there: the program has to be reinstalled.
+
+Lab evidence (11.10-267 and 267 + this kernelbase; own scratch prefixes):
+ - view matrix (parent path x parent flag x child flag; open, create, two generations, enumerate, values, delete, delete
+   tree; 894 lines per process), difference to the same runtime with NEUTRON_HKCR_USER_MERGE=0, n=2: 267 148 lines (64-bit)
+   and 187 (32-bit); this patch 0 and 0; the reported 6-line change 55 and 108. Merge off through HKCR = the same steps
+   through HKLM\Software\Classes in every line.
+ - own 32-bit MSI, 64-bit msiexec, 32-bit CoCreateInstance, n=2: 267 80040154, key in the 64-bit view only; fixed S_OK, key
+   in Wow6432Node only; uninstall removes a 64-bit key of the same CLSID on 267, leaves it on the fixed one.
+ - Wine tests: msi action 64-bit 6 failures on 267 (test_register_class_info), 0 with this patch, 0 with the merge off; new
+   advapi32 test_classesroot_redirection 16 (64-bit) and 12 (32-bit) failures on 267, 0 here; the rest of registry, and msi
+   install, package, msi, unchanged in both arches.
+
+
+--- a/dlls/advapi32/tests/registry.c
++++ b/dlls/advapi32/tests/registry.c
+@@ -3895,6 +3895,87 @@
+     RegCloseKey( hkey );
+ }
+ 
++static void test_classesroot_redirection(void)
++{
++    static const REGSAM views[] = { 0, KEY_WOW64_64KEY, KEY_WOW64_32KEY };
++    HKEY parent, key, sub;
++    unsigned int i, j;
++    DWORD expect, type, dw, len;
++    LONG res;
++
++    if (!has_wow64() || limited_user)
++    {
++        skip( "no redirection or not enough privileges\n" );
++        return;
++    }
++
++    for (i = 1; i < ARRAY_SIZE(views); i++)
++    {
++        dw = views[i] == KEY_WOW64_64KEY ? 64 : 32;
++        res = RegCreateKeyExA( HKEY_LOCAL_MACHINE, "Software\\Classes\\Interface\\WineTestView\\sub", 0, NULL, 0,
++                               views[i] | KEY_ALL_ACCESS, NULL, &key, NULL );
++        ok( res == ERROR_SUCCESS, "RegCreateKeyExA failed: %ld\n", res );
++        RegSetValueExA( key, "value", 0, REG_DWORD, (BYTE *)&dw, sizeof(dw) );
++        RegCloseKey( key );
++        res = RegOpenKeyExA( HKEY_LOCAL_MACHINE, "Software\\Classes\\Interface\\WineTestView", 0,
++                             views[i] | KEY_ALL_ACCESS, &key );
++        ok( res == ERROR_SUCCESS, "RegOpenKeyExA failed: %ld\n", res );
++        RegSetValueExA( key, "value", 0, REG_DWORD, (BYTE *)&dw, sizeof(dw) );
++        RegCloseKey( key );
++    }
++
++    /* a key below a handle opened through HKCR is in the handle's view, as below HKLM\Software\Classes */
++    for (i = 0; i < ARRAY_SIZE(views); i++)
++    {
++        for (j = 0; j < ARRAY_SIZE(views); j++)
++        {
++            winetest_push_context( "parent %#lx, child %#lx", (DWORD)views[i], (DWORD)views[j] );
++            res = RegOpenKeyExA( HKEY_CLASSES_ROOT, "Interface", 0, views[i] | KEY_ALL_ACCESS, &parent );
++            ok( res == ERROR_SUCCESS, "RegOpenKeyExA failed: %ld\n", res );
++
++            if (views[i] == KEY_WOW64_32KEY || (!views[i] && ptr_size == 32)) expect = 32;
++            else expect = views[j] == KEY_WOW64_32KEY ? 32 : 64;
++            check_key_value( parent, "WineTestView", views[j], expect );
++
++            res = RegCreateKeyExA( parent, "WineTestView", 0, NULL, 0, views[j] | KEY_ALL_ACCESS, NULL, &key, NULL );
++            ok( res == ERROR_SUCCESS, "RegCreateKeyExA failed: %ld\n", res );
++            check_key_value( key, "sub", 0, expect );
++            res = RegCreateKeyExA( key, "new", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL );
++            ok( res == ERROR_SUCCESS, "RegCreateKeyExA failed: %ld\n", res );
++            RegCloseKey( sub );
++            res = RegOpenKeyExA( HKEY_LOCAL_MACHINE, "Software\\Classes\\Interface\\WineTestView\\new", 0,
++                                 KEY_READ | (expect == 32 ? KEY_WOW64_32KEY : KEY_WOW64_64KEY), &sub );
++            ok( res == ERROR_SUCCESS, "RegOpenKeyExA failed: %ld\n", res );
++            if (!res) RegCloseKey( sub );
++            res = RegDeleteKeyA( key, "new" );
++            ok( res == ERROR_SUCCESS, "RegDeleteKeyA failed: %ld\n", res );
++
++            dw = 0;
++            len = sizeof(dw);
++            res = RegQueryValueExA( key, "value", NULL, &type, (BYTE *)&dw, &len );
++            ok( res == ERROR_SUCCESS, "RegQueryValueExA failed: %ld\n", res );
++            ok( dw == expect, "wrong value %lu\n", dw );
++            RegCloseKey( key );
++            RegCloseKey( parent );
++            winetest_pop_context();
++        }
++    }
++
++    for (i = 1; i < ARRAY_SIZE(views); i++)
++    {
++        /* deleted from the view of the handle only */
++        res = RegOpenKeyExA( HKEY_CLASSES_ROOT, "Interface", 0, views[i] | KEY_ALL_ACCESS, &parent );
++        ok( res == ERROR_SUCCESS, "RegOpenKeyExA failed: %ld\n", res );
++        res = RegDeleteTreeA( parent, "WineTestView" );
++        ok( res == ERROR_SUCCESS, "RegDeleteTreeA failed: %ld\n", res );
++        RegCloseKey( parent );
++        res = RegOpenKeyExA( HKEY_LOCAL_MACHINE, "Software\\Classes\\Interface\\WineTestView", 0,
++                             KEY_READ | KEY_WOW64_32KEY, &key );
++        ok( res == (i == 1 ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND), "RegOpenKeyExA returned %ld\n", res );
++        if (!res) RegCloseKey( key );
++    }
++}
++
+ static void test_deleted_key(void)
+ {
+     HKEY hkey, hkey2;
+@@ -5187,6 +5268,7 @@
+     test_classesroot();
+     test_classesroot_enum();
+     test_classesroot_mask();
++    test_classesroot_redirection();
+     test_reg_load_key();
+     test_reg_load_app_key();
+     test_reg_copy_tree();
+--- a/dlls/kernelbase/registry.c
++++ b/dlls/kernelbase/registry.c
+@@ -532,7 +532,7 @@
+     struct hkcr_key *next;
+     HKEY        key;    /* the handle without its tag */
+     BOOL        user;   /* opened under HKCU\Software\Classes (else HKLM\Software\Classes) */
+-    ACCESS_MASK wow;    /* KEY_WOW64_* bits it was opened with */
++    ACCESS_MASK wow;    /* KEY_WOW64_* bits that find path again from the classes root */
+     WCHAR       path[1]; /* relative to the classes root, "" for the root */
+ };
+ 
+@@ -703,20 +703,56 @@
+     return key;
+ }
+ 
++/* the KEY_WOW64_* bits that find a child of parent, opened with access, by its path from the classes root.
++ * A handle stays in the registry view it was opened in: a child opened without a view flag is in the
++ * parent's view, and KEY_WOW64_64KEY does not lead from a 32-bit key back to the 64-bit one
++ * (advapi32/tests/registry.c test_redirection).  The classes root is one key for both views. */
++static ACCESS_MASK hkcr_child_view( const struct hkcr_key *parent, ACCESS_MASK access )
++{
++    ACCESS_MASK view = access & (KEY_WOW64_32KEY | KEY_WOW64_64KEY);
++
++    if (!parent || !parent->path[0]) return view;
++    if (is_win64 ? (parent->wow & KEY_WOW64_32KEY) : (is_wow64 && !(parent->wow & KEY_WOW64_64KEY)))
++        return parent->wow;
++    return view ? view : parent->wow;
++}
++
++/* open or create the HKLM side of path; name is the part of path below parent (NULL: the classes root) */
++static NTSTATUS hkcr_open_machine( HKEY *retkey, const struct hkcr_key *parent, const WCHAR *path, const WCHAR *name,
++                                   DWORD options, ACCESS_MASK access, BOOL create,
++                                   const UNICODE_STRING *class, DWORD *dispos )
++{
++    UNICODE_STRING str;
++
++    if (!parent || parent->user)
++    {
++        ACCESS_MASK view = hkcr_child_view( parent, access );
++        access &= ~(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
++        return hkcr_open_side( retkey, FALSE, path, options, access | view, create, class, dispos );
++    }
++
++    /* below the parent's own key, as without the merged view: that key is in the right registry view */
++    RtlInitUnicodeString( &str, name );
++    if (create) return create_key( retkey, parent->key, str, options, access, class, dispos );
++    return open_key( retkey, parent->key, &str, options, access, FALSE );
++}
++
+ /* open or create name below a merged key */
+ static NTSTATUS hkcr_open( HKEY *retkey, HKEY parent, const UNICODE_STRING *name, DWORD options,
+                            ACCESS_MASK access, BOOL create, const UNICODE_STRING *class, DWORD *dispos )
+ {
+     const WCHAR *parent_path = L"";
+-    struct hkcr_key *entry;
++    struct hkcr_key *entry = NULL;
+     DWORD plen, nlen = name->Length / sizeof(WCHAR), len;
+     WCHAR *path, *last;
++    ACCESS_MASK view;
+     NTSTATUS status;
+     BOOL user, opened = FALSE;
+     HKEY key;
+ 
+     *retkey = 0;
+     if (hkcr_is_tagged( parent ) && (entry = hkcr_lookup( parent ))) parent_path = entry->path;
++    view = hkcr_child_view( entry, access );
+ 
+     /* paths the plain code rejects or handles specially keep their plain behavior */
+     if ((nlen && name->Buffer[0] == '\\') || (create && (options & REG_OPTION_CREATE_LINK)))
+@@ -740,11 +776,13 @@
+     {
+         /* the root itself */
+         user = FALSE;
+-        status = hkcr_open_side( &key, FALSE, path, options, access, create, class, dispos );
++        status = hkcr_open_machine( &key, entry, path, path + len, options, access, create, class, dispos );
+     }
+-    else if (!(status = hkcr_open_side( &key, TRUE, path, options & REG_OPTION_OPEN_LINK, access, FALSE, NULL, NULL )))
++    else if (!(status = hkcr_open_side( &key, TRUE, path, options & REG_OPTION_OPEN_LINK,
++                                        (access & ~(KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | view, FALSE, NULL, NULL )))
+         user = opened = TRUE;
+-    else if (!(status = hkcr_open_side( &key, FALSE, path, options & REG_OPTION_OPEN_LINK, access, FALSE, NULL, NULL )))
++    else if (!(status = hkcr_open_machine( &key, entry, path, path + len, options & REG_OPTION_OPEN_LINK,
++                                           access, FALSE, NULL, NULL )))
+     {
+         user = FALSE;
+         opened = TRUE;
+@@ -755,18 +793,21 @@
+         user = FALSE;
+         if ((last = wcsrchr( path, '\\' )))
+         {
+-            ACCESS_MASK wow = access & (KEY_WOW64_32KEY | KEY_WOW64_64KEY);
+             *last = 0;
+-            user = !hkcr_side_exists( FALSE, path, wow ) && hkcr_side_exists( TRUE, path, wow );
++            user = !hkcr_side_exists( FALSE, path, view ) && hkcr_side_exists( TRUE, path, view );
+             *last = '\\';
+         }
+-        status = hkcr_open_side( &key, user, path, options, access, TRUE, class, dispos );
++        if (user)
++            status = hkcr_open_side( &key, TRUE, path, options, (access & ~(KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | view,
++                                     TRUE, class, dispos );
++        else
++            status = hkcr_open_machine( &key, entry, path, path + len, options, access, TRUE, class, dispos );
+     }
+ 
+     if (!status)
+     {
+         if (create && dispos && opened) *dispos = REG_OPENED_EXISTING_KEY;
+-        *retkey = hkcr_tag( key, user, path, access );
++        *retkey = hkcr_tag( key, user, path, view );
+         TRACE( "%s -> %p (%s)\n", debugstr_w(path), *retkey, user ? "user" : "machine" );
+     }
+     HeapFree( GetProcessHeap(), 0, path );

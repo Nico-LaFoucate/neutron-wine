@@ -1,0 +1,81 @@
+From: Neutron lab (pstrail) 2026-12-17
+Subject: [PATCH] winewayland: Paint a resize step that shrank the window before the next step.
+
+What was seen (lab finding, owner asked us to pick it up): in Photoshop 2027 on Wayland/KWin, while the main window is
+being SHRUNK by a corner drag, vertical trail lines appear in the gap between the canvas and the right-hand panel dock,
+and the dock is cut off at the right edge until the drag settles. Present on 256 (Latest), 258, 259 and 260. Growing
+the window is clean.
+
+Mechanism (SOLID, lab trace + A/B): Photoshop lays its docks out on every WM_SIZE and moves the right OWL.Dock with
+SetWindowPos(SWP_NOCOPYBITS|SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER) on every step, so the moved dock gets no
+bit copy and needs its WM_PAINT. During a drag, the compositor's next configure (WM_WAYLAND_CONFIGURE, a posted
+message) is already queued when a step ends, and posted messages go before WM_PAINT, so the paint never ran while the
+pointer moved. A GROWN step is painted at its end by resize-wait-paint (c21, neutron_step_flush); a SHRUNK step has
+its ack sent already and neutron_step_flush returns early. Result: the dock stayed at its old place (cut by the new
+edge) and the area it moved into kept the document scroll bar's earlier images as vertical lines, until the pointer
+stopped (button still held) and WM_PAINT ran. Trace of one session (diagnostic build): shrink drags 131/129 steps,
+3 rounds of dock paints each; grow drags 57/58 steps, a dock paint on every step.
+
+Windows: the size loop is GetMessage based (Wine's own sys_command_size_move and ReactOS DefWndDoSizeMove have the
+same shape); WM_PAINT is dispatched whenever the step's queue drains, so the docks are painted between steps
+(INFERRED: no Windows capture of Photoshop's shrink drag exists yet).
+
+Fix: at the end of a RESIZING step that made the window smaller on either axis, paint the window's pending update
+region now (RDW_UPDATENOW | RDW_ALLCHILDREN: no invalidation is added, only what the application already invalidated
+is painted) and flush the window surface, as a grown step already does. Kill switch NEUTRON_RESIZE_PAINT_SHRINK=0.
+NEUTRON_RESIZE_TRACE=1 logs "step end: shrunk, painted now".
+
+Cost: the shrink drag now runs at the application's paint rate, like a grow drag: Photoshop 2027 applied ~40 steps
+per 4.5 s shrink drag instead of ~130 (grow: ~57), each shown step complete.
+
+Not covered: compositor-started resizes on other compositors than KWin; keyboard (Alt+F8) resize steps that shrink
+go through the same path but were not checked; left/top-edge shrinks (the same code path, not measured).
+
+Lab evidence (pstrail, owner layout desk 175% + 100%, PS 2027 + Chepino Valley.jpg, bottom-right corner drags
+-300,-200 / +300,+200 over 150 steps, frames every 0.1 s; trail count = thin vertical lines left in the dock area):
+  base rate 256: shrink max 16, 11 | 260: 11, 4 | grow 0 on all.
+  Same runtime (260 + this module), 2 sessions per arm, 2 shrink drags each:
+    fix:         trail max 0, 1, 1, 1 (one frame each, gone the next); right dock follows the edge every frame;
+                 shrink steps 40, 41, 39, 40, each "shrunk, painted now"
+    switch =0:   trail max 17, 14, 22, 8; dock cut off at the old place; shrink steps 121, 123, 114, 129
+  grow drags identical in both arms (55-58 steps, painted (grown) every step, 0 trails); M1 = M2 = 0 in every drag.
+  NEUTRON_RESIZE_TXN_PAINT=1 on stock 260 (paint every step) gives the same result (0, 2), confirming the path.
+
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -3971,9 +3971,33 @@
+     {
+         /* NEUTRON resize-txn: the step's paint, now, as Windows' size loop has the window updated before the next
+          * step; then the transaction ends and the next flush commits the ack with content drawn for the new size */
+-        static int paint = -1;
++        static int paint = -1, shrink = -1;
++        BOOL shrunk = FALSE;
+         if (paint < 0) paint = neutron_gate("NEUTRON_RESIZE_TXN_PAINT", FALSE);
+-        if (paint) NtUserRedrawWindow(hwnd, NULL, 0, RDW_UPDATENOW | RDW_ALLCHILDREN);
++        /* NEUTRON resize-paint-shrink: a step that made the window SMALLER on either axis paints its pending update
++         * region now too, before the next step, as a grown step already does (resize-wait-paint, neutron_step_flush).
++         * Photoshop 2027 lays its docks out on every WM_SIZE and moves them with SWP_NOCOPYBITS, so the moved dock is
++         * invalidated and needs its WM_PAINT; on a shrink the ack is already sent, neutron_step_flush returns early, and
++         * the compositor's next configure (a posted message) is always queued before the step ends, so WM_PAINT never
++         * ran while the pointer moved: the right dock stayed at its old place, cut off at the new edge, and the area it
++         * moved into kept the document scroll bar's old images as vertical trail lines, until the pointer stopped (lab
++         * pstrail, 12-17: 3 dock paints in 130 shrink steps, 57 in 57 grow steps). Windows' size loop runs the paint
++         * before the next step (WM_PAINT is dispatched once the step's queue is empty). Only the update region is
++         * painted (RDW_UPDATENOW): no invalidation is added. Kill switch NEUTRON_RESIZE_PAINT_SHRINK=0. */
++        if (shrink < 0) shrink = neutron_gate("NEUTRON_RESIZE_PAINT_SHRINK", TRUE);
++        if (shrink && !paint && (data = wayland_win_data_get(hwnd)))
++        {
++            RECT now_rect = data->rects.window;
++            wayland_win_data_release(data);
++            shrunk = now_rect.right - now_rect.left < cur_window_rect.right - cur_window_rect.left ||
++                     now_rect.bottom - now_rect.top < cur_window_rect.bottom - cur_window_rect.top;
++        }
++        if (paint || shrunk) NtUserRedrawWindow(hwnd, NULL, 0, RDW_UPDATENOW | RDW_ALLCHILDREN);
++        if (shrunk)
++        {
++            NtUserCallHwnd(hwnd, NtUserCallHwnd_NeutronFlushSurface);
++            if (neutron_resize_trace()) ERR("neutron-resize: hwnd=%p step end: shrunk, painted now\n", hwnd);
++        }
+         if ((data = wayland_win_data_get(hwnd)))
+         {
+             if (data->wayland_surface) data->wayland_surface->neutron_txn_tid = 0, data->wayland_surface->neutron_txn_prewpc = FALSE;

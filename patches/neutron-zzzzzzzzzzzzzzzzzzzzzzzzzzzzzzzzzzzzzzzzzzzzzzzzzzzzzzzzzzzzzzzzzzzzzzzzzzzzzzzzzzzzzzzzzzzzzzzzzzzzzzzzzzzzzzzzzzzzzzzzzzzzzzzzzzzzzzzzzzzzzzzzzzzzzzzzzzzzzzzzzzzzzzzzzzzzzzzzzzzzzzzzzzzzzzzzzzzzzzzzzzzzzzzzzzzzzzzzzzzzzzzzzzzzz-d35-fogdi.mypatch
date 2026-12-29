@@ -1,0 +1,871 @@
+win32u, winewayland: what a process draws with GDI into a window of another process appears (foreign-gdi)
+
+On Wayland, GetDC or BeginPaint on a window of another process gave a DC, BitBlt and FillRect returned TRUE, and nothing was to be seen; GetPixel
+returned CLR_INVALID. Seen as an empty dark box in place of the tooltip of a CEP panel: the engine (Chrome 99) paints it from its graphics
+process into a window of its browser process. X11 always showed it, there the X server holds the picture.
+
+On Windows a top-level window has one picture, which the window manager holds, and every process draws into the same one. Here the picture is the
+window surface, memory of the process that owns the window, and update_visible_region had none for another process.
+
+Now the owner moves that memory into a section the first time another process asks for it, once per window, and both draw into the same pixels.
+The visible region comes from wineserver as before, so clipping, children and overlapping windows are right without anything new. The other
+process adds the area it has drawn to the section's header (one 64-bit compare and swap) and sets an event; the owner puts that area into the surface's bounds
+and flushes. The owner's part runs in the thread of winewayland that shows composition frames, in place of its 16 ms sleep, so a busy or hung
+window thread holds up nobody. A resized window gets a new section at once and the old header names it. A window nobody else draws into: one test
+of a pointer when its surface is replaced or freed.
+Only for drivers without PutImage of their own: winewayland. winex11 does not get there.
+
+struct window_surface has a new member at its end: win32u, winewayland.drv and winex11.drv must come from ONE build.
+
+Not covered: windows with UpdateLayeredWindow (their picture is not the surface); what is drawn in the very moment the owner resizes can be lost until
+it draws again; a process whose driver has not started its thread shows nothing, as before.
+Does NOT bring up WebView2 without Vulkan: that engine wants CreateSwapChainForComposition, which Wine's own dxgi does not have.
+
+How tested: nested KWin, software rendering, no card. build/tests/foreign-gdi, 11 places on the screen, wrong with this / 276: 64-bit both 0 in 7 runs / 7 in 3
+runs, 32-bit with 64-bit either way 0 in 8, 32-bit both 0 in 1; switch off 7, as 276. The owner exits while the other draws: no fault, 3 runs. Four threads
+drawing while the owner opens, resizes and destroys windows: ends, no error, 3 runs. GetDC + fill + ReleaseDC 12 to 14 us (276, drawing nothing: 9 to 10),
+the first one of a window about 1 ms. Premiere 2027 with a test panel: tooltip with its text in 6 runs, empty in 3 of 276 and 2 with the switch off, the other 10 checks
+right in all. WebView2 with a software Vulkan, page, lists, menus, windows: 3 runs of each set (119 checks and 80 lists), nothing wrong, as 276. X11 (Muffin): 2 runs of 276, 3 of this, no difference.
+Wine's own dce tests: the same. Not tested: a graphics card, GNOME and sway, a commercial panel. Kill switch NEUTRON_FOREIGN_GDI=0, in either process.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -45,6 +45,8 @@
+     UINT        flags;
+     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
+                                   always >= 1 for class DCEs */
++    BOOL        foreign_top;   /* NEUTRON foreign-gdi: the top-level window belongs to another process */
++    struct window_surface *foreign;  /* NEUTRON foreign-gdi: that window's surface */
+ };
+ 
+ static struct list dce_list = LIST_INIT(dce_list);
+@@ -205,6 +207,8 @@
+ }
+ 
+ static void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
++static void free_shared_surface( struct window_surface *surface );  /* NEUTRON foreign-gdi */
++static void replace_shared_surface( struct window_surface *old, struct window_surface *new );
+ 
+ /* NEUTRON: shrink a repainted area by averaging, on one grid for the whole surface. Each destination
+  * pixel takes the source pixels it covers, weighted by how much it covers them, with both grids starting
+@@ -927,6 +931,7 @@
+     ULONG ret = InterlockedDecrement( &surface->ref );
+     if (!ret)
+     {
++        if (surface->shared) free_shared_surface( surface );  /* NEUTRON foreign-gdi */
+         if (surface != &dummy_surface) pthread_mutex_destroy( &surface->mutex );
+         if (surface->clip_region) NtGdiDeleteObjectApp( surface->clip_region );
+         if (surface->color_bitmap) NtGdiDeleteObjectApp( surface->color_bitmap );
+@@ -1814,6 +1819,8 @@
+     if (old == &dummy_surface) old = NULL;
+     if (new == &dummy_surface) new = NULL;
+     if (old == new) return;
++    /* NEUTRON foreign-gdi: before the caller copies the old bits */
++    if (old && old->shared) replace_shared_surface( old, new );
+     pthread_mutex_lock( &surfaces_lock );
+     if (old) list_remove( &old->entry );
+     if (new) list_add_tail( &window_surfaces, &new->entry );
+@@ -1949,6 +1956,590 @@
+ #undef RDW_FLAGS
+ }
+ 
++static void make_dc_dirty( struct dce *dce );
++
++/*******************************************************************
++ * NEUTRON foreign-gdi: GDI drawing into a window of another process
++ *
++ * On Windows a top-level window has one picture, which belongs to the window manager: every process that gets a DC of the
++ * window (or of a child in it) draws into the same picture. Here the picture is the window surface, memory of the process
++ * that owns the top-level window, so a driver that cannot draw into the window itself (winewayland; winex11 can) had
++ * nothing to give to another process: its calls succeeded and nothing appeared (tooltips of Chromium 99, which the
++ * engine's graphics process paints into a window of its browser process, were empty boxes).
++ *
++ * The first time another process asks for it, the owner moves the picture into a section, once; both then draw into the
++ * same pixels. The other process gets its visible region from wineserver as always, adds the area it has drawn to the
++ * section's header and sets the owner's event; the owner adds that area to its surface's bounds and flushes it. A new
++ * surface of such a window (it was resized) is shared at once and the old header names it. Nobody waits for the owner's
++ * window thread: a thread the driver runs anyway does the owner's part (NtUserCallOneParam_NeutronForeignGdiWait and
++ * _Show). A window no other process draws into costs nothing.
++ *
++ * Kill switch: NEUTRON_FOREIGN_GDI=0, in either process.
++ */
++
++#define FOREIGN_GDI_REQUESTS 64
++#define FOREIGN_GDI_HEADER   4096
++
++/* the same layout in 32-bit and 64-bit processes */
++struct foreign_gdi_header
++{
++    LONG   next;        /* 0 = current, -1 = the window has no surface now, else the surface that replaced this one */
++    LONG   width;
++    LONG   height;      /* negative = top-down, as in BITMAPINFOHEADER */
++    LONG   size;        /* of the pixels, which start at FOREIGN_GDI_HEADER */
++    RECT   rect;        /* of the window surface */
++    LONG64 DECLSPEC_ALIGN(8) damage;  /* left, top, right, bottom, 16 bits each; 0 = none */
++};
++
++struct foreign_gdi_mailbox
++{
++    struct { LONG state, hwnd, result, pad; } requests[FOREIGN_GDI_REQUESTS];
++};
++
++enum { FOREIGN_GDI_FREE, FOREIGN_GDI_FILLING, FOREIGN_GDI_ASKED, FOREIGN_GDI_ANSWERED };
++
++/* the owner's side of a shared surface */
++struct shared_surface
++{
++    struct list                entry;       /* entry in shared_surfaces */
++    struct window_surface     *surface;
++    struct foreign_gdi_header *header;
++    HANDLE                     section;
++    LONG                       id;
++    HBITMAP                    old_bitmap;  /* DCs set up before the move may still point at its bits */
++};
++
++/* the surface of a window of another process */
++struct foreign_surface
++{
++    struct window_surface      header;
++    struct foreign_gdi_header *shared;
++    HANDLE                     section;
++    HANDLE                     event;       /* the owner's */
++};
++
++static struct list shared_surfaces = LIST_INIT( shared_surfaces );
++static pthread_mutex_t shared_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct window_surface *foreign_surfaces[32];
++static pthread_mutex_t foreign_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static BOOL foreign_gdi_enabled(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *env = getenv( "NEUTRON_FOREIGN_GDI" );
++        on = !(env && env[0] == '0');
++    }
++    return on;
++}
++
++struct foreign_gdi_name
++{
++    WCHAR               buffer[128];
++    UNICODE_STRING      str;
++    SECURITY_DESCRIPTOR sd;
++    OBJECT_ATTRIBUTES   attr;
++};
++
++/* the other process may be sandboxed: everybody in the session who can name the object may open it */
++static OBJECT_ATTRIBUTES *foreign_gdi_name( struct foreign_gdi_name *name, ULONG flags, const char *kind,
++                                            DWORD pid, HWND hwnd, LONG id )
++{
++    char buffer[128];
++
++    snprintf( buffer, sizeof(buffer), "\\Sessions\\%u\\BaseNamedObjects\\__neutron_gdi_%s_%x_%x_%x",
++              (int)RtlGetCurrentPeb()->SessionId, kind, (int)pid, (int)HandleToUlong( hwnd ), (int)id );
++    name->str.Buffer = name->buffer;
++    name->str.MaximumLength = asciiz_to_unicode( name->buffer, buffer );
++    name->str.Length = name->str.MaximumLength - sizeof(WCHAR);
++    memset( &name->sd, 0, sizeof(name->sd) );
++    name->sd.Revision = SECURITY_DESCRIPTOR_REVISION;
++    name->sd.Control = SE_DACL_PRESENT;
++    InitializeObjectAttributes( &name->attr, &name->str, flags, NULL, &name->sd );
++    return &name->attr;
++}
++
++static void *foreign_gdi_map( HANDLE section, SIZE_T size )
++{
++    LARGE_INTEGER offset = {0};
++    void *ptr = NULL;
++
++    if (NtMapViewOfSection( section, GetCurrentProcess(), &ptr, 0, 0, &offset, &size, ViewShare, 0, PAGE_READWRITE ))
++        return NULL;
++    return ptr;
++}
++
++static void foreign_gdi_add_damage( struct foreign_gdi_header *header, const RECT *rect )
++{
++    LONG64 old = header->damage, prev, new;
++
++    for (;;)
++    {
++        ULONG left = max( rect->left, 0 ), top = max( rect->top, 0 );
++        ULONG right = min( max( rect->right, 0 ), 0xffff ), bottom = min( max( rect->bottom, 0 ), 0xffff );
++
++        if (left >= right || top >= bottom) return;
++        if (old)
++        {
++            left   = min( left, (ULONG)(old & 0xffff) );
++            top    = min( top, (ULONG)((old >> 16) & 0xffff) );
++            right  = max( right, (ULONG)((old >> 32) & 0xffff) );
++            bottom = max( bottom, (ULONG)((old >> 48) & 0xffff) );
++        }
++        new = left | ((ULONG64)top << 16) | ((ULONG64)right << 32) | ((ULONG64)bottom << 48);
++        if ((prev = InterlockedCompareExchange64( &header->damage, new, old )) == old) return;
++        old = prev;
++    }
++}
++
++static BOOL foreign_gdi_take_damage( struct foreign_gdi_header *header, RECT *rect )
++{
++    LONG64 old = 0, prev;
++
++    while ((prev = InterlockedCompareExchange64( &header->damage, 0, old )) != old) old = prev;
++    SetRect( rect, old & 0xffff, (old >> 16) & 0xffff, (old >> 32) & 0xffff, (old >> 48) & 0xffff );
++    return !!old;
++}
++
++/* owner: make the DCs of this process pick up the surface's new bitmap */
++static void foreign_gdi_refresh_dcs(void)
++{
++    struct dce *dce;
++
++    user_lock();
++    LIST_FOR_EACH_ENTRY( dce, &dce_list, struct dce, entry ) if (dce->hwnd) make_dc_dirty( dce );
++    user_unlock();
++}
++
++/* owner: move the pixels of a surface into a section other processes can open; returns its id, 0 if it cannot be shared */
++static LONG share_window_surface( struct window_surface *surface )
++{
++    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
++    BITMAPINFO *info = (BITMAPINFO *)buffer;
++    static LONG last_id;
++    struct shared_surface *shared;
++    struct foreign_gdi_name name;
++    LARGE_INTEGER size;
++    BOOL moved = FALSE;
++    HBITMAP bitmap;
++    void *bits, *new_bits;
++    LONG id = 0;
++
++    if (!surface || surface == &dummy_surface) return 0;
++
++    pthread_mutex_lock( &shared_surfaces_lock );
++    if ((shared = surface->shared))
++    {
++        id = shared->id;
++        goto done;
++    }
++
++    window_surface_lock( surface );
++    if (!surface->alpha_mask && (bits = window_surface_get_color( surface, info )) && info->bmiHeader.biBitCount == 32 &&
++        info->bmiHeader.biCompression == BI_RGB && (shared = calloc( 1, sizeof(*shared) )))
++    {
++        info->bmiHeader.biSizeImage = get_dib_image_size( info );
++        size.QuadPart = FOREIGN_GDI_HEADER + info->bmiHeader.biSizeImage;
++        shared->surface = surface;
++        if (!(shared->id = InterlockedIncrement( &last_id ) & 0x7fffffff)) shared->id = 1;
++        if (!NtCreateSection( &shared->section, SECTION_ALL_ACCESS,
++                              foreign_gdi_name( &name, 0, "surface", GetCurrentProcessId(), surface->hwnd, shared->id ),
++                              &size, PAGE_READWRITE, SEC_COMMIT, 0 ))
++        {
++            if ((shared->header = foreign_gdi_map( shared->section, FOREIGN_GDI_HEADER )) &&
++                (bitmap = NtGdiCreateDIBSection( 0, shared->section, FOREIGN_GDI_HEADER, info, DIB_RGB_COLORS, 0, 0, 0,
++                                                 &new_bits )))
++            {
++                memcpy( new_bits, bits, info->bmiHeader.biSizeImage );
++                shared->header->width  = info->bmiHeader.biWidth;
++                shared->header->height = info->bmiHeader.biHeight;
++                shared->header->size   = info->bmiHeader.biSizeImage;
++                shared->header->rect   = surface->rect;
++                shared->old_bitmap = surface->color_bitmap;
++                surface->color_bitmap = bitmap;
++                surface->shared = shared;
++                list_add_tail( &shared_surfaces, &shared->entry );
++                id = shared->id;
++                moved = TRUE;
++            }
++            else
++            {
++                if (shared->header) NtUnmapViewOfSection( GetCurrentProcess(), shared->header );
++                NtClose( shared->section );
++            }
++        }
++        if (!moved) free( shared );
++    }
++    window_surface_unlock( surface );
++
++done:
++    pthread_mutex_unlock( &shared_surfaces_lock );
++    TRACE( "hwnd %p surface %p id %x%s\n", surface->hwnd, surface, (int)id, moved ? " (moved)" : "" );
++    if (moved) foreign_gdi_refresh_dcs();
++    return id;
++}
++
++/* owner: a surface that other processes draw into is replaced */
++static void replace_shared_surface( struct window_surface *old, struct window_surface *new )
++{
++    struct shared_surface *shared = old->shared;
++    LONG id = share_window_surface( new );
++
++    InterlockedExchange( &shared->header->next, id ? id : -1 );
++}
++
++/* owner: the surface is about to be freed */
++static void free_shared_surface( struct window_surface *surface )
++{
++    struct shared_surface *shared = surface->shared;
++
++    pthread_mutex_lock( &shared_surfaces_lock );
++    list_remove( &shared->entry );
++    pthread_mutex_unlock( &shared_surfaces_lock );
++    InterlockedCompareExchange( &shared->header->next, -1, 0 );
++    if (shared->old_bitmap) NtGdiDeleteObjectApp( shared->old_bitmap );
++    NtUnmapViewOfSection( GetCurrentProcess(), shared->header );
++    NtClose( shared->section );
++    free( shared );
++}
++
++/* owner: another process asked for the surface of a window */
++static LONG foreign_gdi_answer( HWND hwnd )
++{
++    struct window_surface *surface = NULL, *current;
++    int tries;
++    LONG id;
++    WND *win;
++
++    for (tries = 0; tries < 8; tries++)
++    {
++        if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return -1;
++        if ((surface = win->surface)) window_surface_add_ref( surface );
++        release_win_ptr( win );
++        if (!surface) return -1;
++
++        id = share_window_surface( surface );
++
++        /* if the window still has this surface, register_window_surface has yet to replace it and will see that it is shared */
++        current = NULL;
++        if ((win = get_win_ptr( hwnd )) && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
++        {
++            current = win->surface;
++            release_win_ptr( win );
++        }
++        window_surface_release( surface );
++        if (current == surface) return id ? id : -1;
++    }
++    return -1;
++}
++
++/***********************************************************************
++ *           foreign_gdi_wait
++ *
++ * Owner: wait for other processes that draw into windows of this one, for at most timeout ms. Returns TRUE if there is
++ * something to show, see foreign_gdi_show. Called in a loop by one thread of the driver.
++ */
++BOOL foreign_gdi_wait( UINT timeout )
++{
++    static struct foreign_gdi_mailbox *mailbox;
++    static HANDLE event, section;
++    struct foreign_gdi_name name;
++    struct shared_surface *shared;
++    LARGE_INTEGER time;
++    BOOL ret = FALSE;
++    int i;
++
++    time.QuadPart = timeout * (LONGLONG)-10000;
++    if (!event && foreign_gdi_enabled())
++    {
++        if (NtCreateEvent( &event, EVENT_ALL_ACCESS, foreign_gdi_name( &name, OBJ_OPENIF, "event", GetCurrentProcessId(), 0, 0 ),
++                           SynchronizationEvent, FALSE ) < 0) event = 0;
++    }
++    if (!event)
++    {
++        NtDelayExecution( FALSE, &time );
++        return FALSE;
++    }
++    if (NtWaitForSingleObject( event, FALSE, &time )) return FALSE;
++
++    if (!mailbox)
++    {
++        if (!section && NtOpenSection( &section, SECTION_ALL_ACCESS,
++                                       foreign_gdi_name( &name, 0, "mailbox", GetCurrentProcessId(), 0, 0 ) )) section = 0;
++        if (section) mailbox = foreign_gdi_map( section, sizeof(*mailbox) );
++    }
++    for (i = 0; mailbox && i < FOREIGN_GDI_REQUESTS; i++)
++    {
++        if (mailbox->requests[i].state != FOREIGN_GDI_ASKED) continue;
++        mailbox->requests[i].result = foreign_gdi_answer( UlongToHandle( mailbox->requests[i].hwnd ));
++        InterlockedCompareExchange( &mailbox->requests[i].state, FOREIGN_GDI_ANSWERED, FOREIGN_GDI_ASKED );
++    }
++
++    pthread_mutex_lock( &shared_surfaces_lock );
++    LIST_FOR_EACH_ENTRY( shared, &shared_surfaces, struct shared_surface, entry )
++        if (shared->header->damage) ret = TRUE;
++    pthread_mutex_unlock( &shared_surfaces_lock );
++    return ret;
++}
++
++/***********************************************************************
++ *           foreign_gdi_show
++ *
++ * Owner: show what other processes have drawn.
++ */
++void foreign_gdi_show(void)
++{
++    struct window_surface *surfaces[16];
++    struct shared_surface *shared;
++    static DWORD last_show;
++    unsigned int i, count = 0;
++    DWORD elapsed = NtGetTickCount() - last_show;
++    LARGE_INTEGER delay;
++    RECT rect;
++    LONG ref;
++
++    /* one frame per screen refresh is enough, however often the other process hands over */
++    delay.QuadPart = (LONGLONG)(8 - (int)min( elapsed, 8 )) * -10000;
++    if (delay.QuadPart) NtDelayExecution( FALSE, &delay );
++    last_show = NtGetTickCount();
++
++    pthread_mutex_lock( &shared_surfaces_lock );
++    LIST_FOR_EACH_ENTRY( shared, &shared_surfaces, struct shared_surface, entry )
++    {
++        struct window_surface *surface = shared->surface;
++
++        if (count == ARRAY_SIZE(surfaces)) break;
++        if (!shared->header->damage) continue;
++        /* free_shared_surface waits for the lock when the last reference is gone */
++        while ((ref = surface->ref) > 0 && InterlockedCompareExchange( &surface->ref, ref + 1, ref ) != ref) {}
++        if (ref <= 0) continue;
++        surfaces[count++] = surface;
++    }
++    pthread_mutex_unlock( &shared_surfaces_lock );
++
++    for (i = 0; i < count; i++)
++    {
++        shared = surfaces[i]->shared;
++        window_surface_lock( surfaces[i] );
++        if (foreign_gdi_take_damage( shared->header, &rect )) add_bounds_rect( &surfaces[i]->bounds, &rect );
++        window_surface_unlock( surfaces[i] );
++        window_surface_flush( surfaces[i] );
++        window_surface_release( surfaces[i] );
++    }
++}
++
++static void foreign_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
++{
++}
++
++static BOOL foreign_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
++                                   const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
++                                   const BITMAPINFO *shape_info, const void *shape_bits )
++{
++    struct foreign_surface *surface = CONTAINING_RECORD( window_surface, struct foreign_surface, header );
++
++    if (surface->shared->next) return TRUE;  /* nobody shows it any more */
++    foreign_gdi_add_damage( surface->shared, dirty );
++    NtSetEvent( surface->event, NULL );
++    return TRUE;
++}
++
++static void foreign_surface_destroy( struct window_surface *window_surface )
++{
++    struct foreign_surface *surface = CONTAINING_RECORD( window_surface, struct foreign_surface, header );
++
++    NtUnmapViewOfSection( GetCurrentProcess(), surface->shared );
++    NtClose( surface->section );
++    NtClose( surface->event );
++}
++
++static const struct window_surface_funcs foreign_surface_funcs =
++{
++    foreign_surface_set_clip,
++    foreign_surface_flush,
++    foreign_surface_destroy
++};
++
++static BOOL is_foreign_surface( const struct window_surface *surface )
++{
++    return surface && surface->funcs == &foreign_surface_funcs;
++}
++
++/* TRUE if the owner has given the window another surface since */
++static BOOL is_stale_foreign_surface( const struct window_surface *surface )
++{
++    return is_foreign_surface( surface ) && CONTAINING_RECORD( surface, struct foreign_surface, header )->shared->next;
++}
++
++static struct window_surface *open_foreign_surface( DWORD pid, HWND hwnd, LONG id )
++{
++    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(info.bmiHeader), .biPlanes = 1, .biBitCount = 32,
++                                     .biCompression = BI_RGB}};
++    struct foreign_surface *surface;
++    struct foreign_gdi_name name;
++
++    if (!(surface = calloc( 1, sizeof(*surface) ))) return NULL;
++    if (NtOpenSection( &surface->section, SECTION_ALL_ACCESS, foreign_gdi_name( &name, 0, "surface", pid, hwnd, id ) ))
++        surface->section = 0;
++    else if (NtOpenEvent( &surface->event, EVENT_MODIFY_STATE, foreign_gdi_name( &name, 0, "event", pid, 0, 0 ) ))
++        surface->event = 0;
++    else if ((surface->shared = foreign_gdi_map( surface->section, FOREIGN_GDI_HEADER )))
++    {
++        info.bmiHeader.biWidth     = surface->shared->width;
++        info.bmiHeader.biHeight    = surface->shared->height;
++        info.bmiHeader.biSizeImage = surface->shared->size;
++        if (info.bmiHeader.biSizeImage == get_dib_image_size( &info ))
++            surface->header.color_bitmap = NtGdiCreateDIBSection( 0, surface->section, FOREIGN_GDI_HEADER, &info,
++                                                                  DIB_RGB_COLORS, 0, 0, 0, NULL );
++    }
++    if (!surface->header.color_bitmap)
++    {
++        if (surface->shared) NtUnmapViewOfSection( GetCurrentProcess(), surface->shared );
++        if (surface->event) NtClose( surface->event );
++        if (surface->section) NtClose( surface->section );
++        free( surface );
++        return NULL;
++    }
++
++    /* not window_surface_create: that one paints the new surface */
++    surface->header.funcs      = &foreign_surface_funcs;
++    surface->header.ref        = 1;
++    surface->header.hwnd       = hwnd;
++    surface->header.rect       = surface->shared->rect;
++    surface->header.color_key  = CLR_INVALID;
++    surface->header.alpha_bits = -1;
++    reset_bounds( &surface->header.bounds );
++    pthread_mutex_init( &surface->header.mutex, NULL );
++    TRACE( "hwnd %p of process %04x: surface %p id %x rect %s\n", hwnd, (int)pid, surface, (int)id,
++           wine_dbgstr_rect( &surface->header.rect ) );
++    return &surface->header;
++}
++
++/* ask the owner of a top-level window to share its surface; returns the id, 0 if there is none to get */
++static LONG ask_foreign_surface( DWORD pid, HWND hwnd )
++{
++    static ULONG last_timeout;
++    struct foreign_gdi_mailbox *mailbox = NULL;
++    HANDLE event = 0, section = 0;
++    struct foreign_gdi_name name;
++    LARGE_INTEGER size, delay;
++    LONG ret = 0;
++    int i, wait;
++
++    if (last_timeout && NtGetTickCount() - last_timeout < 1000) return 0;
++    /* no event: the owner's driver does not take part, or the owner is gone */
++    if (NtOpenEvent( &event, EVENT_MODIFY_STATE, foreign_gdi_name( &name, 0, "event", pid, 0, 0 ) )) return 0;
++
++    size.QuadPart = sizeof(*mailbox);
++    if (NtCreateSection( &section, SECTION_ALL_ACCESS, foreign_gdi_name( &name, OBJ_OPENIF, "mailbox", pid, 0, 0 ),
++                         &size, PAGE_READWRITE, SEC_COMMIT, 0 ) < 0) section = 0;
++    if (section) mailbox = foreign_gdi_map( section, sizeof(*mailbox) );
++    for (i = 0; mailbox && i < FOREIGN_GDI_REQUESTS; i++)
++    {
++        if (InterlockedCompareExchange( &mailbox->requests[i].state, FOREIGN_GDI_FILLING, FOREIGN_GDI_FREE )) continue;
++        mailbox->requests[i].hwnd = HandleToLong( hwnd );
++        InterlockedExchange( &mailbox->requests[i].state, FOREIGN_GDI_ASKED );
++        NtSetEvent( event, NULL );
++
++        delay.QuadPart = -5000;  /* half a millisecond */
++        for (wait = 0; wait < 1000 && mailbox->requests[i].state != FOREIGN_GDI_ANSWERED; wait++) NtDelayExecution( FALSE, &delay );
++        if (mailbox->requests[i].state == FOREIGN_GDI_ANSWERED) ret = max( mailbox->requests[i].result, 0 );
++        else
++        {
++            WARN( "no answer from process %04x for hwnd %p\n", (int)pid, hwnd );
++            last_timeout = NtGetTickCount() | 1;
++        }
++        InterlockedExchange( &mailbox->requests[i].state, FOREIGN_GDI_FREE );
++        break;
++    }
++    if (mailbox) NtUnmapViewOfSection( GetCurrentProcess(), mailbox );
++    if (section) NtClose( section );
++    NtClose( event );
++    return ret;
++}
++
++/* get a reference to the surface of a top-level window of another process */
++static struct window_surface *get_foreign_surface( HWND hwnd )
++{
++    struct window_surface *surface = NULL, *old = NULL, *gone[ARRAY_SIZE(foreign_surfaces)];
++    HWND windows[ARRAY_SIZE(foreign_surfaces)] = {0};
++    unsigned int i, count = 0;
++    LONG id = 0;
++    DWORD pid;
++
++    if (!foreign_gdi_enabled()) return NULL;
++
++    pthread_mutex_lock( &foreign_surfaces_lock );
++    for (i = 0; i < ARRAY_SIZE(foreign_surfaces); i++)
++    {
++        if (!foreign_surfaces[i] || foreign_surfaces[i]->hwnd != hwnd) continue;
++        old = foreign_surfaces[i];
++        if (!(id = CONTAINING_RECORD( old, struct foreign_surface, header )->shared->next)) window_surface_add_ref( (surface = old) );
++        break;
++    }
++    pthread_mutex_unlock( &foreign_surfaces_lock );
++    if (surface) return surface;
++
++    if (!NtUserGetWindowThread( hwnd, &pid )) return NULL;
++    if (id > 0) surface = open_foreign_surface( pid, hwnd, id );
++    /* the owner's thread that answers needs the owner's user lock only, never ours; still, do not wait with ours held */
++    if (!surface && !user_lock_held() && (id = ask_foreign_surface( pid, hwnd )) > 0)
++        surface = open_foreign_surface( pid, hwnd, id );
++
++    /* forget the surfaces of windows that are gone. is_window takes the user lock, which may be held around the other one */
++    pthread_mutex_lock( &foreign_surfaces_lock );
++    for (i = 0; i < ARRAY_SIZE(foreign_surfaces); i++) if (foreign_surfaces[i]) windows[i] = foreign_surfaces[i]->hwnd;
++    pthread_mutex_unlock( &foreign_surfaces_lock );
++    for (i = 0; i < ARRAY_SIZE(foreign_surfaces); i++) if (windows[i] && is_window( windows[i] )) windows[i] = 0;
++
++    pthread_mutex_lock( &foreign_surfaces_lock );
++    for (i = 0; i < ARRAY_SIZE(foreign_surfaces); i++)
++    {
++        if (!foreign_surfaces[i]) continue;
++        if (foreign_surfaces[i]->hwnd != hwnd && !is_stale_foreign_surface( foreign_surfaces[i] ) &&
++            foreign_surfaces[i]->hwnd != windows[i]) continue;
++        gone[count++] = foreign_surfaces[i];
++        foreign_surfaces[i] = NULL;
++    }
++    for (i = 0; surface && i < ARRAY_SIZE(foreign_surfaces); i++)
++    {
++        if (foreign_surfaces[i]) continue;
++        window_surface_add_ref( (foreign_surfaces[i] = surface) );
++        register_window_surface( NULL, surface );
++        break;
++    }
++    pthread_mutex_unlock( &foreign_surfaces_lock );
++
++    for (i = 0; i < count; i++)
++    {
++        register_window_surface( gone[i], NULL );
++        window_surface_release( gone[i] );
++    }
++    return surface;
++}
++
++/***********************************************************************
++ *           flush_foreign_surfaces
++ *
++ * Hand over what this process has drawn into windows of others.
++ */
++void flush_foreign_surfaces(void)
++{
++    struct window_surface *surfaces[ARRAY_SIZE(foreign_surfaces)];
++    unsigned int i, count = 0;
++
++    pthread_mutex_lock( &foreign_surfaces_lock );
++    for (i = 0; i < ARRAY_SIZE(foreign_surfaces); i++)
++        if (foreign_surfaces[i]) window_surface_add_ref( (surfaces[count++] = foreign_surfaces[i]) );
++    pthread_mutex_unlock( &foreign_surfaces_lock );
++    for (i = 0; i < count; i++)
++    {
++        window_surface_flush( surfaces[i] );
++        window_surface_release( surfaces[i] );
++    }
++}
++
+ /***********************************************************************
+  *           update_visible_region
+  *
+@@ -1957,7 +2548,7 @@
+  */
+ static void update_visible_region( struct dce *dce )
+ {
+-    struct window_surface *surface = NULL;
++    struct window_surface *surface = NULL, *old_foreign;
+     NTSTATUS status;
+     HRGN vis_rgn = 0;
+     HWND top_win = 0;
+@@ -2002,6 +2593,7 @@
+ 
+     if (status || !vis_rgn) return;
+ 
++    dce->foreign_top = FALSE;
+     user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
+ 
+     if (dce->clip_rgn) NtGdiCombineRgn( vis_rgn, vis_rgn, dce->clip_rgn,
+@@ -2017,8 +2609,19 @@
+             if (surface) window_surface_add_ref( surface );
+             release_win_ptr( win );
+         }
++        /* NEUTRON foreign-gdi: a driver that cannot draw into the window itself needs the owner's surface */
++        else if (win == WND_OTHER_PROCESS && !user_driver->dc_funcs.pPutImage)
++        {
++            RECT box;
++            dce->foreign_top = TRUE;
++            if (NtGdiGetRgnBox( vis_rgn, &box ) > NULLREGION) surface = get_foreign_surface( top_win );
++        }
+     }
+ 
++    old_foreign = dce->foreign;
++    if ((dce->foreign = is_foreign_surface( surface ) ? surface : NULL)) window_surface_add_ref( surface );
++    if (old_foreign) window_surface_release( old_foreign );
++
+     if (!surface) SetRectEmpty( &top_rect );
+     set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface );
+     if (surface) window_surface_release( surface );
+@@ -2035,6 +2638,8 @@
+     user_driver->pReleaseDC( dce->hwnd, dce->hdc );
+ 
+     if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
++    if (dce->foreign) window_surface_release( dce->foreign );  /* NEUTRON foreign-gdi */
++    dce->foreign  = NULL;
+     dce->clip_rgn = 0;
+     dce->hwnd     = 0;
+     dce->flags   &= DCX_CACHE;
+@@ -2074,6 +2679,7 @@
+     {
+         list_remove( &dce->entry );
+         if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
++        if (dce->foreign) window_surface_release( dce->foreign );  /* NEUTRON foreign-gdi */
+         free( dce );
+     }
+     user_unlock();
+@@ -2089,7 +2695,8 @@
+  */
+ void update_dc( DC *dc )
+ {
+-    if (!dc->dirty) return;
++    /* NEUTRON foreign-gdi: the owner resized its window while this process holds the DC */
++    if (!dc->dirty && !(dc->dce && is_stale_foreign_surface( dc->dce->foreign ))) return;
+     dc->dirty = 0;
+     if (dc->dce)
+     {
+@@ -2118,6 +2725,8 @@
+     dce->clip_rgn  = 0;
+     dce->flags     = 0;
+     dce->count     = 1;
++    dce->foreign_top = FALSE;  /* NEUTRON foreign-gdi */
++    dce->foreign   = NULL;
+ 
+     set_dc_dce( dce->hdc, dce );
+     return dce;
+@@ -2371,6 +2980,7 @@
+ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+ {
+     struct list drawables = LIST_INIT( drawables );
++    struct window_surface *foreign = NULL;
+     struct dce *dce;
+     BOOL ret = FALSE;
+ 
+@@ -2412,10 +3022,18 @@
+          * child's in-flight BeginPaint DC), and ending the frame there would publish
+          * exactly the half-painted bitmap this fix exists to prevent. */
+         if (neutron_dc_frame_on() && neutron_dc_depth > 0) neutron_dc_depth--;
++        if ((foreign = dce->foreign)) window_surface_add_ref( foreign );
+         ret = TRUE;
+     }
+     user_unlock();
+ 
++    /* NEUTRON foreign-gdi: the thread that draws into another process's window may never wait for messages */
++    if (foreign)
++    {
++        window_surface_flush( foreign );
++        window_surface_release( foreign );
++    }
++
+     release_opengl_drawables( &drawables );
+ 
+     /* Frame boundary: last screen DC released -> publish the completed frame. Done after
+@@ -2567,6 +3185,7 @@
+ 
+     /* cross-process invalidation is not supported yet, so always update the vis rgn */
+     if (!is_current_process_window( hwnd )) update_vis_rgn = TRUE;
++    if (dce->foreign_top) update_vis_rgn = TRUE;  /* NEUTRON foreign-gdi: nor for a child in another process's window */
+ 
+     if (set_dce_flags( dce->hdc, DCHF_VALIDATEVISRGN )) update_vis_rgn = TRUE;  /* DC was dirty */
+ 
+--- a/dlls/win32u/gdiobj.c
++++ b/dlls/win32u/gdiobj.c
+@@ -1007,6 +1007,7 @@
+  */
+ BOOL WINAPI NtGdiFlush(void)
+ {
++    flush_foreign_surfaces();  /* NEUTRON foreign-gdi */
+     return TRUE;  /* FIXME */
+ }
+ 
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -319,6 +319,12 @@
+     pthread_mutex_unlock( &user_mutex );
+ }
+ 
++/* NEUTRON foreign-gdi */
++BOOL user_lock_held(void)
++{
++    return user_lock_thread == GetCurrentThreadId();
++}
++
+ void user_check_not_lock(void)
+ {
+     if (user_lock_thread == GetCurrentThreadId())
+@@ -8502,6 +8508,13 @@
+     case NtUserCallOneParam_GetSystemMetrics:
+         return get_system_metrics( arg );
+ 
++    case NtUserCallOneParam_NeutronForeignGdiWait:
++        return foreign_gdi_wait( arg );
++
++    case NtUserCallOneParam_NeutronForeignGdiShow:
++        foreign_gdi_show();
++        return TRUE;
++
+     case NtUserCallOneParam_SetKeyboardAutoRepeat:
+         return set_keyboard_auto_repeat( arg );
+ 
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -50,6 +50,10 @@
+ extern struct window_surface *get_driver_window_surface( struct window_surface *surface, UINT monitor_dpi );
+ extern void erase_now( HWND hwnd, UINT rdw_flags );
+ extern void flush_window_surfaces( BOOL idle );
++extern void flush_foreign_surfaces(void);  /* NEUTRON foreign-gdi */
++extern BOOL foreign_gdi_wait( UINT timeout );
++extern void foreign_gdi_show(void);
++extern BOOL user_lock_held(void);
+ extern void move_window_bits( HWND hwnd, const struct window_rects *rects, const RECT *valid_rects, HRGN vis_before );
+ extern HRGN get_window_visible_region( HWND hwnd );
+ extern HRGN get_client_visible_region( HWND hwnd );
+--- a/dlls/winewayland.drv/dllmain.c
++++ b/dlls/winewayland.drv/dllmain.c
+@@ -450,6 +450,7 @@
+     DWORD self = GetCurrentProcessId();
+     HANDLE rh = NULL;
+     struct neutron_registry *reg = NULL;
++    BOOL foreign = FALSE;
+     for (;;)
+     {
+         /* Open + map the shared registry once, then read it live each tick (it's shared memory).
+@@ -464,6 +465,8 @@
+             LONG n = reg->count, i;
+             if (n > NEUTRON_REG_MAX) n = NEUTRON_REG_MAX;
+             neutron_consumer_reap();
++            /* NEUTRON foreign-gdi: composition content lies above what is drawn with GDI, whoever draws it */
++            if (foreign) for (i = 0; i < NEUTRON_REG_MAX; i++) neutron_slots[i].since_blit = NEUTRON_REFRESH_TICKS;
+             for (i = 0; i < n; i++)
+             {
+                 HWND hwnd = (HWND)(ULONG_PTR)reg->hwnds[i];
+@@ -482,7 +485,10 @@
+                     neutron_consumer_hide(hwnd);
+             }
+         }
+-        Sleep(16);
++        /* NEUTRON foreign-gdi: also do the owner's part for other processes that draw into windows of this one with
++         * GDI (see dlls/win32u/dce.c). The wait is the 16 ms sleep of this loop, cut short when there is something to do. */
++        if (foreign) NtUserCallOneParam(0, NtUserCallOneParam_NeutronForeignGdiShow);
++        foreign = NtUserCallOneParam(16, NtUserCallOneParam_NeutronForeignGdiWait);
+     }
+     return 0;
+ }
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1174,6 +1174,9 @@
+     NtUserCallOneParam_GetAsyncKeyboardState,
+     /* temporary exports */
+     NtUserGetDeskPattern,
++    /* NEUTRON foreign-gdi: see dlls/win32u/dce.c */
++    NtUserCallOneParam_NeutronForeignGdiWait,
++    NtUserCallOneParam_NeutronForeignGdiShow,
+ };
+ 
+ static inline HICON NtUserCreateCursorIcon( BOOL is_icon )
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -330,6 +330,7 @@
+     HRGN                               shape_region; /* shape of the window surface, unshaped if 0 */
+     HBITMAP                            shape_bitmap; /* bitmap for the surface shape (1bpp) */
+     HBITMAP                            color_bitmap; /* bitmap for the surface colors */
++    struct shared_surface             *shared;       /* NEUTRON foreign-gdi: set once another process draws into it */
+     /* driver-specific fields here */
+ };
+ 

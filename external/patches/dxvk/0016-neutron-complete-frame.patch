@@ -1,0 +1,311 @@
+From: Neutron
+Subject: [PATCH] d3d11: complete a dirty-rect frame before anyone reads it; scroll rect; presents that showed nothing
+
+A WebView2 page turned black, or showed an older picture of itself, everywhere except in the small part that had just changed: after a
+resize, a maximize or a full redraw, until enough of the page was drawn again.
+
+Chromium's software output draws only its damage into buffer 0 of a 2-buffer FLIP_SEQUENTIAL composition chain and calls Present1 with
+that rect. DXGI completes the rest from the previous frame when the frame is presented ("Flip model, dirty rectangles, scrolled
+areas"); 0005 does that in Present. But dxgi's PresentBase calls Wine's dcomp bridge BEFORE d3d11's Present, and since 11.10-238 the
+bridge takes its copy of buffer 0 right there (NEUTRON_DCOMP_OWN_DEVICE, patch 227b12; before that it read the buffer after the flip). So the
+window got the frame of BufferCount presents ago, or a never drawn buffer, with the dirty rect on it.
+
+ - D3D11SwapChain now has the private interface INeutronFrameComplete: dxgi (dxvk-dxgi 0009) calls CompleteFrame before the bridge. The
+   same copy as before, only earlier. Whole-frame presents copy nothing. With an older dxgi.dll Present still does it itself.
+ - The scroll rect of DXGI_PRESENT_PARAMETERS (flip model): the region of the new frame is filled from the previous one at the region
+   minus the offset; dirty rects win over it.
+ - A Present that shows nothing (window minimized or occluded) does not rotate the buffers. Its areas were recorded as presented, so the next frames
+   lost them. They now stay pending until the buffers rotate.
+
+Kill switch NEUTRON_DXVK_COMPLETE_FRAME=0 (all three, both DLLs). Not covered: D3D12 swap chains.
+
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -59,6 +59,13 @@
+   }
+ 
+ 
++  // neutron complete-frame: see dxgi_swapchain.cpp, which reads the same variable.
++  static bool NeutronCompleteFrame() {
++    static const bool s_enabled = env::getEnvVar("NEUTRON_DXVK_COMPLETE_FRAME") != "0";
++    return s_enabled;
++  }
++
++
+   D3D11SwapChain::D3D11SwapChain(
+           D3D11DXGIDevice*        pContainer,
+           D3D11Device*            pDevice,
+@@ -133,6 +140,13 @@
+       return S_OK;
+     }
+ 
++    // neutron complete-frame: private interface for dxgi's Present
++    if (riid == __uuidof(INeutronFrameComplete)) {
++      AddRef();
++      *ppvObject = static_cast<INeutronFrameComplete*>(this);
++      return S_OK;
++    }
++
+     if (logQueryInterfaceError(__uuidof(IDXGIVkSwapChain), riid)) {
+       Logger::warn("D3D11SwapChain::QueryInterface: Unknown interface query");
+       Logger::warn(str::format(riid));
+@@ -319,7 +333,8 @@
+       return hr;
+     }
+ 
+-    CopyForwardDirtyRegion(pPresentParameters);
++    if (!std::exchange(m_frameCompleted, false))
++      CopyForwardDirtyRegion(pPresentParameters);
+ 
+     try {
+       hr = PresentImage(SyncInterval);
+@@ -979,6 +994,9 @@
+ 
+ 
+   void D3D11SwapChain::RotateBackBuffers(D3D11ImmediateContext* ctx) {
++    if (NeutronCompleteFrame())
++      CommitDirtyFrame();
++
+     small_vector<Rc<DxvkImage>, 4> images;
+ 
+     for (uint32_t i = 0; i < m_backBuffers.size(); i++)
+@@ -1016,13 +1034,46 @@
+   }
+ 
+ 
++  static RECT IntersectRects(const RECT& a, const RECT& b) {
++    return { std::max(a.left, b.left), std::max(a.top, b.top),
++             std::min(a.right, b.right), std::min(a.bottom, b.bottom) };
++  }
++
++
++  static bool IsEmptyRect(const RECT& r) {
++    return r.left >= r.right || r.top >= r.bottom;
++  }
++
++
++  static RECT MoveRect(const RECT& r, LONG x, LONG y) {
++    return { r.left + x, r.top + y, r.right + x, r.bottom + y };
++  }
++
++
++  static std::vector<RECT> SubtractRects(std::vector<RECT> from, const std::vector<RECT>& what) {
++    for (const RECT& w : what) {
++      std::vector<RECT> rest;
++      for (const RECT& r : from)
++        SubtractRect(r, w, rest);
++      from = std::move(rest);
++    }
++    return from;
++  }
++
++
++  void STDMETHODCALLTYPE D3D11SwapChain::CompleteFrame(const DXGI_PRESENT_PARAMETERS* pPresentParameters) {
++    CopyForwardDirtyRegion(pPresentParameters);
++    m_frameCompleted = true;
++  }
++
++
+   // neutron copy-forward: DXGI's contract for a multi-buffer (FLIP_)SEQUENTIAL chain presented
+   // with dirty rects ("Flip model, dirty rectangles, scrolled areas"): the runtime copies, from the
+-  // previous frame onto the current back buffer, the areas the previous BufferCount-1 frames
+-  // updated minus the areas this frame updates. Apps that upload only their damage rely on it:
+-  // Chromium's software output (WebView2) copies one damage rect into buffer 0 of a 2-buffer chain
+-  // and calls Present1, so without the copy every other frame showed regions from two frames ago.
+-  // The scroll rect is not handled. Kill switch NEUTRON_DXVK_COPY_FORWARD=0.
++  // previous frame onto the current back buffer, the scroll rect (moved by the scroll offset) and the
++  // areas the previous BufferCount-1 frames updated, both minus the dirty rects of this frame. Apps
++  // that upload only their damage rely on it: Chromium's software output (WebView2) copies one damage
++  // rect into buffer 0 of a 2-buffer chain and calls Present1, so without the copy every other frame
++  // showed regions from two frames ago. Kill switch NEUTRON_DXVK_COPY_FORWARD=0.
+   void D3D11SwapChain::CopyForwardDirtyRegion(const DXGI_PRESENT_PARAMETERS* pPresentParameters) {
+     static const bool enabled = env::getEnvVar("NEUTRON_DXVK_COPY_FORWARD") != "0";
+ 
+@@ -1032,19 +1083,40 @@
+     RECT frame = { 0, 0, LONG(m_desc.Width), LONG(m_desc.Height) };
+     DirtyFrame cur = { true, { } };
+ 
++    std::vector<RECT> scroll;
++    POINT scrollOffset = { };
++
+     if (pPresentParameters && pPresentParameters->DirtyRectsCount && pPresentParameters->pDirtyRects) {
+       cur.full = false;
+ 
+       for (UINT i = 0; i < pPresentParameters->DirtyRectsCount; i++) {
+-        const RECT& r = pPresentParameters->pDirtyRects[i];
+-        RECT c = { std::max(r.left, frame.left), std::max(r.top, frame.top),
+-                   std::min(r.right, frame.right), std::min(r.bottom, frame.bottom) };
++        RECT c = IntersectRects(pPresentParameters->pDirtyRects[i], frame);
+ 
+-        if (c.left < c.right && c.top < c.bottom)
++        if (!IsEmptyRect(c))
+           cur.rects.push_back(c);
+       }
++
++      // The scroll rect is a region of the new frame (flip model only). Its content is the previous frame's at the
++      // rect minus the offset. With a pending frame the previous one is not in the last buffer.
++      if (NeutronCompleteFrame() && pPresentParameters->pScrollRect && pPresentParameters->pScrollOffset
++       && m_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && !m_dirtyHistory.empty()
++       && !m_dirtyPending.full && m_dirtyPending.rects.empty()) {
++        scrollOffset = *pPresentParameters->pScrollOffset;
++
++        RECT c = IntersectRects(IntersectRects(*pPresentParameters->pScrollRect, frame),
++          MoveRect(frame, scrollOffset.x, scrollOffset.y));
++
++        if (!IsEmptyRect(c) && (scrollOffset.x || scrollOffset.y))
++          scroll = SubtractRects({ c }, cur.rects);
++      }
+     }
+ 
++    // Buffer 0 still holds what an earlier Present completed but did not show: only newer than the last buffer there.
++    if (m_dirtyPending.full)
++      cur.full = true;
++    else
++      cur.rects.insert(cur.rects.end(), m_dirtyPending.rects.begin(), m_dirtyPending.rects.end());
++
+     if (!cur.full && !m_dirtyHistory.empty()) {
+       std::vector<RECT> copy;
+ 
+@@ -1053,26 +1125,50 @@
+           copy.assign(1, frame);
+           break;
+         }
+-        copy.insert(copy.end(), f.rects.begin(), f.rects.end());
++        // disjoint, so that no area is copied twice
++        for (const RECT& r : f.rects) {
++          std::vector<RECT> rest = SubtractRects({ r }, copy);
++          copy.insert(copy.end(), rest.begin(), rest.end());
++        }
+       }
+ 
+-      for (const RECT& c : cur.rects) {
+-        std::vector<RECT> rest;
+-        for (const RECT& r : copy)
+-          SubtractRect(r, c, rest);
+-        copy = std::move(rest);
+-      }
++      copy = SubtractRects(SubtractRects(std::move(copy), cur.rects), scroll);
+ 
+       auto ctx = m_parent->GetContext();
+ 
+-      for (const RECT& r : copy) {
++      auto copyRect = [&] (const RECT& dst, LONG x, LONG y) {
++        RECT r = MoveRect(dst, -x, -y);
+         D3D11_BOX box = { UINT(r.left), UINT(r.top), 0u, UINT(r.right), UINT(r.bottom), 1u };
+-        ctx->CopySubresourceRegion(m_backBuffers[0].ptr(), 0, UINT(r.left), UINT(r.top), 0,
++        ctx->CopySubresourceRegion(m_backBuffers[0].ptr(), 0, UINT(dst.left), UINT(dst.top), 0,
+           m_backBuffers[m_backBuffers.size() - 1u].ptr(), 0, &box);
+-      }
++      };
++
++      for (const RECT& r : copy)
++        copyRect(r, 0, 0);
++
++      for (const RECT& r : scroll)
++        copyRect(r, scrollOffset.x, scrollOffset.y);
++
++      cur.rects.insert(cur.rects.end(), scroll.begin(), scroll.end());
+     }
+ 
+-    m_dirtyHistory.insert(m_dirtyHistory.begin(), std::move(cur));
++    if (cur.full)
++      cur.rects.clear();
++
++    m_dirtyPending = std::move(cur);
++
++    if (!NeutronCompleteFrame())
++      CommitDirtyFrame();
++  }
++
++
++  void D3D11SwapChain::CommitDirtyFrame() {
++    // Nothing recorded: no copy-forward for this chain (kill switch, one buffer)
++    if (m_backBuffers.size() < 2u || (!m_dirtyPending.full && m_dirtyPending.rects.empty() && m_dirtyHistory.empty()))
++      return;
++
++    m_dirtyHistory.insert(m_dirtyHistory.begin(), std::move(m_dirtyPending));
++    m_dirtyPending = DirtyFrame();
+ 
+     if (m_dirtyHistory.size() > m_backBuffers.size() - 1u)
+       m_dirtyHistory.resize(m_backBuffers.size() - 1u);
+@@ -1143,6 +1239,8 @@
+     // creating a new one to free up resources
+     m_backBuffers.clear();
+     m_dirtyHistory.clear();
++    m_dirtyPending = DirtyFrame();
++    m_frameCompleted = false;
+ 
+     bool sequential = m_desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL ||
+                       m_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+--- a/src/d3d11/d3d11_swapchain.h
++++ b/src/d3d11/d3d11_swapchain.h
+@@ -16,7 +16,8 @@
+ 
+   // neutron-bounded-acquire: also implements INeutronBoundedAcquire so the
+   // Wine dcomp bridge can stamp readback-blitted swapchains (see dxgi_interfaces.h).
+-  class D3D11SwapChain : public ComObject<IDXGIVkSwapChain2>, public INeutronBoundedAcquire {
++  class D3D11SwapChain : public ComObject<IDXGIVkSwapChain2>, public INeutronBoundedAcquire,
++                         public INeutronFrameComplete {
+     constexpr static uint32_t DefaultFrameLatency = 1;
+   public:
+ 
+@@ -47,6 +48,11 @@
+     // registers this swapchain for readback-blitting; bounds the presenter's waits.
+     HRESULT STDMETHODCALLTYPE SetBoundedAcquire();
+ 
++    // neutron complete-frame: called by dxgi's Present before it hands the frame to the
++    // dcomp bridge. Present does it itself when dxgi did not.
++    void STDMETHODCALLTYPE CompleteFrame(
++      const DXGI_PRESENT_PARAMETERS*  pPresentParameters);
++
+     HRESULT STDMETHODCALLTYPE GetDesc(
+             DXGI_SWAP_CHAIN_DESC1*    pDesc);
+ 
+@@ -180,10 +186,16 @@
+ 
+     void RotateBackBuffers(D3D11ImmediateContext* ctx);
+ 
+-    // neutron copy-forward: the dirty rects of the last BufferCount-1 presents, newest first;
++    // neutron copy-forward: the areas the last BufferCount-1 presents updated, newest first;
+     // an entry with full = true stands for a Present without dirty rects (the whole frame).
+-    struct DirtyFrame { bool full; std::vector<RECT> rects; };
++    // m_dirtyPending: what buffer 0 got since the buffers last rotated. It becomes the newest
++    // entry when they do; a Present that shows nothing (occluded) leaves it for the next one.
++    struct DirtyFrame { bool full = false; std::vector<RECT> rects; };
+     std::vector<DirtyFrame>   m_dirtyHistory;
++    DirtyFrame                m_dirtyPending;
++    bool                      m_frameCompleted = false;
++
++    void CommitDirtyFrame();
+ 
+     void CopyForwardDirtyRegion(const DXGI_PRESENT_PARAMETERS* pPresentParameters);
+ 
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -82,6 +82,20 @@
+ 
+ 
+ /**
++ * \brief Neutron frame completion (private)
++ *
++ * Implemented by DXVK's D3D11 swap chain. DXGI completes the back buffer of a Present1 with dirty rects
++ * from the previous frame; whoever reads that buffer as "the frame being presented" must do so after
++ * this. DxgiSwapChain calls it before it hands the frame to Wine's dcomp bridge, which copies buffer 0.
++ */
++MIDL_INTERFACE("6f0c2d5e-93b1-4e7a-8a55-1d7b0e94c3a6")
++INeutronFrameComplete : public IUnknown {
++  virtual void STDMETHODCALLTYPE CompleteFrame(
++    const DXGI_PRESENT_PARAMETERS*  pPresentParameters) = 0;
++};
++
++
++/**
+  * \brief Private DXGI presenter
+  *
+  * Presenter interface that allows the DXGI swap
+@@ -497,4 +511,5 @@
+ __CRT_UUID_DECL(IDXGIVkSwapChain2,         0xaed91093,0xe02e,0x458c,0xbd,0xef,0xa9,0x7d,0xa1,0xa7,0xe6,0xd2);
+ __CRT_UUID_DECL(IDXGIVkSwapChainFactory,   0xe7d6c3ca,0x23a0,0x4e08,0x9f,0x2f,0xea,0x52,0x31,0xdf,0x66,0x33);
+ __CRT_UUID_DECL(INeutronBoundedAcquire,    0xb5d0f6a1,0x7c4e,0x4d2a,0x9b,0x8e,0x3f,0x5a,0x2c,0x1d,0x0e,0x9f);
++__CRT_UUID_DECL(INeutronFrameComplete,     0x6f0c2d5e,0x93b1,0x4e7a,0x8a,0x55,0x1d,0x7b,0x0e,0x94,0xc3,0xa6);
+ #endif

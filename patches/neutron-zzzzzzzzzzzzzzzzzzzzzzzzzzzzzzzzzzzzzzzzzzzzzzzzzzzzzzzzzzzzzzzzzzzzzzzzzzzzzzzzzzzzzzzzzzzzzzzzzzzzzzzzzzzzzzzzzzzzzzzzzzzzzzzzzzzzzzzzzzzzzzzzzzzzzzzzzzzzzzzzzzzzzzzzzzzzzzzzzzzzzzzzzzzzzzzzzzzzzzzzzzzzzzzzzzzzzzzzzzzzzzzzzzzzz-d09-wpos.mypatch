@@ -1,0 +1,169 @@
+winmm: waveOutGetPosition gives what has been played (wpos)
+
+The position was the number of frames handed to the audio engine, which is up to a whole engine buffer (100 ms) more than has been
+played. It also moved while playback was paused and jumped when a buffer was written. Windows documents it as what has been played.
+
+Now the frames the engine's clock has not reached yet are taken off. The count goes on across a pause and across a drain, starts at 0
+after waveOutReset, and counts every pass of a loop. The rest of a loop that is thrown away when playback ends is not counted.
+The counts are 64 bits wide inside and wrap at 32 bits: the position in bytes stopped for good at 2^31 bytes, 3.4 hours of
+16-bit stereo at 44100 Hz. For recording the position stays what the app was given; with an ACM converter that changes the rate
+it is now in the app's rate, not the device's (by reading only: no format on the test system takes that path).
+
+The clock moves in steps of 10 ms. What the sound server and the hardware still hold after it is not taken off.
+
+Kill switch NEUTRON_WINMM_PLAYED_POSITION=0: the frames handed over, as before.
+
+Tested on a private sound server without hardware, 64-bit and 32-bit, three runs each, with 7 formats, pause, restart, reset, loops, several
+buffers and drains: the position ran up to 114 ms ahead of the time played before, 14 ms at most now; 20 of 82 checks failed before, none
+now, and the same 20 with the switch off. Wine's own winmm tests wave, capture and mci: three runs on both builds, no difference.
+The position in bytes past 2^31 and across 2^32, played in 350 s with 8 channels at 384000 Hz: stuck before, right now.
+
+--- a/dlls/winmm/waveform.c
++++ b/dlls/winmm/waveform.c
+@@ -114,6 +114,11 @@
+     UINT32 bytes_per_frame, samples_per_sec, ofs_bytes, played_frames;
+     UINT32 remainder_frames; /* header chunk frames already played when a device switch occurred */
+ 
++    /* NEUTRON: for the position, in frames of samples_per_sec, 64 bits so that they do not wrap.
++     * total_frames: handed to the audio engine (recording: handed to the app) since the last reset.
++     * session_frames: playback only, the part of them handed over since the engine's clock was last 0. */
++    UINT64 total_frames, session_frames;
++
+     /* stored in frames of sample rate, *not* AC::GetFrequency */
+     UINT64 last_clock_pos;
+ 
+@@ -199,6 +204,34 @@
+     ULONG *len_bytes;
+ } WINMM_QueryInterfaceInfo;
+ 
++/* NEUTRON: waveOutGetPosition gave the number of frames handed to the audio engine, up to a whole engine buffer (100 ms)
++ * more than had been played, and it moved on while nothing was playing. Windows gives what has been played.
++ * NEUTRON_WINMM_PLAYED_POSITION=0: the frames handed over, as before. */
++static BOOL neutron_played_position(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        WCHAR buf[8];
++        on = !(GetEnvironmentVariableW(L"NEUTRON_WINMM_PLAYED_POSITION", buf, ARRAY_SIZE(buf)) && buf[0] == '0');
++    }
++    return on;
++}
++
++/* Frames of the current session that the audio engine has not played yet. Called with the device's lock held. */
++static UINT64 WOD_PendingFrames(WINMM_Device *device)
++{
++    UINT64 freq, pos;
++
++    if(!device->render || !device->session_frames)
++        return 0;
++    if(FAILED(IAudioClock_GetFrequency(device->clock, &freq)) || !freq ||
++            FAILED(IAudioClock_GetPosition(device->clock, &pos, NULL)))
++        return 0;
++    pos = pos * device->samples_per_sec / freq;
++    return pos < device->session_frames ? device->session_frames - pos : 0;
++}
++
+ static LRESULT WOD_Open(WINMM_OpenInfo *info);
+ static LRESULT WOD_Close(HWAVEOUT hwave);
+ static LRESULT WID_Open(WINMM_OpenInfo *info);
+@@ -1042,6 +1075,7 @@
+ 
+     if(info->reset){
+         device->played_frames = 0;
++        device->total_frames = 0;
+         device->ofs_bytes = 0;
+         device->loop_counter = 0;
+         device->first = device->last = device->playing = device->loop_start = NULL;
+@@ -1049,6 +1083,8 @@
+ 
+     device->stopped = TRUE;
+     device->last_clock_pos = 0;
++    /* a new client: what the old one had not played (the default device changed) is skipped, so it counts as passed */
++    device->session_frames = 0;
+ 
+     device->cb_info.flags = HIWORD(info->flags & CALLBACK_TYPEMASK);
+     device->cb_info.callback = info->callback;
+@@ -1499,6 +1535,9 @@
+         device->stopped = TRUE;
+         device->last_clock_pos = 0;
+         IAudioClient_Stop(device->client);
++        /* thrown away below, for example the rest of a loop that waveOutBreakLoop ended */
++        device->total_frames -= WOD_PendingFrames(device);
++        device->session_frames = 0;
+         IAudioClient_Reset(device->client);
+         goto exit;
+     }
+@@ -1606,6 +1645,8 @@
+         device->played_frames += MulDiv(avail_frames, device->orig_fmt->nSamplesPerSec, device->samples_per_sec);
+     else
+         device->played_frames += avail_frames;
++    device->total_frames += avail_frames;
++    device->session_frames += avail_frames;
+ 
+ exit:
+     cb_info = device->cb_info;
+@@ -1674,6 +1715,7 @@
+             WARN("ReleaseBuffer failed: %08lx\n", hr);
+ 
+         device->played_frames += packet;
++        device->total_frames += packet;
+     }
+ 
+     queue = device->first;
+@@ -1793,6 +1835,7 @@
+                     device->cap_keep + device->cap_keep_ofs * device->bytes_per_frame,
+                     device->cap_keep_frames, &last);
+             device->played_frames += device->cap_keep_frames - left;
++            device->total_frames += device->cap_keep_frames - left;
+             device->cap_keep_ofs += device->cap_keep_frames - left;
+             device->cap_keep_frames = left;
+             if(left)
+@@ -1838,6 +1881,7 @@
+         else if(packet > 0)
+             WARN("losing %u frames\n", packet);
+         device->played_frames += packet_len - packet;
++        device->total_frames += packet_len - packet;
+     }
+ 
+ exit:
+@@ -1919,6 +1963,7 @@
+     device->first = device->last = device->playing = NULL;
+     device->ofs_bytes = 0;
+     device->played_frames = 0;
++    device->total_frames = device->session_frames = 0;
+     device->loop_counter = 0;
+     device->last_clock_pos = 0;
+     device->cap_keep_frames = device->cap_keep_ofs = 0;
+@@ -1963,6 +2008,7 @@
+ {
+     WINMM_Device *device = WINMM_GetDeviceFromHWAVE(hwave);
+     UINT32 played_frames, sample_rate, bytes_per_sec;
++    UINT64 frames;
+ 
+     TRACE("(%p, %p)\n", hwave, time);
+ 
+@@ -1973,6 +2019,23 @@
+     sample_rate = device->orig_fmt->nSamplesPerSec;
+     bytes_per_sec = device->orig_fmt->nAvgBytesPerSec;
+ 
++    if(neutron_played_position()){
++        frames = device->total_frames - WOD_PendingFrames(device);
++        if(sample_rate != device->samples_per_sec)
++            frames = frames * sample_rate / device->samples_per_sec;
++
++        LeaveCriticalSection(&device->lock);
++
++        /* both counts wrap at 32 bits; MulDiv() below stops at 2^31 bytes, 3.4 hours of CD sound */
++        if(time->wType == TIME_SAMPLES)
++            time->u.sample = frames;
++        else{
++            time->wType = TIME_BYTES;
++            time->u.cb = (frames * bytes_per_sec + sample_rate / 2) / sample_rate;
++        }
++        return MMSYSERR_NOERROR;
++    }
++
+     LeaveCriticalSection(&device->lock);
+ 
+     return WINMM_FramesToMMTime(time, played_frames, sample_rate, bytes_per_sec);

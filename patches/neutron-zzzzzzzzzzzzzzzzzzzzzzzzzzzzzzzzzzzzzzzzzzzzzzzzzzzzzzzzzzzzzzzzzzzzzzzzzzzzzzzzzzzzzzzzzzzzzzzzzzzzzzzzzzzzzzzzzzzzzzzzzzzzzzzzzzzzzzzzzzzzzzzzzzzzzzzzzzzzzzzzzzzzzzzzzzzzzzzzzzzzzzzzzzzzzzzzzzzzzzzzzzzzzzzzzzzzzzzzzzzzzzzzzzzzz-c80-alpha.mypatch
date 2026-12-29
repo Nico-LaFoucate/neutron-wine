@@ -1,0 +1,242 @@
+win32u: scale per-pixel-alpha layered windows like opaque ones, with their alpha (neutron-wine#13, c80)
+
+Reported by the neutron-wine#13 reporter (a WPF app's per-pixel-alpha main window at LogPixels 192 on a 96 dpi
+display): gradients, bitmaps and antialiased text came out posterized when win32u shrank the window for a
+lower-dpi monitor. Reproduced and fixed independently in the lab (team/i13).
+
+Mechanism. A window whose dpi differs from its monitor's draws into win32u's scaled_surface wrapper, which copies
+each repaint to the driver surface at the monitor's dpi. Opaque windows get the area average (patch 102) when
+shrinking and HALFTONE when enlarging. A per-pixel-alpha layered window (UpdateLayeredWindow, alpha_mask set) was
+left out of both, because Wine's halftone writes alpha 0, and went through NtGdiStretchBlt in the new DC's default
+stretch mode, BLACKONWHITE (STRETCH_ANDSCANS). When shrinking, that mode ANDs the source pixels it merges: a pixel
+pair across a bit boundary (127 and 128, 63 and 64) becomes 0, so smooth gradients got dark columns and diagonal
+dot trails, and antialiased text lost its edge shades. When enlarging, the stretch just repeats pixels
+(nearest-neighbor), so the same window was blocky where an opaque one is smooth.
+
+Fix.
+- Shrink: the area average also takes per-pixel-alpha surfaces. Their pixels are premultiplied ARGB (win32u clears
+  the surface to 0 and AlphaBlends the UpdateLayeredWindow source in), and averaging premultiplied pixels with the
+  same weights on all four channels is the correct filter for them: it is linear, and a color never ends up above
+  its alpha.
+- Enlarge: a bilinear filter on all four channels for per-pixel-alpha surfaces (what HALFTONE gives an opaque
+  window), on one grid for the whole surface (pixel centers map as (d + 0.5) * from / to - 0.5), reading the
+  neighbors of the repainted area from the surface as it is, so a small repaint gives the same pixels as a full one.
+- A color-keyed surface stays out of both: averaging or interpolating would blend the key color into its
+  neighbors and leave fringes that no longer match the key. What still takes the stretch with alpha (a color key,
+  or a shrink beyond the average's 5:1 limit) now uses STRETCH_DELETESCANS (whole source pixels) instead of
+  BLACKONWHITE. Opaque windows are unchanged.
+
+Windows: DWM scales a DPI-virtualized window's bitmap, alpha included, with a smoothing filter; it never ANDs pixels.
+
+Not covered: Wine's HALFTONE itself still drops alpha (this path no longer uses it for alpha surfaces). On the owner
+layout (175% + 100%), a system-DPI-aware window on the 100% output is not scaled by win32u at all (the Wayland
+driver presents its buffer at scale 1.75 and KWin scales it), so the shrink half of this bug needs a lower-dpi
+monitor that win32u scales for (the reporter's setup: LogPixels above the only monitor's dpi). The enlarge half
+(a DPI-unaware layered window on the 175% output) is on the owner layout.
+
+Lab (team/i13 NOTES, probe/sclalpha.exe: a 600x360 UpdateLayeredWindow window with an opaque color gradient band,
+an opaque antialiased-text band and a translucent premultiplied gradient band; run/anaB.py compares the capture of
+the output with the ideal filter on the premultiplied source, composited over the background):
+- Reporter's setup (nested KWin, ONE output at 100%, prefix LogPixels 168, system-DPI-aware window -> 168 -> 96
+  shrink), n=3 per arm, all three runs identical:
+    263:                       gradient MAE 2.27 (99th pct worst channel 63), text MAE 8.73 (p99 161, 104 colors,
+                               ideal 295), translucent MAE 2.68 (p99 65); dark bit-boundary columns + dot trails seen
+    263 + this patch:          gradient 0.21 (p99 1), text 3.46 (p99 64, 477 colors), translucent 0.36 (p99 1.8)
+    same, kill switch =0:      identical to 263 (the check fires on the known-bad)
+  (text p99 64 is the floor of the check: our grid vs PIL's box grid at glyph edges; KWin-scaled reference 60.5)
+- Owner layout (175% + 100%), DPI-unaware window on the 175% output (96 -> 168 enlarge), n=2:
+    263: nearest-neighbor (text band 31 colors, MAE 3.59, p99 84); this patch: bilinear, MAE 0.03 (p99 0.7), 576
+    colors (ideal 568), gradient MAE 0.15.
+- Color key (ULW_COLORKEY + per-pixel alpha): average and bilinear refuse (neutron-scaledsurf "stretch"); the keyed
+  square stays fully keyed (0 magenta pixels) in 263 and with this patch, shrink and enlarge; enlarge output
+  identical to 263.
+- Owner layout, system-DPI-aware popup and captioned toplevel on the 100% output: no scaled surface (263 = this
+  patch = NEUTRON_SCALED_AVERAGE=0, MAE 0.22).
+
+Kill switch NEUTRON_SCALED_AVERAGE_ALPHA=0 (= the old stretch, BLACKONWHITE). NEUTRON_WL_DIAG=1 prints one
+neutron-scaledsurf line per scaled surface and filter change (dpi from -> to, alpha_mask, color_key, filter).
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -155,6 +155,7 @@
+     struct window_surface *target_surface;
+     UINT dpi_from;
+     UINT dpi_to;
++    UINT neutron_logged;  /* NEUTRON scaled-alpha diag: last path reported (NEUTRON_WL_DIAG=1) */
+ };
+ 
+ static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
+@@ -170,6 +171,31 @@
+     return v;
+ }
+ 
++/* NEUTRON scaled-alpha (neutron-wine#13, c80): a per-pixel-alpha layered window (UpdateLayeredWindow, alpha_mask
++ * set, no color key) is scaled like an opaque one, with its alpha: shrunk by the area average below and enlarged by
++ * the bilinear filter below. Before, it was left out of both and went through NtGdiStretchBlt in the DC's default
++ * BLACKONWHITE mode, which ANDs the source pixels it drops when shrinking: a high-DPI layered window on a lower-DPI
++ * monitor came out posterized (gradients and antialiased text reduced to a few bit patterns). HALFTONE was not an
++ * option, Wine's halftone writes alpha 0. Kill switch NEUTRON_SCALED_AVERAGE_ALPHA=0 (= the old stretch). */
++static BOOL neutron_scaled_average_alpha(void)
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        const char *e = getenv( "NEUTRON_SCALED_AVERAGE_ALPHA" );
++        v = !(e && e[0] == '0');
++        if (!v) ERR( "neutron-gateresolved: NEUTRON_SCALED_AVERAGE_ALPHA = 0 (environment)\n" );
++    }
++    return v;
++}
++
++static BOOL neutron_scaled_diag(void)
++{
++    static int v = -1;
++    if (v < 0) { const char *e = getenv( "NEUTRON_WL_DIAG" ); v = (e && e[0] == '1') ? 1 : 0; }
++    return v;
++}
++
+ static void scaled_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
+ {
+     struct scaled_surface *surface = get_scaled_surface( window_surface );
+@@ -188,7 +214,11 @@
+  * 100 % monitor it skips source pixels, and every repaint gets its own ratio from the rounded rectangle.
+  * A system-DPI app moved to a lower-DPI monitor showed it: while a stroke was drawn in Animate, thin
+  * lines in the repainted rectangle turned dashed or wobbly, and the canvas edge went blocky until the
+- * stroke ended. Opaque 32 bpp only; anything else takes the stretch. NEUTRON_SCALED_AVERAGE=0 turns it off. */
++ * stroke ended. 32 bpp only; anything else takes the stretch. NEUTRON_SCALED_AVERAGE=0 turns it off.
++ * Per-pixel alpha (c80): the surface of an UpdateLayeredWindow window holds premultiplied ARGB (win32u clears it to
++ * 0 and AlphaBlends the source in), and averaging premultiplied pixels with the same weights on all four channels is
++ * the correct filter for them (it is linear, and a color never exceeds its alpha). A color-keyed surface stays out:
++ * averaging would blend the key into its neighbors and leave fringes that no longer match the key. */
+ static BOOL scaled_surface_average( struct scaled_surface *surface, const RECT *src, RECT *dst,
+                                     const BITMAPINFO *src_info, const void *src_bits )
+ {
+@@ -207,7 +237,8 @@
+         on = !(e && *e == '0');
+     }
+     if (!on || from <= to || from >= to * (MAX_COLS - 1)) return FALSE;
+-    if (surface->header.alpha_mask || surface->header.color_key != CLR_INVALID) return FALSE;
++    if (surface->header.color_key != CLR_INVALID) return FALSE;
++    if (surface->header.alpha_mask && !neutron_scaled_average_alpha()) return FALSE;
+     if (src_info->bmiHeader.biBitCount != 32 || src_info->bmiHeader.biHeight >= 0) return FALSE;
+     if (!(dst_bits = window_surface_get_color( surface->target_surface, dst_info ))) return FALSE;
+     if (dst_info->bmiHeader.biBitCount != 32 || dst_info->bmiHeader.biHeight >= 0) return FALSE;
+@@ -289,6 +320,78 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON scaled-alpha (c80): enlarge a per-pixel-alpha surface with a bilinear filter on all four channels, which
++ * is what HALFTONE gives an opaque window (Wine's halftone drops alpha, so a layered window got nearest-neighbor
++ * pixels instead). Same grid for the whole surface: pixel centers map as (d + 0.5) * from / to - 0.5, so a small
++ * repaint gives the same pixels as a full one, and the samples next to the repainted area are read from the surface
++ * as it is. Premultiplied data stays premultiplied (same weights on every channel). */
++static BOOL scaled_surface_bilinear( struct scaled_surface *surface, const RECT *src, RECT *dst,
++                                     const BITMAPINFO *src_info, const void *src_bits )
++{
++    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
++    BITMAPINFO *dst_info = (BITMAPINFO *)buffer;
++    const UINT from = surface->dpi_from, to = surface->dpi_to;
++    int src_w, src_h, dst_w, dst_h, width, x, y, *col;
++    BYTE *dst_bits;
++
++    if (from >= to || !surface->header.alpha_mask || surface->header.color_key != CLR_INVALID) return FALSE;
++    if (!neutron_scaled_average_alpha()) return FALSE;
++    if (src_info->bmiHeader.biBitCount != 32 || src_info->bmiHeader.biHeight >= 0) return FALSE;
++    if (!(dst_bits = window_surface_get_color( surface->target_surface, dst_info ))) return FALSE;
++    if (dst_info->bmiHeader.biBitCount != 32 || dst_info->bmiHeader.biHeight >= 0) return FALSE;
++
++    src_w = src_info->bmiHeader.biWidth;
++    src_h = -src_info->bmiHeader.biHeight;
++    dst_w = dst_info->bmiHeader.biWidth;
++    dst_h = -dst_info->bmiHeader.biHeight;
++    if (src_w <= 0 || src_h <= 0) return FALSE;
++
++    /* every destination pixel whose two source columns / rows touch the repainted area */
++    dst->left = max( (int)(max( src->left, 0 ) * to / from) - 1, 0 );
++    dst->top = max( (int)(max( src->top, 0 ) * to / from) - 1, 0 );
++    dst->right = min( (int)((src->right * to + from - 1) / from) + 1, dst_w );
++    dst->bottom = min( (int)((src->bottom * to + from - 1) / from) + 1, dst_h );
++    if ((width = dst->right - dst->left) <= 0 || dst->bottom <= dst->top) return TRUE;
++
++    /* per column: first source column and 8-bit weight of the second (fixed point, 1/256 pixel) */
++    if (!(col = malloc( width * 2 * sizeof(int) ))) return FALSE;
++    for (x = 0; x < width; x++)
++    {
++        int f = ((2 * (dst->left + x) + 1) * (int)from * 256 - (int)to * 256) / (2 * (int)to);
++        if (f < 0) f = 0;
++        col[2 * x] = min( f >> 8, src_w - 1 );
++        col[2 * x + 1] = (f >> 8) >= src_w - 1 ? 0 : (f & 255);
++    }
++
++    for (y = dst->top; y < dst->bottom; y++)
++    {
++        int f = ((2 * y + 1) * (int)from * 256 - (int)to * 256) / (2 * (int)to), sy, wy;
++        const BYTE *line0, *line1;
++        BYTE *out = dst_bits + (y * dst_w + dst->left) * 4;
++
++        if (f < 0) f = 0;
++        sy = min( f >> 8, src_h - 1 );
++        wy = sy >= src_h - 1 ? 0 : (f & 255);
++        line0 = (const BYTE *)src_bits + sy * src_w * 4;
++        line1 = wy ? line0 + src_w * 4 : line0;
++        for (x = 0; x < width; x++, out += 4)
++        {
++            const BYTE *p0 = line0 + col[2 * x] * 4, *p1 = line1 + col[2 * x] * 4;
++            int wx = col[2 * x + 1], dx = wx ? 4 : 0, c;
++
++            for (c = 0; c < 4; c++)
++            {
++                UINT top = p0[c] * (256 - wx) + p0[c + dx] * wx;
++                UINT bottom = p1[c] * (256 - wx) + p1[c + dx] * wx;
++                out[c] = (top * (256 - wy) + bottom * wy + 32768) >> 16;
++            }
++        }
++    }
++
++    free( col );
++    return TRUE;
++}
++
+ static void flush_surface( struct window_surface *surface, BOOL report_hit_shape_changes );
+ 
+ static BOOL scaled_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+@@ -298,6 +401,7 @@
+     struct scaled_surface *surface = get_scaled_surface( window_surface );
+     RECT src = *dirty, dst;
+     HDC hdc_dst, hdc_src;
++    int path;
+ 
+     src.left &= ~7;
+     src.top &= ~7;
+@@ -306,7 +410,20 @@
+ 
+     dst = map_dpi_rect( src, surface->dpi_from, surface->dpi_to );
+ 
+-    if (!scaled_surface_average( surface, &src, &dst, color_info, color_bits ))
++    if (scaled_surface_average( surface, &src, &dst, color_info, color_bits )) path = 1;
++    else if (scaled_surface_bilinear( surface, &src, &dst, color_info, color_bits )) path = 2;
++    else path = 3;
++
++    /* NEUTRON scaled-alpha diag: NEUTRON_WL_DIAG=1 names each DPI-scaled surface and the filter it gets, once per change */
++    if (neutron_scaled_diag() && surface->neutron_logged != (path | (window_surface->alpha_mask ? 4 : 0) | (window_surface->color_key != CLR_INVALID ? 8 : 0)))
++    {
++        surface->neutron_logged = path | (window_surface->alpha_mask ? 4 : 0) | (window_surface->color_key != CLR_INVALID ? 8 : 0);
++        ERR( "neutron-scaledsurf: hwnd=%p dpi %u->%u alpha_mask=%08x color_key=%08x -> %s\n", window_surface->hwnd,
++             surface->dpi_from, surface->dpi_to, window_surface->alpha_mask, (UINT)window_surface->color_key,
++             path == 1 ? "area average" : path == 2 ? "bilinear (alpha)" : "stretch" );
++    }
++
++    if (path == 3)
+     {
+         hdc_dst = NtGdiCreateCompatibleDC( 0 );
+         hdc_src = NtGdiCreateCompatibleDC( 0 );
+@@ -316,6 +433,9 @@
+ 
+         /* FIXME: implement HALFTONE with alpha for layered surfaces */
+         if (!window_surface->alpha_mask) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
++        /* NEUTRON scaled-alpha (c80): what still gets here with alpha (a color key, or a shrink beyond the
++         * average's ratio) takes whole source pixels, never the default BLACKONWHITE, which ANDs them. */
++        else if (neutron_scaled_average_alpha()) set_stretch_blt_mode( hdc_dst, STRETCH_DELETESCANS );
+ 
+         NtGdiStretchBlt( hdc_dst, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                          hdc_src, src.left, src.top, src.right - src.left, src.bottom - src.top,

@@ -10,7 +10,7 @@
 #   wine-staging/    wine-staging at the pinned tag
 #   wine-tkg-git/    wine-tkg at build/WINE_TKG_COMMIT
 #   external/<name>/ every external project exactly as compiled: the pinned commit with our
-#                    patches applied, submodules included
+#                    patches applied, submodules included; external/ffmpeg is the pinned release tarball
 # Called by package.sh after build.sh and external/build-external.sh have run.
 set -euo pipefail
 
@@ -46,6 +46,9 @@ export_git "$SRC/wine-staging-git" "refs/tags/$STAGING" wine-staging
 export_git "$TKG"                  "$(cat "$REPO/build/WINE_TKG_COMMIT")" wine-tkg-git
 
 [ -d "$EXT_WORK/src" ] || die "no external sources at $EXT_WORK/src (run external/build-external.sh first)"
+[ -f "$EXT_WORK/src/ffmpeg/ffmpeg.conf" ] || die "no FFmpeg tarball at $EXT_WORK/src/ffmpeg (external/wmenc)"
+NEUTRON_FFMPEG_TARBALL="$(. "$EXT_WORK/src/ffmpeg/ffmpeg.conf" && echo "$EXT_WORK/src/ffmpeg/ffmpeg-$FFMPEG_VERSION.tar.xz")" \
+    bash "$REPO/external/wmenc/tarball.sh" > /dev/null || die "the FFmpeg tarball in $EXT_WORK/src/ffmpeg is not the pinned one"
 for d in "$EXT_WORK"/src/*/; do
     n="$(basename "$d")"
     mkdir -p "$STAGE/$TOP/external/$n"
@@ -61,7 +64,9 @@ neutron-wine/   the neutron-wine repository as built: Wine patches (patches/), b
 wine/           Wine $PLAIN
 wine-staging/   wine-staging $STAGING
 wine-tkg-git/   wine-tkg $(cat "$REPO/build/WINE_TKG_COMMIT")
-external/       each external project as compiled (pinned commit + neutron-wine/external/patches)
+external/       each external project as compiled (pinned commit + neutron-wine/external/patches);
+                external/ffmpeg is the FFmpeg release tarball external/wmenc is built from. To rebuild, set
+                NEUTRON_FFMPEG_TARBALL to its path.
 README
 
 echo "source-archive: compressing -> $OUTFILE"

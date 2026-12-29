@@ -1,0 +1,148 @@
+win32u: a DC held on a window of another process draws again after the window was hidden and shown (foreign-gdi)
+
+Applies AFTER d35-fogdi and only on top of it.
+
+With d35 a process that keeps ONE DC of another process's window (GetDC once, then draws for as long as it runs) drew into nothing for good once
+the owner had hidden and shown the window; GetPixel returned CLR_INVALID. A new GetDC each time was right, and so was every resize, maximize
+and full screen with the DC held.
+
+A window without a picture gives no surface: update_visible_region set dce->foreign to NULL, and from then on update_dc saw neither a dirty DC nor a stale
+surface. Nobody tells the holder of a DC when another process's window is shown again; on Windows there is nothing to be told.
+
+Now update_dc looks again when the top-level window belongs to another process and the DC has no surface: at most once in 100 ms for each DC, and only while
+the program draws. A DC that has its surface costs one more test of a flag.
+Two more things in the same lines:
+- When the window was destroyed while the DC still had its surface, get_visible_region failed, the stale surface stayed, and EVERY GDI call sent the
+request again. That surface is dropped now, so the 100 ms hold there too. The DC has its own reference to what it draws into.
+- The pause after an owner that does not answer: the time was stored with | 1 and could lie 1 ms ahead, the difference wrapped and the next request went
+out at once, two waits of half a second in a row. Fixed, and the pause is now 1, 2, 4 and then 8 s for timeouts in a row; any answer ends that.
+
+Known limits: the pause is one value for the whole process. While one owner is frozen, a DC on the window of a healthy owner that needs a new surface can wait up to 8 s
+for it. An owner that is stopped as a whole, before this process had the surface, holds up the drawing process for about 0.55 s per request, as with d35.
+
+How tested: nested KWin and GNOME, software rendering, no card. Same kill switch as d35: NEUTRON_FOREIGN_GDI=0, in either process.
+One DC held while the owner goes through 14 states (full screen, maximize, sizes, off the desktop, hidden and shown, minimized), KWin: right in all, 4 runs (2 with a
+32-bit painter); 277 stops at hidden and shown for good, 5 runs. GNOME 1 run right, 277 wrong. build/tests/foreign-gdi: 0 of 11 wrong, 64/64 and 32/64 twice each. Wine's dce tests: 212, 0
+failures, 64 and 32 bit, twice each, as 277. Owner's window destroyed while the DC is held, GDI calls without a pause for 4 s: about 40 requests, 4 runs; 277 7488 in one run, about 11 in the
+other. Hidden window, 60 drawings a second: no more CPU than 277. Owner stopped (SIGSTOP) before the first GetDC, 30 s: 5 waits, 6.6 % of the time after the first 5 s; drawing back 4.5 to 8.1 s
+after it goes on. 60 s of 4 threads that create, draw, resize, hide and destroy against 4 that hold DCs, all four pairs but 32/64: ends, no error, longest call 20 ms. Premiere 2027
+with a test panel: 11 of 11 checks, 1 run. Not tested: a graphics card, a real program that holds such a DC.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -46,6 +46,7 @@
+     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
+                                   always >= 1 for class DCEs */
+     BOOL        foreign_top;   /* NEUTRON foreign-gdi: the top-level window belongs to another process */
++    ULONG       foreign_tick;  /* NEUTRON foreign-gdi: when that window's surface was last looked for */
+     struct window_surface *foreign;  /* NEUTRON foreign-gdi: that window's surface */
+ };
+ 
+@@ -2419,7 +2420,8 @@
+ /* ask the owner of a top-level window to share its surface; returns the id, 0 if there is none to get */
+ static LONG ask_foreign_surface( DWORD pid, HWND hwnd )
+ {
+-    static ULONG last_timeout;
++    /* one pair for the process: a race of two threads makes one pause shorter or longer, nothing else */
++    static ULONG last_timeout, pause;
+     struct foreign_gdi_mailbox *mailbox = NULL;
+     HANDLE event = 0, section = 0;
+     struct foreign_gdi_name name;
+@@ -2427,7 +2429,7 @@
+     LONG ret = 0;
+     int i, wait;
+ 
+-    if (last_timeout && NtGetTickCount() - last_timeout < 1000) return 0;
++    if (last_timeout && NtGetTickCount() - last_timeout < pause) return 0;
+     /* no event: the owner's driver does not take part, or the owner is gone */
+     if (NtOpenEvent( &event, EVENT_MODIFY_STATE, foreign_gdi_name( &name, 0, "event", pid, 0, 0 ) )) return 0;
+ 
+@@ -2444,11 +2446,17 @@
+ 
+         delay.QuadPart = -5000;  /* half a millisecond */
+         for (wait = 0; wait < 1000 && mailbox->requests[i].state != FOREIGN_GDI_ANSWERED; wait++) NtDelayExecution( FALSE, &delay );
+-        if (mailbox->requests[i].state == FOREIGN_GDI_ANSWERED) ret = max( mailbox->requests[i].result, 0 );
++        if (mailbox->requests[i].state == FOREIGN_GDI_ANSWERED)
++        {
++            ret = max( mailbox->requests[i].result, 0 );
++            pause = 0;
++        }
+         else
+         {
+             WARN( "no answer from process %04x for hwnd %p\n", (int)pid, hwnd );
+-            last_timeout = NtGetTickCount() | 1;
++            /* 1 s, then twice as long after each timeout in a row, at most 8 s; never a time to come, the difference would wrap */
++            pause = pause ? min( pause * 2, 8000 ) : 1000;
++            if (!(last_timeout = NtGetTickCount())) last_timeout = ~0u;
+         }
+         InterlockedExchange( &mailbox->requests[i].state, FOREIGN_GDI_FREE );
+         break;
+@@ -2591,7 +2599,14 @@
+         free( data );
+     } while (status == STATUS_BUFFER_OVERFLOW);
+ 
+-    if (status || !vis_rgn) return;
++    if (status || !vis_rgn)
++    {
++        /* NEUTRON foreign-gdi: the window is gone. Its stale surface would send every call of the DC's holder here; without it
++         * update_dc looks again now and then. The DC has its own reference to what it draws into. */
++        if (dce->foreign) window_surface_release( dce->foreign );
++        dce->foreign = NULL;
++        return;
++    }
+ 
+     dce->foreign_top = FALSE;
+     user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
+@@ -2614,6 +2629,7 @@
+         {
+             RECT box;
+             dce->foreign_top = TRUE;
++            dce->foreign_tick = NtGetTickCount();
+             if (NtGdiGetRgnBox( vis_rgn, &box ) > NULLREGION) surface = get_foreign_surface( top_win );
+         }
+     }
+@@ -2640,6 +2656,7 @@
+     if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
+     if (dce->foreign) window_surface_release( dce->foreign );  /* NEUTRON foreign-gdi */
+     dce->foreign  = NULL;
++    dce->foreign_top = FALSE;
+     dce->clip_rgn = 0;
+     dce->hwnd     = 0;
+     dce->flags   &= DCX_CACHE;
+@@ -2686,6 +2703,15 @@
+     return ret;
+ }
+ 
++/* NEUTRON foreign-gdi: the window of another process had no surface when this DC was last looked after, hidden for
++ * instance. Nobody tells the holder of the DC when it has one again, so look for it now and then while it draws. */
++#define FOREIGN_GDI_RETRY 100  /* ms */
++static BOOL is_foreign_surface_missing( const struct dce *dce )
++{
++    return dce->foreign_top && !dce->foreign && foreign_gdi_enabled() &&
++           NtGetTickCount() - dce->foreign_tick >= FOREIGN_GDI_RETRY;
++}
++
+ /***********************************************************************
+  *           update_dc
+  *
+@@ -2696,10 +2722,11 @@
+ void update_dc( DC *dc )
+ {
+     /* NEUTRON foreign-gdi: the owner resized its window while this process holds the DC */
+-    if (!dc->dirty && !(dc->dce && is_stale_foreign_surface( dc->dce->foreign ))) return;
++    if (!dc->dirty && !(dc->dce && (is_stale_foreign_surface( dc->dce->foreign ) || is_foreign_surface_missing( dc->dce )))) return;
+     dc->dirty = 0;
+     if (dc->dce)
+     {
++        dc->dce->foreign_tick = NtGetTickCount();  /* here too, update_visible_region gives up early when the window is gone */
+         if (dc->dce->count) update_visible_region( dc->dce );
+         else /* non-fatal but shouldn't happen */
+             WARN("DC is not in use!\n");
+@@ -2726,6 +2753,7 @@
+     dce->flags     = 0;
+     dce->count     = 1;
+     dce->foreign_top = FALSE;  /* NEUTRON foreign-gdi */
++    dce->foreign_tick = 0;
+     dce->foreign   = NULL;
+ 
+     set_dc_dce( dce->hdc, dce );

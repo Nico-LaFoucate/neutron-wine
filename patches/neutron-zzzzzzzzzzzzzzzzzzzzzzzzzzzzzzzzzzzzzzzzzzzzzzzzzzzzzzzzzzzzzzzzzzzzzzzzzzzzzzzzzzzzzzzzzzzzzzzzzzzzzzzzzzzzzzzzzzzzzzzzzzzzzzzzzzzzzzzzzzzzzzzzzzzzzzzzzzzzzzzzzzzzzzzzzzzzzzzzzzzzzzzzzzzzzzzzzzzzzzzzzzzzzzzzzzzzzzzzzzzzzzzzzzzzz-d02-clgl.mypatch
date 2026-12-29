@@ -1,0 +1,1712 @@
+opencl: cl_khr_gl_sharing over host memory copies (contexts created with an OpenGL context)
+
+DaVinci Resolve 21 stopped at "Loading Fairlight Engine" on a GPU it drives through OpenCL (GitHub Neutron#81). Its log has
+"OpenCL Context Manager failed to create context" for the GPU, for the viewer and for the scopes.
+
+Resolve creates its OpenCL contexts with CL_GL_CONTEXT_KHR and CL_WGL_HDC_KHR, without asking for cl_khr_gl_sharing first:
+OpenCL drivers for GPUs on Windows have it. Wine passed the two Windows handles on to the host driver, which refuses them
+(CL_INVALID_OPERATION with NVIDIA), and clCreateFromGLTexture and the other functions of the extension were stubs.
+
+The handles cannot be translated for every host. NVIDIA's Linux OpenCL driver refuses to share with an EGL context from a
+native program too, and Wine's Wayland driver always uses EGL. So the extension is implemented in opencl.dll, as the D3D11
+sharing already is: the GL properties are taken out, the shared objects are ordinary host buffers and images, acquire
+copies the contents of the GL object in and release copies them back (not for read-only objects). A thread of opencl.dll
+does the GL work with its own context that shares with the application's, so the application's current context and GL state
+are not touched. It works the same with any host driver, and together with the D3D11 sharing property.
+
+Supported: buffers, renderbuffers, textures 1D, 1D array, 2D, rectangle, cube map face, 2D array and 3D with one, two or
+four channels of 8, 16 or 32 bits. Not supported: multisampled objects, buffer textures, depth formats, RGB10_A2.
+Cost on an RTX 5070, one 3840x2160 texture: 6 ms per acquire and 8 ms per release for RGBA8, 17 and 15 ms for RGBA16F.
+Windows drivers share the memory and have no such cost.
+
+cl_khr_gl_sharing is NOT added to the extension strings, though a Windows driver lists it: programs that look for it keep
+the path they use now. NEUTRON_CL_LIST_GL_SHARING=1 lists it.
+
+Not tested: Intel and AMD GPUs, and a 32-bit program (no 32-bit OpenCL device on the test computer).
+
+Kill switch NEUTRON_DISABLE_CL_GL_SHARING=1: the properties go to the host as before.
+
+--- a/dlls/opencl/Makefile.in
++++ b/dlls/opencl/Makefile.in
+@@ -1,9 +1,11 @@
+ MODULE    = opencl.dll
+ UNIXLIB   = opencl.so
+ UNIX_LIBS = $(OPENCL_LIBS)
++DELAYIMPORTS = user32 gdi32
+ 
+ SOURCES = \
+ 	pe_d3d11.c \
++	pe_gl.c \
+ 	pe_thunks.c \
+ 	pe_wrappers.c \
+ 	unix_thunks.c \
+--- a/dlls/opencl/make_opencl
++++ b/dlls/opencl/make_opencl
+@@ -562,9 +562,8 @@
+         # platform from the called object
+         $unsupported_extensions{lc($ext->{name})} = 1 if $ext->findnodes("./require/command");
+ 
+-        # FIXME: Parse all supported extensions. Note that we don't actually
+-        # support KHR_gl_sharing yet, but we need to export the functions anyway
+-        # (some applications expect them to be present).
++        # FIXME: Parse all supported extensions. KHR_gl_sharing is implemented on the PE side
++        # (pe_gl.c), the functions are exported.
+         parse_feature($ext, 0) if lc($ext->{name}) eq "cl_khr_gl_sharing";
+     }
+ }
+--- a/dlls/opencl/opencl_private.h
++++ b/dlls/opencl/opencl_private.h
+@@ -35,6 +35,8 @@
+ /* NEUTRON: the D3D sharing extensions pe_d3d11.c implements (bit mask) */
+ #define D3D_SHARING_D3D11 1
+ #define D3D_SHARING_D3D10 2
++/* pe_gl.c */
++#define D3D_SHARING_GL    4
+ 
+ #define OPENCL_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
+ 
+--- a/dlls/opencl/pe_d3d11.c
++++ b/dlls/opencl/pe_d3d11.c
+@@ -59,6 +59,9 @@
+ #include "wine/vulkan.h"
+ #include "wine/list.h"
+ 
++/* pe_gl.c */
++extern BOOL gl_sharing_listed(void);
++
+ WINE_DEFAULT_DEBUG_CHANNEL(opencl);
+ 
+ #define CL_INVALID_D3D11_DEVICE_KHR             -1006
+@@ -1651,10 +1654,11 @@
+ 
+ static unsigned int sharing_extensions(void)
+ {
+-    return (d3d11_sharing_enabled() ? D3D_SHARING_D3D11 : 0) | (d3d10_sharing_enabled() ? D3D_SHARING_D3D10 : 0);
++    return (d3d11_sharing_enabled() ? D3D_SHARING_D3D11 : 0) | (d3d10_sharing_enabled() ? D3D_SHARING_D3D10 : 0) |
++           (gl_sharing_listed() ? D3D_SHARING_GL : 0);
+ }
+ 
+-/* cl_khr_d3d11_sharing and cl_khr_d3d10_sharing are listed for GPU devices, and for platforms that have one */
++/* cl_khr_d3d11_sharing, cl_khr_d3d10_sharing and cl_khr_gl_sharing are listed for GPU devices, and for platforms that have one */
+ unsigned int d3d11_device_has_sharing( cl_device_id device )
+ {
+     cl_device_type type = 0;
+--- a/dlls/opencl/pe_gl.c
++++ b/dlls/opencl/pe_gl.c
+@@ -0,0 +1,1412 @@
++/*
++ * cl_khr_gl_sharing on top of the host OpenCL implementation
++ *
++ * Copyright 2026 Neutron contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* NEUTRON (GitHub Neutron#81): DaVinci Resolve on a GPU it drives through OpenCL creates its OpenCL contexts for its
++ * viewers with CL_GL_CONTEXT_KHR and CL_WGL_HDC_KHR, without looking for cl_khr_gl_sharing first: every OpenCL driver
++ * for a GPU on Windows has it. Those are Windows handles, the host driver refuses them, and Resolve stops there.
++ *
++ * Handing the host the EGL context behind the WGL one is not enough: NVIDIA's OpenCL has no sharing with an EGL
++ * context at all (CL_INVALID_OPERATION from a native program too), and Wine's Wayland driver only has EGL. So, as
++ * pe_d3d11.c does for Direct3D, the extension is implemented here over plain host objects:
++ *
++ * - the GL properties never reach the host; the interop context is a host context, and we keep with it a GL context
++ *   of our own that shares objects with the application's. That context stays current on a thread of ours, so the
++ *   application's current context, its drawable and its GL state are never touched, and acquire and release work
++ *   from any thread, with or without a current context;
++ * - a shared memory object is a host buffer or image of the size and format of the GL object;
++ * - acquire copies the GL contents into it and release copies them back (not for CL_MEM_READ_ONLY objects), through a
++ *   CL_MEM_ALLOC_HOST_PTR buffer; both are complete when the call returns. A GL context current on the calling thread
++ *   is finished first: the implicit synchronization of cl_khr_gl_event, which Windows drivers have.
++ *
++ * NEUTRON_DISABLE_CL_GL_SHARING=1 turns all of it off (the properties go to the host as before).
++ * cl_khr_gl_sharing is not added to the extension strings unless NEUTRON_CL_LIST_GL_SHARING=1: an application that
++ * looks for it keeps the path it has been using. */
++
++#include <stdarg.h>
++#include <string.h>
++
++#include "opencl_private.h"
++#include "opencl_types.h"
++#include "unixlib.h"
++
++#include "wingdi.h"
++#include "winuser.h"
++#include "wine/wgl.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(opencl);
++
++#define CL_DEVICE_UUID_KHR                      0x106A
++#ifndef CL_sRGBA
++#define CL_sRGBA                                0x10C1
++#endif
++#ifndef GL_DEVICE_UUID_EXT
++#define GL_DEVICE_UUID_EXT                      0x9597
++#endif
++
++/* pe_d3d11.c */
++extern cl_context d3d11_create_context( const cl_context_properties *properties, cl_uint num_devices,
++        const cl_device_id *devices, cl_device_type device_type, BOOL from_type,
++        void (WINAPI *pfn_notify)(const char *, const void *, size_t, void *), void *user_data, cl_int *errcode_ret );
++
++struct gl_context;
++
++enum gl_job_type { GL_JOB_QUERY, GL_JOB_READ, GL_JOB_WRITE, GL_JOB_QUIT };
++
++struct gl_mem
++{
++    struct list entry;
++    cl_mem mem;                   /* holds one host reference of ours */
++    struct gl_context *context;
++    cl_gl_object_type type;
++    cl_mem_flags flags;
++    GLenum target;
++    GLint level;
++    GLuint name;
++    GLenum format, data_type;     /* of a transfer */
++    GLint internal_format;
++    const cl_image_format *cl_format;
++    size_t width, height, depth;  /* width is the size in bytes for a buffer */
++    size_t element_size;          /* bytes per texel, 1 for buffers */
++    BOOL acquired;
++    BOOL released;
++};
++
++struct staging
++{
++    cl_mem buffer;                /* CL_MEM_ALLOC_HOST_PTR, holds a tightly packed copy of an object */
++    size_t size;
++};
++
++struct gl_context
++{
++    struct list entry;
++    cl_context context;           /* holds one host reference of ours */
++    HGLRC app_context;
++    LONG mems;                    /* shared memory objects still alive */
++    struct staging *staging;      /* the last one used, for the next copy; gone with the last memory object */
++    BOOL released;                /* the application released it at least once */
++
++    /* our thread; one job at a time, under cs */
++    CRITICAL_SECTION cs;
++    HANDLE thread, start, done;
++    HWND hwnd;
++    HDC hdc;
++    HGLRC hglrc;
++    enum gl_job_type job;
++    struct gl_mem *mem;
++    void *data;
++    cl_int ret;
++    /* the GPU behind the GL context */
++    BOOL uuid_valid;
++    BYTE uuid[16];
++    UINT vendor;
++};
++
++static struct list gl_contexts = LIST_INIT( gl_contexts );
++static struct list gl_mems = LIST_INIT( gl_mems );
++static LONG gl_objects;
++
++static CRITICAL_SECTION gl_cs;
++static CRITICAL_SECTION_DEBUG gl_cs_debug =
++{
++    0, 0, &gl_cs,
++    { &gl_cs_debug.ProcessLocksList, &gl_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": gl_cs") }
++};
++static CRITICAL_SECTION gl_cs = { &gl_cs_debug, -1, 0, 0, 0, 0 };
++
++static const struct
++{
++    GLint internal;
++    GLenum format, type;
++    cl_image_format cl;
++}
++gl_formats[] =
++{
++    {GL_RGBA8,          GL_RGBA,         GL_UNSIGNED_BYTE,  {CL_RGBA, CL_UNORM_INT8}},
++    {GL_RGBA,           GL_RGBA,         GL_UNSIGNED_BYTE,  {CL_RGBA, CL_UNORM_INT8}},
++    {4,                 GL_RGBA,         GL_UNSIGNED_BYTE,  {CL_RGBA, CL_UNORM_INT8}},
++    {GL_SRGB8_ALPHA8,   GL_RGBA,         GL_UNSIGNED_BYTE,  {CL_sRGBA, CL_UNORM_INT8}},
++    {GL_RGBA8_SNORM,    GL_RGBA,         GL_BYTE,           {CL_RGBA, CL_SNORM_INT8}},
++    {GL_RGBA8I,         GL_RGBA_INTEGER, GL_BYTE,           {CL_RGBA, CL_SIGNED_INT8}},
++    {GL_RGBA8UI,        GL_RGBA_INTEGER, GL_UNSIGNED_BYTE,  {CL_RGBA, CL_UNSIGNED_INT8}},
++    {GL_RGBA16,         GL_RGBA,         GL_UNSIGNED_SHORT, {CL_RGBA, CL_UNORM_INT16}},
++    {GL_RGBA16_SNORM,   GL_RGBA,         GL_SHORT,          {CL_RGBA, CL_SNORM_INT16}},
++    {GL_RGBA16I,        GL_RGBA_INTEGER, GL_SHORT,          {CL_RGBA, CL_SIGNED_INT16}},
++    {GL_RGBA16UI,       GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, {CL_RGBA, CL_UNSIGNED_INT16}},
++    {GL_RGBA16F,        GL_RGBA,         GL_HALF_FLOAT,     {CL_RGBA, CL_HALF_FLOAT}},
++    {GL_RGBA32I,        GL_RGBA_INTEGER, GL_INT,            {CL_RGBA, CL_SIGNED_INT32}},
++    {GL_RGBA32UI,       GL_RGBA_INTEGER, GL_UNSIGNED_INT,   {CL_RGBA, CL_UNSIGNED_INT32}},
++    {GL_RGBA32F,        GL_RGBA,         GL_FLOAT,          {CL_RGBA, CL_FLOAT}},
++    {GL_RG8,            GL_RG,           GL_UNSIGNED_BYTE,  {CL_RG, CL_UNORM_INT8}},
++    {GL_RG8_SNORM,      GL_RG,           GL_BYTE,           {CL_RG, CL_SNORM_INT8}},
++    {GL_RG8I,           GL_RG_INTEGER,   GL_BYTE,           {CL_RG, CL_SIGNED_INT8}},
++    {GL_RG8UI,          GL_RG_INTEGER,   GL_UNSIGNED_BYTE,  {CL_RG, CL_UNSIGNED_INT8}},
++    {GL_RG16,           GL_RG,           GL_UNSIGNED_SHORT, {CL_RG, CL_UNORM_INT16}},
++    {GL_RG16_SNORM,     GL_RG,           GL_SHORT,          {CL_RG, CL_SNORM_INT16}},
++    {GL_RG16I,          GL_RG_INTEGER,   GL_SHORT,          {CL_RG, CL_SIGNED_INT16}},
++    {GL_RG16UI,         GL_RG_INTEGER,   GL_UNSIGNED_SHORT, {CL_RG, CL_UNSIGNED_INT16}},
++    {GL_RG16F,          GL_RG,           GL_HALF_FLOAT,     {CL_RG, CL_HALF_FLOAT}},
++    {GL_RG32I,          GL_RG_INTEGER,   GL_INT,            {CL_RG, CL_SIGNED_INT32}},
++    {GL_RG32UI,         GL_RG_INTEGER,   GL_UNSIGNED_INT,   {CL_RG, CL_UNSIGNED_INT32}},
++    {GL_RG32F,          GL_RG,           GL_FLOAT,          {CL_RG, CL_FLOAT}},
++    {GL_R8,             GL_RED,          GL_UNSIGNED_BYTE,  {CL_R, CL_UNORM_INT8}},
++    {GL_R8_SNORM,       GL_RED,          GL_BYTE,           {CL_R, CL_SNORM_INT8}},
++    {GL_R8I,            GL_RED_INTEGER,  GL_BYTE,           {CL_R, CL_SIGNED_INT8}},
++    {GL_R8UI,           GL_RED_INTEGER,  GL_UNSIGNED_BYTE,  {CL_R, CL_UNSIGNED_INT8}},
++    {GL_R16,            GL_RED,          GL_UNSIGNED_SHORT, {CL_R, CL_UNORM_INT16}},
++    {GL_R16_SNORM,      GL_RED,          GL_SHORT,          {CL_R, CL_SNORM_INT16}},
++    {GL_R16I,           GL_RED_INTEGER,  GL_SHORT,          {CL_R, CL_SIGNED_INT16}},
++    {GL_R16UI,          GL_RED_INTEGER,  GL_UNSIGNED_SHORT, {CL_R, CL_UNSIGNED_INT16}},
++    {GL_R16F,           GL_RED,          GL_HALF_FLOAT,     {CL_R, CL_HALF_FLOAT}},
++    {GL_R32I,           GL_RED_INTEGER,  GL_INT,            {CL_R, CL_SIGNED_INT32}},
++    {GL_R32UI,          GL_RED_INTEGER,  GL_UNSIGNED_INT,   {CL_R, CL_UNSIGNED_INT32}},
++    {GL_R32F,           GL_RED,          GL_FLOAT,          {CL_R, CL_FLOAT}},
++};
++
++/* opengl32 is loaded with the first interop context: every other OpenCL application goes without it */
++#define WGL_FUNCS \
++    USE_FUNC( HGLRC, wglCreateContext, (HDC) ) \
++    USE_FUNC( BOOL, wglDeleteContext, (HGLRC) ) \
++    USE_FUNC( BOOL, wglMakeCurrent, (HDC, HGLRC) ) \
++    USE_FUNC( HGLRC, wglGetCurrentContext, (void) ) \
++    USE_FUNC( PROC, wglGetProcAddress, (LPCSTR) ) \
++    USE_FUNC( void, glBindTexture, (GLenum, GLuint) ) \
++    USE_FUNC( void, glDeleteTextures, (GLsizei, const GLuint *) ) \
++    USE_FUNC( void, glFinish, (void) ) \
++    USE_FUNC( void, glGenTextures, (GLsizei, GLuint *) ) \
++    USE_FUNC( GLenum, glGetError, (void) ) \
++    USE_FUNC( const GLubyte *, glGetString, (GLenum) ) \
++    USE_FUNC( void, glGetTexImage, (GLenum, GLint, GLenum, GLenum, void *) ) \
++    USE_FUNC( void, glGetTexLevelParameteriv, (GLenum, GLint, GLenum, GLint *) ) \
++    USE_FUNC( GLboolean, glIsTexture, (GLuint) ) \
++    USE_FUNC( void, glPixelStorei, (GLenum, GLint) ) \
++    USE_FUNC( void, glReadBuffer, (GLenum) ) \
++    USE_FUNC( void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *) ) \
++    USE_FUNC( void, glTexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) ) \
++    USE_FUNC( void, glTexParameteri, (GLenum, GLenum, GLint) ) \
++    USE_FUNC( void, glTexSubImage1D, (GLenum, GLint, GLint, GLsizei, GLenum, GLenum, const void *) ) \
++    USE_FUNC( void, glTexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *) )
++/* through wglGetProcAddress; Wine returns the same pointers for every context */
++#define EXT_FUNCS \
++    USE_FUNC( void, glBindBuffer, (GLenum, GLuint) ) \
++    USE_FUNC( void, glBindFramebuffer, (GLenum, GLuint) ) \
++    USE_FUNC( void, glBindRenderbuffer, (GLenum, GLuint) ) \
++    USE_FUNC( void, glBlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) ) \
++    USE_FUNC( void, glBufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *) ) \
++    USE_FUNC( GLenum, glCheckFramebufferStatus, (GLenum) ) \
++    USE_FUNC( void, glDeleteFramebuffers, (GLsizei, const GLuint *) ) \
++    USE_FUNC( void, glFramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint) ) \
++    USE_FUNC( void, glFramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint) ) \
++    USE_FUNC( void, glGenFramebuffers, (GLsizei, GLuint *) ) \
++    USE_FUNC( void, glGetBufferParameteri64v, (GLenum, GLenum, GLint64 *) ) \
++    USE_FUNC( void, glGetBufferSubData, (GLenum, GLintptr, GLsizeiptr, void *) ) \
++    USE_FUNC( void, glGetRenderbufferParameteriv, (GLenum, GLenum, GLint *) ) \
++    USE_FUNC( GLboolean, glIsBuffer, (GLuint) ) \
++    USE_FUNC( GLboolean, glIsRenderbuffer, (GLuint) ) \
++    USE_FUNC( void, glTexSubImage3D, (GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, \
++                                      const void *) )
++#define USE_FUNC( ret, name, args ) typedef ret (WINAPI *PFN_##name) args; static PFN_##name p_##name;
++WGL_FUNCS
++EXT_FUNCS
++#undef USE_FUNC
++typedef HGLRC (WINAPI *PFN_wglCreateContextAttribsARB)( HDC, HGLRC, const int * );
++typedef void (WINAPI *PFN_glGetUnsignedBytei_vEXT)( GLenum, GLuint, GLubyte * );
++
++BOOL gl_sharing_enabled(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "NEUTRON_DISABLE_CL_GL_SHARING" );
++        enabled = !(env && *env == '1');
++        if (!enabled) WARN( "cl_khr_gl_sharing disabled by NEUTRON_DISABLE_CL_GL_SHARING\n" );
++    }
++    return enabled;
++}
++
++BOOL gl_sharing_listed(void)
++{
++    static int listed = -1;
++
++    if (listed == -1)
++    {
++        const char *env = getenv( "NEUTRON_CL_LIST_GL_SHARING" );
++        listed = env && *env == '1';
++    }
++    return listed && gl_sharing_enabled();
++}
++
++static BOOL load_opengl32(void)
++{
++    static BOOL loaded;
++    HMODULE module;
++
++    EnterCriticalSection( &gl_cs );
++    if (!loaded && (module = LoadLibraryW( L"opengl32.dll" )))
++    {
++        loaded = TRUE;
++#define USE_FUNC( ret, name, args ) \
++        if (!(p_##name = (void *)GetProcAddress( module, #name ))) { ERR( "%s not found\n", #name ); loaded = FALSE; }
++        WGL_FUNCS
++#undef USE_FUNC
++    }
++    LeaveCriticalSection( &gl_cs );
++    return loaded;
++}
++
++static cl_int host_mem_refcount( cl_mem mem, cl_uint *count )
++{
++    struct clGetMemObjectInfo_params params = { mem, CL_MEM_REFERENCE_COUNT, sizeof(*count), count, NULL };
++    return OPENCL_CALL( clGetMemObjectInfo, &params );
++}
++
++static cl_int host_context_refcount( cl_context context, cl_uint *count )
++{
++    struct clGetContextInfo_params params = { context, CL_CONTEXT_REFERENCE_COUNT, sizeof(*count), count, NULL };
++    return OPENCL_CALL( clGetContextInfo, &params );
++}
++
++static void host_release_context( cl_context context )
++{
++    struct clReleaseContext_params params = { context };
++    OPENCL_CALL( clReleaseContext, &params );
++}
++
++static void host_release_mem( cl_mem mem )
++{
++    struct clReleaseMemObject_params params = { mem };
++    OPENCL_CALL( clReleaseMemObject, &params );
++}
++
++static void host_release_event( cl_event event )
++{
++    struct clReleaseEvent_params params = { event };
++    if (event) OPENCL_CALL( clReleaseEvent, &params );
++}
++
++/* everything from here to gl_thread runs on the thread of a gl_context, with our GL context current */
++
++static BOOL gl_failed( const char *what )
++{
++    GLenum err = p_glGetError();
++
++    if (!err) return FALSE;
++    WARN( "%s: GL error %#x\n", what, err );
++    while (p_glGetError()) ;
++    return TRUE;
++}
++
++static GLenum binding_target( GLenum target )
++{
++    if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
++        return GL_TEXTURE_CUBE_MAP;
++    return target;
++}
++
++static BOOL find_format( struct gl_mem *mem, GLint internal )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(gl_formats); i++)
++    {
++        if (gl_formats[i].internal != internal) continue;
++        mem->internal_format = internal;
++        mem->format = gl_formats[i].format;
++        mem->data_type = gl_formats[i].type;
++        mem->cl_format = &gl_formats[i].cl;
++        return TRUE;
++    }
++    FIXME( "GL internal format %#x has no OpenCL format\n", internal );
++    return FALSE;
++}
++
++/* the size and format of the GL object now */
++static cl_int gl_query( struct gl_mem *mem )
++{
++    GLint width = 0, height = 0, depth = 0, internal = 0, samples = 0;
++    GLint64 size = 0;
++
++    while (p_glGetError()) ;
++
++    if (mem->type == CL_GL_OBJECT_BUFFER)
++    {
++        if (!p_glIsBuffer( mem->name )) return CL_INVALID_GL_OBJECT;
++        p_glBindBuffer( GL_COPY_READ_BUFFER, mem->name );
++        p_glGetBufferParameteri64v( GL_COPY_READ_BUFFER, GL_BUFFER_SIZE, &size );
++        p_glBindBuffer( GL_COPY_READ_BUFFER, 0 );
++        if (gl_failed( "buffer query" ) || size <= 0) return CL_INVALID_GL_OBJECT;
++        mem->width = size;
++        mem->height = mem->depth = 1;
++        return CL_SUCCESS;
++    }
++
++    if (mem->type == CL_GL_OBJECT_RENDERBUFFER)
++    {
++        if (!p_glIsRenderbuffer( mem->name )) return CL_INVALID_GL_OBJECT;
++        p_glBindRenderbuffer( GL_RENDERBUFFER, mem->name );
++        p_glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &width );
++        p_glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &height );
++        p_glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &internal );
++        p_glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &samples );
++        p_glBindRenderbuffer( GL_RENDERBUFFER, 0 );
++        if (gl_failed( "renderbuffer query" ) || !width || !height) return CL_INVALID_GL_OBJECT;
++        if (samples) return CL_INVALID_OPERATION;
++        depth = 1;
++    }
++    else
++    {
++        GLenum bind = binding_target( mem->target );
++
++        if (!p_glIsTexture( mem->name )) return CL_INVALID_GL_OBJECT;
++        p_glBindTexture( bind, mem->name );
++        if (gl_failed( "texture bind" )) return CL_INVALID_GL_OBJECT;
++        p_glGetTexLevelParameteriv( mem->target, mem->level, GL_TEXTURE_WIDTH, &width );
++        p_glGetTexLevelParameteriv( mem->target, mem->level, GL_TEXTURE_HEIGHT, &height );
++        p_glGetTexLevelParameteriv( mem->target, mem->level, GL_TEXTURE_DEPTH, &depth );
++        p_glGetTexLevelParameteriv( mem->target, mem->level, GL_TEXTURE_INTERNAL_FORMAT, &internal );
++        p_glBindTexture( bind, 0 );
++        if (gl_failed( "texture query" )) return CL_INVALID_MIP_LEVEL;
++        if (!width || !height || !depth) return mem->level ? CL_INVALID_MIP_LEVEL : CL_INVALID_GL_OBJECT;
++    }
++
++    mem->width = width;
++    mem->height = height;
++    mem->depth = depth;
++    return find_format( mem, internal ) ? CL_SUCCESS : CL_INVALID_IMAGE_FORMAT_DESCRIPTOR;
++}
++
++/* the application may have given the object other storage since: the copies must match the memory object */
++static BOOL gl_object_unchanged( struct gl_mem *mem )
++{
++    struct gl_mem now = *mem;
++
++    if (!gl_query( &now ) && now.width == mem->width && now.height == mem->height && now.depth == mem->depth
++        && now.internal_format == mem->internal_format)
++        return TRUE;
++    WARN( "GL object %u changed since memory object %p was created from it\n", mem->name, mem->mem );
++    return FALSE;
++}
++
++static cl_int transfer_renderbuffer( struct gl_mem *mem, void *data, BOOL read )
++{
++    GLuint fbo[2] = {0}, texture = 0;
++    cl_int ret = CL_OUT_OF_RESOURCES;
++
++    p_glGenFramebuffers( 2, fbo );
++    p_glBindFramebuffer( read ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER, fbo[0] );
++    p_glFramebufferRenderbuffer( read ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                 GL_RENDERBUFFER, mem->name );
++    if (p_glCheckFramebufferStatus( read ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE)
++        goto done;
++    if (read)
++    {
++        p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
++        p_glReadPixels( 0, 0, mem->width, mem->height, mem->format, mem->data_type, data );
++    }
++    else
++    {
++        /* there is no upload into a renderbuffer: go through a texture of the same format */
++        p_glGenTextures( 1, &texture );
++        p_glBindTexture( GL_TEXTURE_2D, texture );
++        p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
++        p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
++        p_glTexImage2D( GL_TEXTURE_2D, 0, mem->internal_format, mem->width, mem->height, 0, mem->format,
++                        mem->data_type, data );
++        p_glBindTexture( GL_TEXTURE_2D, 0 );
++        p_glBindFramebuffer( GL_READ_FRAMEBUFFER, fbo[1] );
++        p_glFramebufferTexture2D( GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0 );
++        if (p_glCheckFramebufferStatus( GL_READ_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE) goto done;
++        p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
++        p_glBlitFramebuffer( 0, 0, mem->width, mem->height, 0, 0, mem->width, mem->height, GL_COLOR_BUFFER_BIT,
++                             GL_NEAREST );
++    }
++    ret = CL_SUCCESS;
++
++done:
++    p_glBindFramebuffer( GL_FRAMEBUFFER, 0 );
++    p_glDeleteFramebuffers( 2, fbo );
++    if (texture) p_glDeleteTextures( 1, &texture );
++    return ret;
++}
++
++static cl_int gl_transfer( struct gl_mem *mem, void *data, BOOL read )
++{
++    cl_int ret = CL_SUCCESS;
++
++    if (!gl_object_unchanged( mem )) return CL_INVALID_GL_OBJECT;
++
++    if (mem->type == CL_GL_OBJECT_BUFFER)
++    {
++        p_glBindBuffer( GL_COPY_READ_BUFFER, mem->name );
++        if (read) p_glGetBufferSubData( GL_COPY_READ_BUFFER, 0, mem->width, data );
++        else p_glBufferSubData( GL_COPY_READ_BUFFER, 0, mem->width, data );
++        p_glBindBuffer( GL_COPY_READ_BUFFER, 0 );
++    }
++    else if (mem->type == CL_GL_OBJECT_RENDERBUFFER)
++    {
++        ret = transfer_renderbuffer( mem, data, read );
++    }
++    else
++    {
++        GLenum bind = binding_target( mem->target );
++
++        p_glBindTexture( bind, mem->name );
++        if (read) p_glGetTexImage( mem->target, mem->level, mem->format, mem->data_type, data );
++        else switch (mem->target)
++        {
++        case GL_TEXTURE_1D:
++            p_glTexSubImage1D( mem->target, mem->level, 0, mem->width, mem->format, mem->data_type, data );
++            break;
++        case GL_TEXTURE_3D:
++        case GL_TEXTURE_2D_ARRAY:
++            p_glTexSubImage3D( mem->target, mem->level, 0, 0, 0, mem->width, mem->height, mem->depth, mem->format,
++                               mem->data_type, data );
++            break;
++        default:
++            p_glTexSubImage2D( mem->target, mem->level, 0, 0, mem->width, mem->height, mem->format, mem->data_type,
++                               data );
++            break;
++        }
++        p_glBindTexture( bind, 0 );
++    }
++    if (!read) p_glFinish();  /* the application's contexts see the result */
++    if (gl_failed( read ? "read" : "write" )) ret = CL_OUT_OF_RESOURCES;
++    return ret;
++}
++
++static BOOL create_shared_context( struct gl_context *context )
++{
++    static const int robust[] =
++    {
++        /* a context with this reset strategy only shares with others that have it */
++        WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB,
++        WGL_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB, WGL_LOSE_CONTEXT_ON_RESET_ARB, 0
++    };
++    PIXELFORMATDESCRIPTOR pfd =
++    {
++        .nSize = sizeof(pfd), .nVersion = 1, .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
++        .iPixelType = PFD_TYPE_RGBA, .cColorBits = 32,
++    };
++    PFN_glGetUnsignedBytei_vEXT p_glGetUnsignedBytei_vEXT;
++    PFN_wglCreateContextAttribsARB p_wglCreateContextAttribsARB;
++    const char *vendor;
++    HGLRC first;
++    BOOL ret;
++
++    /* message-only: never shown, and no broadcast waits for this thread */
++    if (!(context->hwnd = CreateWindowExW( 0, L"Static", NULL, 0, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL )))
++        return FALSE;
++    context->hdc = GetDC( context->hwnd );
++    if (!SetPixelFormat( context->hdc, ChoosePixelFormat( context->hdc, &pfd ), &pfd )) return FALSE;
++    /* wglGetProcAddress needs a current context */
++    if (!(first = p_wglCreateContext( context->hdc ))) return FALSE;
++    if ((ret = p_wglMakeCurrent( context->hdc, first )))
++    {
++        p_wglCreateContextAttribsARB = (void *)p_wglGetProcAddress( "wglCreateContextAttribsARB" );
++#define USE_FUNC( type, name, args ) \
++        if (!(p_##name = (void *)p_wglGetProcAddress( #name ))) { ERR( "%s not found\n", #name ); ret = FALSE; }
++        EXT_FUNCS
++#undef USE_FUNC
++        if (ret && p_wglCreateContextAttribsARB
++            && !(context->hglrc = p_wglCreateContextAttribsARB( context->hdc, context->app_context, NULL )))
++            context->hglrc = p_wglCreateContextAttribsARB( context->hdc, context->app_context, robust );
++        p_wglMakeCurrent( NULL, NULL );
++    }
++    p_wglDeleteContext( first );
++    if (!context->hglrc || !p_wglMakeCurrent( context->hdc, context->hglrc ))
++    {
++        WARN( "no context shares with %p\n", context->app_context );
++        return FALSE;
++    }
++
++    p_glPixelStorei( GL_PACK_ALIGNMENT, 1 );
++    p_glPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
++
++    if ((p_glGetUnsignedBytei_vEXT = (void *)p_wglGetProcAddress( "glGetUnsignedBytei_vEXT" )))
++    {
++        p_glGetUnsignedBytei_vEXT( GL_DEVICE_UUID_EXT, 0, context->uuid );
++        context->uuid_valid = !gl_failed( "device UUID" );
++    }
++    vendor = (const char *)p_glGetString( GL_VENDOR );
++    if (!vendor) vendor = "";
++    if (strstr( vendor, "NVIDIA" )) context->vendor = 0x10de;
++    else if (strstr( vendor, "Intel" )) context->vendor = 0x8086;
++    else if (strstr( vendor, "AMD" ) || strstr( vendor, "ATI" )) context->vendor = 0x1002;
++    return TRUE;
++}
++
++static DWORD WINAPI gl_thread( void *arg )
++{
++    struct gl_context *context = arg;
++    HMODULE module = NULL;
++    BOOL quit, failed;
++
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)gl_thread, &module );
++    SetThreadDescription( GetCurrentThread(), L"neutron_cl_gl" );
++
++    failed = quit = !create_shared_context( context );
++    context->ret = failed ? CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR : CL_SUCCESS;
++    SetEvent( context->done );
++
++    while (!quit)
++    {
++        WaitForSingleObject( context->start, INFINITE );
++        switch (context->job)
++        {
++        case GL_JOB_QUERY: context->ret = gl_query( context->mem ); break;
++        case GL_JOB_READ:  context->ret = gl_transfer( context->mem, context->data, TRUE ); break;
++        case GL_JOB_WRITE: context->ret = gl_transfer( context->mem, context->data, FALSE ); break;
++        case GL_JOB_QUIT:  quit = TRUE; break;
++        }
++        if (!quit) SetEvent( context->done );
++    }
++
++    /* after a failed start the creator still reads the result, then calls destroy_gl_context like everyone else */
++    if (failed) WaitForSingleObject( context->start, INFINITE );
++    if (context->hglrc)
++    {
++        p_wglMakeCurrent( NULL, NULL );
++        p_wglDeleteContext( context->hglrc );
++    }
++    if (context->hdc) ReleaseDC( context->hwnd, context->hdc );
++    if (context->hwnd) DestroyWindow( context->hwnd );
++    CloseHandle( context->start );
++    CloseHandle( context->done );
++    CloseHandle( context->thread );
++    context->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &context->cs );
++    free( context );
++    FreeLibraryAndExitThread( module, 0 );
++    return 0;
++}
++
++/* GL objects are gone after this, from the application's side; the thread frees the rest */
++static void destroy_gl_context( struct gl_context *context )
++{
++    context->job = GL_JOB_QUIT;
++    SetEvent( context->start );
++}
++
++static struct gl_context *create_gl_context( HGLRC app_context, cl_int *ret )
++{
++    struct gl_context *context;
++
++    if (!load_opengl32() || !(context = calloc( 1, sizeof(*context) )))
++    {
++        *ret = CL_OUT_OF_HOST_MEMORY;
++        return NULL;
++    }
++    context->app_context = app_context;
++    InitializeCriticalSectionEx( &context->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    context->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": gl_context.cs");
++    context->start = CreateEventW( NULL, FALSE, FALSE, NULL );
++    context->done = CreateEventW( NULL, FALSE, FALSE, NULL );
++    if (!context->start || !context->done || !(context->thread = CreateThread( NULL, 0, gl_thread, context, 0, NULL )))
++    {
++        if (context->start) CloseHandle( context->start );
++        if (context->done) CloseHandle( context->done );
++        context->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &context->cs );
++        free( context );
++        *ret = CL_OUT_OF_HOST_MEMORY;
++        return NULL;
++    }
++    WaitForSingleObject( context->done, INFINITE );
++    if ((*ret = context->ret))
++    {
++        destroy_gl_context( context );
++        return NULL;
++    }
++    return context;
++}
++
++static cl_int run_gl_job( struct gl_context *context, enum gl_job_type job, struct gl_mem *mem, void *data )
++{
++    cl_int ret;
++
++    EnterCriticalSection( &context->cs );
++    context->job = job;
++    context->mem = mem;
++    context->data = data;
++    SetEvent( context->start );
++    WaitForSingleObject( context->done, INFINITE );
++    ret = context->ret;
++    LeaveCriticalSection( &context->cs );
++    return ret;
++}
++
++static void free_staging( struct staging *staging )
++{
++    if (!staging) return;
++    host_release_mem( staging->buffer );
++    free( staging );
++}
++
++/* free the objects nobody but us references any more */
++static void release_unused_objects(void)
++{
++    struct list mems = LIST_INIT( mems ), contexts = LIST_INIT( contexts );
++    struct gl_context *context, *next_context;
++    struct gl_mem *mem, *next_mem;
++    cl_uint count;
++
++    EnterCriticalSection( &gl_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( mem, next_mem, &gl_mems, struct gl_mem, entry )
++    {
++        if (!mem->released || host_mem_refcount( mem->mem, &count ) || count > 1) continue;
++        list_remove( &mem->entry );
++        list_add_tail( &mems, &mem->entry );
++    }
++    LeaveCriticalSection( &gl_cs );
++
++    LIST_FOR_EACH_ENTRY_SAFE( mem, next_mem, &mems, struct gl_mem, entry )
++    {
++        struct staging *staging = NULL;
++
++        TRACE( "freeing memory object %p\n", mem->mem );
++        host_release_mem( mem->mem );
++        EnterCriticalSection( &gl_cs );
++        if (mem->context->mems == 1) staging = InterlockedExchangePointer( (void **)&mem->context->staging, NULL );
++        LeaveCriticalSection( &gl_cs );
++        free_staging( staging );
++        /* the context may be freed by any thread from here on */
++        EnterCriticalSection( &gl_cs );
++        mem->context->mems--;
++        LeaveCriticalSection( &gl_cs );
++        InterlockedDecrement( &gl_objects );
++        free( mem );
++    }
++
++    /* after the memory objects: a host may count those as references to the context */
++    EnterCriticalSection( &gl_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( context, next_context, &gl_contexts, struct gl_context, entry )
++    {
++        if (!context->released || context->mems || host_context_refcount( context->context, &count ) || count > 1)
++            continue;
++        list_remove( &context->entry );
++        list_add_tail( &contexts, &context->entry );
++    }
++    LeaveCriticalSection( &gl_cs );
++
++    LIST_FOR_EACH_ENTRY_SAFE( context, next_context, &contexts, struct gl_context, entry )
++    {
++        TRACE( "freeing context %p\n", context->context );
++        free_staging( context->staging );
++        host_release_context( context->context );
++        InterlockedDecrement( &gl_objects );
++        destroy_gl_context( context );
++    }
++}
++
++static struct gl_context *find_context( cl_context handle )
++{
++    struct gl_context *context;
++
++    LIST_FOR_EACH_ENTRY( context, &gl_contexts, struct gl_context, entry )
++        if (context->context == handle) return context;
++    return NULL;
++}
++
++static struct gl_mem *find_mem( cl_mem handle )
++{
++    struct gl_mem *mem;
++
++    LIST_FOR_EACH_ENTRY( mem, &gl_mems, struct gl_mem, entry )
++        if (mem->mem == handle) return mem;
++    return NULL;
++}
++
++void gl_context_released( cl_context handle )
++{
++    struct gl_context *context;
++
++    if (!ReadNoFence( &gl_objects )) return;
++    EnterCriticalSection( &gl_cs );
++    if ((context = find_context( handle ))) context->released = TRUE;
++    LeaveCriticalSection( &gl_cs );
++    if (context) release_unused_objects();
++}
++
++void gl_mem_released( cl_mem handle )
++{
++    struct gl_mem *mem;
++
++    if (!ReadNoFence( &gl_objects )) return;
++    EnterCriticalSection( &gl_cs );
++    if ((mem = find_mem( handle ))) mem->released = TRUE;
++    LeaveCriticalSection( &gl_cs );
++    if (mem) release_unused_objects();
++}
++
++/* takes the GL properties out of a property list, *other gets the rest; FALSE when it has none */
++static BOOL split_properties( const cl_context_properties *properties, cl_context_properties **other,
++                              HGLRC *hglrc, HDC *hdc, cl_int *ret )
++{
++    size_t i, n = 0;
++    BOOL seen = FALSE;
++
++    *other = NULL;
++    *hglrc = NULL;
++    *hdc = NULL;
++    *ret = CL_SUCCESS;
++    if (!properties) return FALSE;
++    for (i = 0; properties[i]; i += 2)
++        if (properties[i] == CL_GL_CONTEXT_KHR || properties[i] == CL_WGL_HDC_KHR) seen = TRUE;
++    if (!seen) return FALSE;
++    if (!(*other = malloc( (i + 1) * sizeof(**other) )))
++    {
++        *ret = CL_OUT_OF_HOST_MEMORY;
++        return TRUE;
++    }
++    for (i = 0; properties[i]; i += 2)
++    {
++        if (properties[i] == CL_GL_CONTEXT_KHR) *hglrc = (HGLRC)properties[i + 1];
++        else if (properties[i] == CL_WGL_HDC_KHR) *hdc = (HDC)properties[i + 1];
++        /* acquire and release are complete when they return, so the application's choice changes nothing */
++        else if (properties[i] != CL_CONTEXT_INTEROP_USER_SYNC)
++        {
++            (*other)[n++] = properties[i];
++            (*other)[n++] = properties[i + 1];
++        }
++    }
++    (*other)[n] = 0;
++    return TRUE;
++}
++
++/* clCreateContext and clCreateContextFromType: the GL properties are ours, pe_d3d11.c gets the rest (Resolve asks for
++ * a context that shares with both) */
++cl_context gl_create_context( const cl_context_properties *properties, cl_uint num_devices,
++                              const cl_device_id *devices, cl_device_type device_type, BOOL from_type,
++                              void (WINAPI *pfn_notify)(const char *, const void *, size_t, void *),
++                              void *user_data, cl_int *errcode_ret )
++{
++    struct clRetainContext_params retain;
++    struct gl_context *record = NULL;
++    cl_context_properties *other;
++    cl_context context = NULL;
++    cl_int ret;
++    HGLRC hglrc;
++    HDC hdc;
++
++    if (!gl_sharing_enabled() || !split_properties( properties, &other, &hglrc, &hdc, &ret ))
++        return d3d11_create_context( properties, num_devices, devices, device_type, from_type, pfn_notify, user_data,
++                                     errcode_ret );
++
++    if (!ret && hglrc && !hdc) ret = CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR;
++    if (!ret && hglrc) record = create_gl_context( hglrc, &ret );
++    if (!ret) context = d3d11_create_context( other, num_devices, devices, device_type, from_type, pfn_notify,
++                                              user_data, &ret );
++    free( other );
++
++    if (record && context)
++    {
++        /* the reference that keeps the context, and our record of it, alive until we free it */
++        retain.context = context;
++        OPENCL_CALL( clRetainContext, &retain );
++        record->context = context;
++        InterlockedIncrement( &gl_objects );
++        EnterCriticalSection( &gl_cs );
++        list_add_tail( &gl_contexts, &record->entry );
++        LeaveCriticalSection( &gl_cs );
++        TRACE( "context %p shares with GL context %p\n", context, hglrc );
++    }
++    else if (record) destroy_gl_context( record );
++
++    if (ret) WARN( "GL context %p, DC %p: error %d\n", hglrc, hdc, ret );
++    if (errcode_ret) *errcode_ret = ret;
++    return context;
++}
++
++/* what the caller's thread has drawn so far must be in the objects before our context reads them */
++static void finish_current_context(void)
++{
++    if (p_wglGetCurrentContext()) p_glFinish();
++}
++
++static cl_mem create_gl_mem( cl_context handle, cl_mem_flags flags, cl_gl_object_type type, GLenum target, GLint level,
++                             GLuint name, cl_int *errcode_ret )
++{
++    struct gl_context *context;
++    struct gl_mem *mem = NULL;
++    cl_image_desc desc = {0};
++    cl_mem handle_mem = NULL;
++    cl_int ret = CL_SUCCESS;
++
++    release_unused_objects();
++
++    EnterCriticalSection( &gl_cs );
++    if ((context = find_context( handle ))) context->mems++;
++    LeaveCriticalSection( &gl_cs );
++    if (!context)
++    {
++        ret = CL_INVALID_CONTEXT;
++        goto done;
++    }
++    if (flags && flags != CL_MEM_READ_WRITE && flags != CL_MEM_READ_ONLY && flags != CL_MEM_WRITE_ONLY)
++    {
++        ret = CL_INVALID_VALUE;
++        goto done;
++    }
++    if (!(mem = calloc( 1, sizeof(*mem) )))
++    {
++        ret = CL_OUT_OF_HOST_MEMORY;
++        goto done;
++    }
++    mem->context = context;
++    mem->type = type;
++    mem->flags = flags ? flags : CL_MEM_READ_WRITE;
++    mem->target = target;
++    mem->level = level;
++    mem->name = name;
++    mem->element_size = 1;
++
++    if (type == CL_GL_OBJECT_RENDERBUFFER) desc.image_type = CL_MEM_OBJECT_IMAGE2D;
++    else if (type != CL_GL_OBJECT_BUFFER) switch (target)
++    {
++    case GL_TEXTURE_1D:
++        mem->type = CL_GL_OBJECT_TEXTURE1D;
++        desc.image_type = CL_MEM_OBJECT_IMAGE1D;
++        break;
++    case GL_TEXTURE_1D_ARRAY:
++        mem->type = CL_GL_OBJECT_TEXTURE1D_ARRAY;
++        desc.image_type = CL_MEM_OBJECT_IMAGE1D_ARRAY;
++        break;
++    case GL_TEXTURE_2D:
++    case GL_TEXTURE_RECTANGLE:
++    case GL_TEXTURE_CUBE_MAP_POSITIVE_X:
++    case GL_TEXTURE_CUBE_MAP_NEGATIVE_X:
++    case GL_TEXTURE_CUBE_MAP_POSITIVE_Y:
++    case GL_TEXTURE_CUBE_MAP_NEGATIVE_Y:
++    case GL_TEXTURE_CUBE_MAP_POSITIVE_Z:
++    case GL_TEXTURE_CUBE_MAP_NEGATIVE_Z:
++        mem->type = CL_GL_OBJECT_TEXTURE2D;
++        desc.image_type = CL_MEM_OBJECT_IMAGE2D;
++        break;
++    case GL_TEXTURE_2D_ARRAY:
++        mem->type = CL_GL_OBJECT_TEXTURE2D_ARRAY;
++        desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
++        break;
++    case GL_TEXTURE_3D:
++        mem->type = CL_GL_OBJECT_TEXTURE3D;
++        desc.image_type = CL_MEM_OBJECT_IMAGE3D;
++        break;
++    default:
++        FIXME( "texture target %#x not supported\n", target );
++        ret = CL_INVALID_VALUE;
++        goto done;
++    }
++    if (level < 0)
++    {
++        ret = CL_INVALID_MIP_LEVEL;
++        goto done;
++    }
++
++    finish_current_context();
++    if ((ret = run_gl_job( context, GL_JOB_QUERY, mem, NULL ))) goto done;
++
++    if (type == CL_GL_OBJECT_BUFFER)
++    {
++        struct clCreateBuffer_params params = { &handle_mem, handle, flags, mem->width, NULL, &ret };
++        OPENCL_CALL( clCreateBuffer, &params );
++    }
++    else
++    {
++        struct clCreateImage_params params = { &handle_mem, handle, flags, mem->cl_format, &desc, NULL, &ret };
++        struct clGetImageInfo_params info = { NULL, CL_IMAGE_ELEMENT_SIZE, sizeof(mem->element_size),
++                                              &mem->element_size, NULL };
++
++        desc.image_width = mem->width;
++        if (desc.image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY) desc.image_array_size = mem->height;
++        else if (desc.image_type != CL_MEM_OBJECT_IMAGE1D) desc.image_height = mem->height;
++        if (desc.image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY) desc.image_array_size = mem->depth;
++        else if (desc.image_type == CL_MEM_OBJECT_IMAGE3D) desc.image_depth = mem->depth;
++        OPENCL_CALL( clCreateImage, &params );
++        if (ret == CL_IMAGE_FORMAT_NOT_SUPPORTED) ret = CL_INVALID_IMAGE_FORMAT_DESCRIPTOR;
++        info.image = handle_mem;
++        if (!ret && handle_mem) ret = OPENCL_CALL( clGetImageInfo, &info );
++    }
++    if (!ret && !handle_mem) ret = CL_OUT_OF_RESOURCES;
++    if (ret) goto done;
++
++    {
++        /* the reference that keeps the object, and our record of it, alive until we free it */
++        struct clRetainMemObject_params params = { handle_mem };
++        OPENCL_CALL( clRetainMemObject, &params );
++    }
++    mem->mem = handle_mem;
++    InterlockedIncrement( &gl_objects );
++    EnterCriticalSection( &gl_cs );
++    list_add_tail( &gl_mems, &mem->entry );
++    LeaveCriticalSection( &gl_cs );
++    TRACE( "memory object %p shares GL object %u: %Iux%Iux%Iu, format %#x\n", handle_mem, name, mem->width,
++           mem->height, mem->depth, mem->internal_format );
++    mem = NULL;
++
++done:
++    if (ret)
++    {
++        WARN( "type %#x target %#x level %d object %u: error %d\n", type, target, level, name, ret );
++        if (handle_mem) host_release_mem( handle_mem );
++        handle_mem = NULL;
++        if (context)
++        {
++            EnterCriticalSection( &gl_cs );
++            context->mems--;
++            LeaveCriticalSection( &gl_cs );
++        }
++    }
++    free( mem );
++    if (errcode_ret) *errcode_ret = ret;
++    return handle_mem;
++}
++
++static cl_mem not_supported( const char *function, cl_int *errcode_ret )
++{
++    FIXME( "%s: cl_khr_gl_sharing is turned off\n", function );
++    if (errcode_ret) *errcode_ret = CL_INVALID_CONTEXT;
++    return NULL;
++}
++
++cl_mem WINAPI clCreateFromGLBuffer( cl_context context, cl_mem_flags flags, GLuint bufobj, int *errcode_ret )
++{
++    TRACE( "(%p, %s, %u, %p)\n", context, wine_dbgstr_longlong(flags), bufobj, errcode_ret );
++    if (!gl_sharing_enabled()) return not_supported( __func__, errcode_ret );
++    return create_gl_mem( context, flags, CL_GL_OBJECT_BUFFER, 0, 0, bufobj, errcode_ret );
++}
++
++cl_mem WINAPI clCreateFromGLRenderbuffer( cl_context context, cl_mem_flags flags, GLuint renderbuffer,
++                                          int *errcode_ret )
++{
++    TRACE( "(%p, %s, %u, %p)\n", context, wine_dbgstr_longlong(flags), renderbuffer, errcode_ret );
++    if (!gl_sharing_enabled()) return not_supported( __func__, errcode_ret );
++    return create_gl_mem( context, flags, CL_GL_OBJECT_RENDERBUFFER, 0, 0, renderbuffer, errcode_ret );
++}
++
++cl_mem WINAPI clCreateFromGLTexture( cl_context context, cl_mem_flags flags, GLenum target, GLint miplevel,
++                                     GLuint texture, cl_int *errcode_ret )
++{
++    TRACE( "(%p, %s, %#x, %d, %u, %p)\n", context, wine_dbgstr_longlong(flags), target, miplevel, texture,
++           errcode_ret );
++    if (!gl_sharing_enabled()) return not_supported( __func__, errcode_ret );
++    return create_gl_mem( context, flags, CL_GL_OBJECT_TEXTURE2D, target, miplevel, texture, errcode_ret );
++}
++
++cl_mem WINAPI clCreateFromGLTexture2D( cl_context context, cl_mem_flags flags, GLenum target, GLint miplevel,
++                                       GLuint texture, cl_int *errcode_ret )
++{
++    return clCreateFromGLTexture( context, flags, target, miplevel, texture, errcode_ret );
++}
++
++cl_mem WINAPI clCreateFromGLTexture3D( cl_context context, cl_mem_flags flags, GLenum target, GLint miplevel,
++                                       GLuint texture, cl_int *errcode_ret )
++{
++    return clCreateFromGLTexture( context, flags, target, miplevel, texture, errcode_ret );
++}
++
++static size_t transfer_size( const struct gl_mem *mem )
++{
++    return mem->width * mem->height * mem->depth * mem->element_size;
++}
++
++/* a copy has its staging buffer for itself: it may wait for events that depend on a copy in another thread */
++static struct staging *get_staging( struct gl_mem *mem, cl_int *ret )
++{
++    size_t size = transfer_size( mem );
++    struct staging *staging = InterlockedExchangePointer( (void **)&mem->context->staging, NULL );
++    struct clCreateBuffer_params params = { NULL, mem->context->context, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
++                                            size, NULL, ret };
++
++    *ret = CL_SUCCESS;
++    if (staging && staging->size >= size) return staging;
++    free_staging( staging );
++    if (!(staging = calloc( 1, sizeof(*staging) )))
++    {
++        *ret = CL_OUT_OF_HOST_MEMORY;
++        return NULL;
++    }
++    staging->size = size;
++    params.__retval = &staging->buffer;
++    OPENCL_CALL( clCreateBuffer, &params );
++    if (!*ret && !staging->buffer) *ret = CL_OUT_OF_RESOURCES;
++    if (!*ret) return staging;
++    ERR( "failed to create a host buffer of %Iu bytes for GL object %u, error %d\n", size, mem->name, *ret );
++    free( staging );
++    return NULL;
++}
++
++static void put_staging( struct gl_mem *mem, struct staging *staging )
++{
++    free_staging( InterlockedExchangePointer( (void **)&mem->context->staging, staging ));
++}
++
++/* waits for the command, then drops our reference to its event */
++static cl_int wait_event( cl_event event )
++{
++    struct clWaitForEvents_params wait = { 1, &event };
++    cl_int status = CL_COMPLETE, ret;
++    struct clGetEventInfo_params info = { event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, NULL };
++
++    ret = OPENCL_CALL( clWaitForEvents, &wait );
++    if (!ret && !OPENCL_CALL( clGetEventInfo, &info ) && status < 0) ret = status;
++    host_release_event( event );
++    return ret;
++}
++
++/* blocking map of the whole host buffer, after the command of event (if any) */
++static void *map_host_buffer( cl_command_queue queue, struct gl_mem *mem, cl_mem buffer, cl_map_flags flags, cl_event event,
++                              cl_int *ret )
++{
++    void *ptr = NULL;
++    struct clEnqueueMapBuffer_params params = { &ptr, queue, buffer, CL_TRUE, flags, 0,
++                                                transfer_size( mem ), event ? 1 : 0, event ? &event : NULL,
++                                                NULL, ret };
++
++    OPENCL_CALL( clEnqueueMapBuffer, &params );
++    if (!*ret && !ptr) *ret = CL_MAP_FAILURE;
++    return *ret ? NULL : ptr;
++}
++
++static cl_int unmap_host_buffer( cl_command_queue queue, cl_mem buffer, void *ptr, cl_event *event )
++{
++    struct clEnqueueUnmapMemObject_params params = { queue, buffer, ptr, 0, NULL, event };
++
++    return OPENCL_CALL( clEnqueueUnmapMemObject, &params );
++}
++
++static cl_int copy_host_buffer_to_mem( cl_command_queue queue, struct gl_mem *mem, cl_mem buffer, cl_uint num_events,
++                                       const cl_event *events, cl_event unmapped )
++{
++    size_t origin[3] = {0, 0, 0}, region[3] = {mem->width, mem->height, mem->depth};
++    cl_event event = NULL, *wait;
++    cl_int ret;
++
++    if (!(wait = malloc( (num_events + 1) * sizeof(*wait) ))) return CL_OUT_OF_HOST_MEMORY;
++    if (num_events) memcpy( wait, events, num_events * sizeof(*wait) );
++    wait[num_events] = unmapped;
++
++    if (mem->type == CL_GL_OBJECT_BUFFER)
++    {
++        struct clEnqueueCopyBuffer_params params = { queue, buffer, mem->mem, 0, 0, mem->width,
++                                                     num_events + 1, wait, &event };
++        ret = OPENCL_CALL( clEnqueueCopyBuffer, &params );
++    }
++    else
++    {
++        struct clEnqueueCopyBufferToImage_params params = { queue, buffer, mem->mem, 0, origin, region,
++                                                            num_events + 1, wait, &event };
++        ret = OPENCL_CALL( clEnqueueCopyBufferToImage, &params );
++    }
++    free( wait );
++    if (ret) return ret;
++    return wait_event( event );
++}
++
++static cl_int copy_mem_to_host_buffer( cl_command_queue queue, struct gl_mem *mem, cl_mem buffer, cl_uint num_events,
++                                       const cl_event *events, cl_event *event )
++{
++    size_t origin[3] = {0, 0, 0}, region[3] = {mem->width, mem->height, mem->depth};
++
++    if (mem->type == CL_GL_OBJECT_BUFFER)
++    {
++        struct clEnqueueCopyBuffer_params params = { queue, mem->mem, buffer, 0, 0, mem->width,
++                                                     num_events, events, event };
++        return OPENCL_CALL( clEnqueueCopyBuffer, &params );
++    }
++    else
++    {
++        struct clEnqueueCopyImageToBuffer_params params = { queue, mem->mem, buffer, origin, region, 0,
++                                                            num_events, events, event };
++        return OPENCL_CALL( clEnqueueCopyImageToBuffer, &params );
++    }
++}
++
++static cl_int acquire_from_staging( cl_command_queue queue, struct gl_mem *mem, cl_mem buffer, cl_uint num_events,
++                                    const cl_event *events )
++{
++    cl_event unmapped = NULL;
++    cl_int ret, gl_ret;
++    void *host;
++
++    if (!(host = map_host_buffer( queue, mem, buffer, CL_MAP_WRITE_INVALIDATE_REGION, NULL, &ret ))) return ret;
++    gl_ret = run_gl_job( mem->context, GL_JOB_READ, mem, host );
++    if ((ret = unmap_host_buffer( queue, buffer, host, &unmapped ))) return ret;
++    ret = gl_ret ? gl_ret : copy_host_buffer_to_mem( queue, mem, buffer, num_events, events, unmapped );
++    /* the copy ran after the unmap; without a copy, wait for the unmap itself */
++    if (ret) wait_event( unmapped );
++    else host_release_event( unmapped );
++    return ret;
++}
++
++static cl_int release_to_staging( cl_command_queue queue, struct gl_mem *mem, cl_mem buffer, cl_uint num_events,
++                                  const cl_event *events )
++{
++    cl_event copied = NULL, unmapped = NULL;
++    cl_int ret, gl_ret;
++    void *host;
++
++    if ((ret = copy_mem_to_host_buffer( queue, mem, buffer, num_events, events, &copied ))) return ret;
++    host = map_host_buffer( queue, mem, buffer, CL_MAP_READ, copied, &ret );
++    host_release_event( copied );
++    if (!host) return ret;
++    gl_ret = run_gl_job( mem->context, GL_JOB_WRITE, mem, host );
++    if (!(ret = unmap_host_buffer( queue, buffer, host, &unmapped ))) ret = wait_event( unmapped );
++    return gl_ret ? gl_ret : ret;
++}
++
++/* acquire: GL object -> (CPU) host buffer -> (device copy) shared object */
++static cl_int acquire_mem( cl_command_queue queue, struct gl_mem *mem, cl_uint num_events, const cl_event *events )
++{
++    struct staging *staging;
++    cl_int ret;
++
++    if (!(staging = get_staging( mem, &ret ))) return ret;
++    ret = acquire_from_staging( queue, mem, staging->buffer, num_events, events );
++    put_staging( mem, staging );
++    return ret;
++}
++
++/* release: shared object -> (device copy) host buffer -> (CPU) GL object */
++static cl_int release_mem( cl_command_queue queue, struct gl_mem *mem, cl_uint num_events, const cl_event *events )
++{
++    struct staging *staging;
++    cl_int ret;
++
++    if (!(staging = get_staging( mem, &ret ))) return ret;
++    ret = release_to_staging( queue, mem, staging->buffer, num_events, events );
++    put_staging( mem, staging );
++    return ret;
++}
++
++static cl_int enqueue_marker( cl_command_queue queue, cl_uint num_events, const cl_event *events, cl_event *event )
++{
++    struct clEnqueueMarkerWithWaitList_params params = { queue, num_events, events, event };
++    return OPENCL_CALL( clEnqueueMarkerWithWaitList, &params );
++}
++
++static cl_int enqueue_gl_objects( cl_command_queue queue, cl_uint num_objects, const cl_mem *mem_objects,
++                                  cl_uint num_events, const cl_event *events, cl_event *event, BOOL acquire )
++{
++    cl_context handle;
++    struct clGetCommandQueueInfo_params info = { queue, CL_QUEUE_CONTEXT, sizeof(handle), &handle, NULL };
++    struct gl_mem **mems = NULL;
++    cl_uint i, count = 0;
++    cl_int ret;
++
++    if (!gl_sharing_enabled()) return CL_INVALID_CONTEXT;
++    if ((!num_objects && mem_objects) || (num_objects && !mem_objects)) return CL_INVALID_VALUE;
++    if ((!num_events && events) || (num_events && !events)) return CL_INVALID_EVENT_WAIT_LIST;
++    if ((ret = OPENCL_CALL( clGetCommandQueueInfo, &info ))) return ret;
++    if (num_objects && !(mems = calloc( num_objects, sizeof(*mems) ))) return CL_OUT_OF_HOST_MEMORY;
++
++    EnterCriticalSection( &gl_cs );
++    if (!find_context( handle )) ret = CL_INVALID_CONTEXT;
++    for (i = 0; !ret && i < num_objects; i++)
++    {
++        struct gl_mem *mem = find_mem( mem_objects[i] );
++
++        if (!mem) ret = CL_INVALID_GL_OBJECT;
++        else if (mem->context->context != handle) ret = CL_INVALID_CONTEXT;
++    }
++    /* there is no error for a second acquire, or for a release without one: they have nothing to do. This also skips
++     * the repetitions in a list */
++    for (i = 0; !ret && i < num_objects; i++)
++    {
++        struct gl_mem *mem = find_mem( mem_objects[i] );
++
++        if (!mem->acquired == !acquire) continue;
++        mem->acquired = acquire;
++        mems[count++] = mem;
++    }
++    LeaveCriticalSection( &gl_cs );
++    if (ret)
++    {
++        WARN( "%s: error %d\n", acquire ? "acquire" : "release", ret );
++        free( mems );
++        return ret;
++    }
++
++    if (acquire && count) finish_current_context();
++    for (i = 0; i < count; i++)
++    {
++        if (acquire) ret = acquire_mem( queue, mems[i], num_events, events );
++        else if (mems[i]->flags != CL_MEM_READ_ONLY) ret = release_mem( queue, mems[i], num_events, events );
++        else continue;
++        if (ret) break;
++        /* the wait list applies to the first copy, each copy is complete before the next one starts */
++        num_events = 0;
++        events = NULL;
++    }
++    if (ret)
++    {
++        WARN( "%s of GL object %u failed, error %d\n", acquire ? "acquire" : "release", mems[i]->name, ret );
++        EnterCriticalSection( &gl_cs );
++        for (i = 0; acquire && i < count; i++) mems[i]->acquired = FALSE;
++        LeaveCriticalSection( &gl_cs );
++    }
++    else if (event || num_events) ret = enqueue_marker( queue, num_events, events, event );
++    free( mems );
++    return ret;
++}
++
++cl_int WINAPI clEnqueueAcquireGLObjects( cl_command_queue queue, cl_uint num_objects, const cl_mem *mem_objects,
++                                         cl_uint num_events, const cl_event *events, cl_event *event )
++{
++    TRACE( "(%p, %u, %p, %u, %p, %p)\n", queue, num_objects, mem_objects, num_events, events, event );
++    return enqueue_gl_objects( queue, num_objects, mem_objects, num_events, events, event, TRUE );
++}
++
++cl_int WINAPI clEnqueueReleaseGLObjects( cl_command_queue queue, cl_uint num_objects, const cl_mem *mem_objects,
++                                         cl_uint num_events, const cl_event *events, cl_event *event )
++{
++    TRACE( "(%p, %u, %p, %u, %p, %p)\n", queue, num_objects, mem_objects, num_events, events, event );
++    return enqueue_gl_objects( queue, num_objects, mem_objects, num_events, events, event, FALSE );
++}
++
++cl_int WINAPI clGetGLObjectInfo( cl_mem memobj, cl_gl_object_type *type, GLuint *name )
++{
++    struct gl_mem *mem;
++
++    TRACE( "(%p, %p, %p)\n", memobj, type, name );
++
++    EnterCriticalSection( &gl_cs );
++    if ((mem = find_mem( memobj )))
++    {
++        if (type) *type = mem->type;
++        if (name) *name = mem->name;
++    }
++    LeaveCriticalSection( &gl_cs );
++    return mem ? CL_SUCCESS : CL_INVALID_GL_OBJECT;
++}
++
++cl_int WINAPI clGetGLTextureInfo( cl_mem memobj, cl_gl_texture_info name, size_t size, void *value, size_t *ret_size )
++{
++    cl_int ret = CL_SUCCESS;
++    struct gl_mem *mem;
++    cl_uint data = 0;
++
++    TRACE( "(%p, %#x, %Iu, %p, %p)\n", memobj, name, size, value, ret_size );
++
++    EnterCriticalSection( &gl_cs );
++    if (!(mem = find_mem( memobj )) || mem->type == CL_GL_OBJECT_BUFFER || mem->type == CL_GL_OBJECT_RENDERBUFFER)
++        ret = CL_INVALID_GL_OBJECT;
++    else if (name == CL_GL_TEXTURE_TARGET) data = mem->target;
++    else if (name == CL_GL_MIPMAP_LEVEL) data = mem->level;
++    else if (name != CL_GL_NUM_SAMPLES) ret = CL_INVALID_VALUE;
++    LeaveCriticalSection( &gl_cs );
++    if (ret) return ret;
++
++    if (value && size < sizeof(data)) return CL_INVALID_VALUE;
++    if (value) memcpy( value, &data, sizeof(data) );
++    if (ret_size) *ret_size = sizeof(data);
++    return CL_SUCCESS;
++}
++
++static BOOL device_matches_context( cl_device_id device, const struct gl_context *context )
++{
++    struct clGetDeviceInfo_params uuid_info, vendor_info;
++    BYTE uuid[16];
++    cl_uint vendor = 0;
++
++    uuid_info = (struct clGetDeviceInfo_params){ device, CL_DEVICE_UUID_KHR, sizeof(uuid), uuid, NULL };
++    if (context->uuid_valid && !OPENCL_CALL( clGetDeviceInfo, &uuid_info ))
++        return !memcmp( uuid, context->uuid, sizeof(uuid) );
++    vendor_info = (struct clGetDeviceInfo_params){ device, CL_DEVICE_VENDOR_ID, sizeof(vendor), &vendor, NULL };
++    return context->vendor && !OPENCL_CALL( clGetDeviceInfo, &vendor_info ) && vendor == context->vendor;
++}
++
++static cl_int WINAPI clGetGLContextInfoKHR( const cl_context_properties *properties, cl_gl_context_info name,
++                                            size_t size, void *value, size_t *ret_size )
++{
++    cl_platform_id platforms[16] = {0};
++    cl_uint i, j, count, num_platforms = 0, found = 0;
++    cl_context_properties *other;
++    struct gl_context *context;
++    cl_device_id matches[16];
++    cl_int ret;
++    HGLRC hglrc;
++    HDC hdc;
++
++    TRACE( "(%p, %#x, %Iu, %p, %p)\n", properties, name, size, value, ret_size );
++
++    if (name != CL_CURRENT_DEVICE_FOR_GL_CONTEXT_KHR && name != CL_DEVICES_FOR_GL_CONTEXT_KHR) return CL_INVALID_VALUE;
++    if (!split_properties( properties, &other, &hglrc, &hdc, &ret )) return CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR;
++    for (i = 0; !ret && other[i]; i += 2)
++        if (other[i] == CL_CONTEXT_PLATFORM) platforms[num_platforms = 0] = (cl_platform_id)other[i + 1];
++    free( other );
++    if (ret) return ret;
++    if (!hglrc || !hdc) return CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR;
++    if (platforms[0]) num_platforms = 1;
++    else
++    {
++        struct clGetPlatformIDs_params params = { ARRAY_SIZE(platforms), platforms, &num_platforms };
++        if ((ret = OPENCL_CALL( clGetPlatformIDs, &params ))) return ret;
++        num_platforms = min( num_platforms, ARRAY_SIZE(platforms) );
++    }
++    if (!(context = create_gl_context( hglrc, &ret ))) return ret;
++
++    for (i = 0; i < num_platforms; i++)
++    {
++        cl_device_id devices[16];
++        struct clGetDeviceIDs_params params = { platforms[i], CL_DEVICE_TYPE_GPU, ARRAY_SIZE(devices), devices, &count };
++
++        if (OPENCL_CALL( clGetDeviceIDs, &params )) continue;
++        for (j = 0; j < min( count, ARRAY_SIZE(devices) ) && found < ARRAY_SIZE(matches); j++)
++            if (device_matches_context( devices[j], context )) matches[found++] = devices[j];
++    }
++    destroy_gl_context( context );
++
++    TRACE( "found %u device(s)\n", found );
++    if (name == CL_CURRENT_DEVICE_FOR_GL_CONTEXT_KHR) found = min( found, 1 );
++    if (value && size < found * sizeof(*matches)) return CL_INVALID_VALUE;
++    if (value) memcpy( value, matches, found * sizeof(*matches) );
++    if (ret_size) *ret_size = found * sizeof(*matches);
++    return CL_SUCCESS;
++}
++
++void *gl_get_extension_function( const char *name )
++{
++    static const struct
++    {
++        const char *name;
++        void *func;
++    }
++    functions[] =
++    {
++        {"clCreateFromGLBuffer", clCreateFromGLBuffer},
++        {"clCreateFromGLRenderbuffer", clCreateFromGLRenderbuffer},
++        {"clCreateFromGLTexture", clCreateFromGLTexture},
++        {"clCreateFromGLTexture2D", clCreateFromGLTexture2D},
++        {"clCreateFromGLTexture3D", clCreateFromGLTexture3D},
++        {"clEnqueueAcquireGLObjects", clEnqueueAcquireGLObjects},
++        {"clEnqueueReleaseGLObjects", clEnqueueReleaseGLObjects},
++        {"clGetGLContextInfoKHR", clGetGLContextInfoKHR},
++        {"clGetGLObjectInfo", clGetGLObjectInfo},
++        {"clGetGLTextureInfo", clGetGLTextureInfo},
++    };
++    unsigned int i;
++
++    if (!name || !gl_sharing_enabled()) return NULL;
++    for (i = 0; i < ARRAY_SIZE(functions); i++)
++        if (!strcmp( name, functions[i].name )) return functions[i].func;
++    return NULL;
++}
+--- a/dlls/opencl/pe_wrappers.c
++++ b/dlls/opencl/pe_wrappers.c
+@@ -21,7 +21,6 @@
+ #include "opencl_private.h"
+ #include "opencl_types.h"
+ #include "unixlib.h"
+-#include "wine/wgl.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(opencl);
+ 
+@@ -36,8 +35,18 @@
+ extern void d3d11_mem_released( cl_mem mem );
+ extern BOOL d3d11_get_mem_info( cl_mem mem, cl_uint name, size_t size, void *value, size_t *ret_size, cl_int *ret );
+ 
++/* cl_khr_gl_sharing, pe_gl.c */
++extern BOOL gl_sharing_listed(void);
++extern void *gl_get_extension_function( const char *name );
++extern cl_context gl_create_context( const cl_context_properties *properties, cl_uint num_devices,
++        const cl_device_id *devices, cl_device_type device_type, BOOL from_type,
++        void (WINAPI *pfn_notify)(const char *, const void *, size_t, void *), void *user_data, cl_int *errcode_ret );
++extern void gl_context_released( cl_context context );
++extern void gl_mem_released( cl_mem mem );
++
+ static const char d3d11_sharing[] = "cl_khr_d3d11_sharing";
+ static const char d3d10_sharing[] = "cl_khr_d3d10_sharing";
++static const char gl_sharing[] = "cl_khr_gl_sharing";
+ 
+ /* NEUTRON (VEGAS Pro 2027 offered only "Off" for GPU acceleration): the size counted for each supported extension
+  * was strlen( ext ), the length of the whole REST of the host string from that extension on, not the extension's own
+@@ -58,7 +67,7 @@
+     return enabled;
+ }
+ 
+-/* d3d11: D3D_SHARING_D3D11 and/or D3D_SHARING_D3D10, the sharing extensions we add */
++/* d3d11: D3D_SHARING_D3D11, D3D_SHARING_D3D10, D3D_SHARING_GL: the sharing extensions we add */
+ static cl_int filter_extensions( const char *unix_exts, SIZE_T size, char *win_exts, size_t *ret_size, unsigned int d3d11 )
+ {
+     char *p = win_exts;
+@@ -83,6 +92,7 @@
+     }
+     if (d3d11 & D3D_SHARING_D3D11) win_size += sizeof(d3d11_sharing);
+     if (d3d11 & D3D_SHARING_D3D10) win_size += sizeof(d3d10_sharing);
++    if (d3d11 & D3D_SHARING_GL) win_size += sizeof(gl_sharing);
+     /* NEUTRON (GitHub Neutron#82): no supported extension is "", one byte for its NUL, as a Windows ICD reports it.
+      * Rusticl's platform lists only cl_khr_icd, which is filtered out: size 0 was reported, and the NUL was then
+      * written past a buffer of that size. NEUTRON_CL_EXACT_EXT_SIZE=0 restores the old count. */
+@@ -124,6 +134,12 @@
+         memcpy( p, d3d10_sharing, sizeof(d3d10_sharing) - 1 );
+         p += sizeof(d3d10_sharing) - 1;
+     }
++    if (d3d11 & D3D_SHARING_GL)
++    {
++        if (p != win_exts) *p++ = ' ';
++        memcpy( p, gl_sharing, sizeof(gl_sharing) - 1 );
++        p += sizeof(gl_sharing) - 1;
++    }
+     *p = 0;
+ 
+     TRACE( "returning extension string %s\n", debugstr_a(win_exts) );
+@@ -830,7 +846,7 @@
+ {
+     void * ret = 0;
+     TRACE("(%s)\n",func_name);
+-    if (!(ret = d3d11_get_extension_function( func_name )))
++    if (!(ret = d3d11_get_extension_function( func_name )) && !(ret = gl_get_extension_function( func_name )))
+         FIXME("extension %s not implemented\n", debugstr_a(func_name));
+     TRACE("(%s)=%p\n",func_name, ret);
+     return ret;
+@@ -851,7 +867,7 @@
+ 
+     TRACE( "(%p, %s)\n", platform, debugstr_a(func_name) );
+ 
+-    if (!(ret = d3d11_get_extension_function( func_name )))
++    if (!(ret = d3d11_get_extension_function( func_name )) && !(ret = gl_get_extension_function( func_name )))
+         FIXME( "(%p, %s) stub!\n", platform, debugstr_a(func_name) );
+     return ret;
+ }
+@@ -937,7 +953,7 @@
+ {
+     TRACE( "(%p, %u, %p, %p, %p, %p)\n", properties, num_devices, devices, pfn_notify, user_data, errcode_ret );
+     init_notify( pfn_notify );
+-    return d3d11_create_context( properties, num_devices, devices, 0, FALSE, pfn_notify, user_data, errcode_ret );
++    return gl_create_context( properties, num_devices, devices, 0, FALSE, pfn_notify, user_data, errcode_ret );
+ }
+ 
+ 
+@@ -947,7 +963,7 @@
+ {
+     TRACE( "(%p, %s, %p, %p, %p)\n", properties, wine_dbgstr_longlong(device_type), pfn_notify, user_data, errcode_ret );
+     init_notify( pfn_notify );
+-    return d3d11_create_context( properties, 0, NULL, device_type, TRUE, pfn_notify, user_data, errcode_ret );
++    return gl_create_context( properties, 0, NULL, device_type, TRUE, pfn_notify, user_data, errcode_ret );
+ }
+ 
+ 
+@@ -958,7 +974,11 @@
+ 
+     TRACE( "(%p)\n", context );
+ 
+-    if (!(ret = OPENCL_CALL( clReleaseContext, &params ))) d3d11_context_released( context );
++    if (!(ret = OPENCL_CALL( clReleaseContext, &params )))
++    {
++        gl_context_released( context );
++        d3d11_context_released( context );
++    }
+     return ret;
+ }
+ 
+@@ -970,7 +990,11 @@
+ 
+     TRACE( "(%p)\n", memobj );
+ 
+-    if (!(ret = OPENCL_CALL( clReleaseMemObject, &params ))) d3d11_mem_released( memobj );
++    if (!(ret = OPENCL_CALL( clReleaseMemObject, &params )))
++    {
++        gl_mem_released( memobj );
++        d3d11_mem_released( memobj );
++    }
+     return ret;
+ }
+ 
+@@ -999,82 +1023,6 @@
+ }
+ 
+ 
+-cl_mem WINAPI clCreateFromGLBuffer( cl_context *context, cl_mem_flags flags, GLuint bufobj, int *errcode_ret )
+-{
+-    FIXME( "(%p, %s, %u, %p) stub!\n", context, wine_dbgstr_longlong(flags), bufobj, errcode_ret );
+-    return NULL;
+-}
+-
+-
+-cl_mem WINAPI clCreateFromGLRenderbuffer( cl_context *context,
+-        cl_mem_flags flags, GLuint renderbuffer, int *errcode_ret )
+-{
+-    FIXME( "(%p, %s, %u, %p) stub!\n", context, wine_dbgstr_longlong(flags), renderbuffer, errcode_ret );
+-    return NULL;
+-}
+-
+-
+-cl_mem WINAPI clCreateFromGLTexture( cl_context *context, cl_mem_flags flags,
+-        GLenum target, GLint miplevel, GLuint texture, cl_int *errcode_ret )
+-{
+-    FIXME( "(%p, %s, %u, %d, %u, %p) stub!\n",
+-            context, wine_dbgstr_longlong(flags), target, miplevel, texture, errcode_ret );
+-    return NULL;
+-}
+-
+-
+-cl_mem WINAPI clCreateFromGLTexture2D( cl_context *context, cl_mem_flags flags,
+-        GLenum target, GLint miplevel, GLuint texture, cl_int *errcode_ret )
+-{
+-    FIXME( "(%p, %s, %u, %d, %u, %p) stub!\n",
+-            context, wine_dbgstr_longlong(flags), target, miplevel, texture, errcode_ret );
+-    return NULL;
+-}
+-
+-
+-cl_mem WINAPI clCreateFromGLTexture3D( cl_context *context, cl_mem_flags flags,
+-        GLenum target, GLint miplevel, GLuint texture, cl_int *errcode_ret )
+-{
+-    FIXME( "(%p, %s, %u, %d, %u, %p) stub!\n",
+-            context, wine_dbgstr_longlong(flags), target, miplevel, texture, errcode_ret );
+-    return NULL;
+-}
+-
+-
+-cl_int WINAPI clEnqueueAcquireGLObjects( cl_command_queue queue, cl_uint num_objects, const cl_mem *mem_objects,
+-        cl_uint num_events_in_wait_list, const cl_event *event_wait_list, cl_event *event )
+-{
+-    FIXME( "(%p, %u, %p, %u, %p, %p) stub!\n",
+-            queue, num_objects, mem_objects, num_events_in_wait_list, event_wait_list, event );
+-    return CL_INVALID_DEVICE;
+-}
+-
+-
+-cl_int WINAPI clEnqueueReleaseGLObjects( cl_command_queue queue, cl_uint num_objects, const cl_mem *mem_objects,
+-        cl_uint num_events_in_wait_list, const cl_event *event_wait_list, cl_event *event )
+-{
+-    FIXME( "(%p, %u, %p, %u, %p, %p) stub!\n",
+-            queue, num_objects, mem_objects, num_events_in_wait_list, event_wait_list, event );
+-    return CL_INVALID_DEVICE;
+-}
+-
+-
+-cl_int WINAPI clGetGLObjectInfo( cl_mem memobj, cl_gl_object_type *gl_object_type, GLuint *gl_object_name )
+-{
+-    FIXME( "(%p, %p, %p) stub!\n", memobj, gl_object_type, gl_object_name );
+-    return CL_INVALID_DEVICE;
+-}
+-
+-
+-cl_int WINAPI clGetGLTextureInfo( cl_mem memobj, cl_gl_texture_info param_name,
+-        size_t param_value_size, void *param_value, size_t param_value_size_ret )
+-{
+-    FIXME( "(%p, %#x, %Iu, %p, %Iu) stub!\n",
+-            memobj, param_name, param_value_size, param_value, param_value_size_ret );
+-    return CL_INVALID_DEVICE;
+-}
+-
+-
+ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+ {
+     if (reason == DLL_PROCESS_ATTACH)

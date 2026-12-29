@@ -287,6 +287,7 @@ static unsigned int find_nodes(struct va_node *nodes, unsigned int max)
         node->device_id = read_hex(path);
         TRACE("%s: PCI %04x:%04x", de->d_name, node->vendor_id, node->device_id);
         if (node->vendor_id != VAENC_VENDOR_ID && !any) continue;
+        if (!vkenc_gpu_wanted(node->vendor_id, node->device_id)) continue;
         snprintf(node->path, sizeof(node->path), "/dev/dri/renderD%u", minor);
         node->minor = minor;
         count++;

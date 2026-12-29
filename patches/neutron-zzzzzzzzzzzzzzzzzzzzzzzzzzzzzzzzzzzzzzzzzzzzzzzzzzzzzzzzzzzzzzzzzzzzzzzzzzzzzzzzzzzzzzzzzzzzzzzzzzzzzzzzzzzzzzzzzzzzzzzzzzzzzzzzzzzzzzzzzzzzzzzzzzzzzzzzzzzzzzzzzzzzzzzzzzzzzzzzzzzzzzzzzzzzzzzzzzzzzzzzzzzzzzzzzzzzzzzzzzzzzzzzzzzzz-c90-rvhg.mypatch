@@ -1,0 +1,540 @@
+user32, shell32, explorer: a window that never reads its messages no longer freezes the folder window that opens a file
+
+Report: "when I click on file and tell it to show the file in the Explorer, it opens Wine Eplorer and if I double click on
+file both Premiere and Explorere freeze."
+
+Mechanism (measured, runtimes 256 and 267, Premiere Pro 2026, KDE and GNOME). Double-clicking a file whose type opens
+through DDE (.png, .jpg, .gif: Wine's own Internet Explorer entries) calls DdeConnect() on the thread of the folder window.
+DdeConnect() sends WM_DDE_INITIATE to every top-level window with SMTO_ABORTIFHUNG and no time limit, and SMTO_ABORTIFHUNG
+is only checked when a message is sent. A running Premiere has 6 to 8 top-level windows whose threads never read messages
+(a CoolType helper thread, DXVK's helper windows in the CEP processes, their IME windows), so the call never returned.
+
+Windows 11 (build 26200, one run per case, a service that nobody offers): DdeConnect() returns after 16 ms without silent
+windows, after 30.0 s with one, after 45.0 s with four new ones and after 30.0 s with four that had been silent for 7 s.
+So it does give up, after 30 to 45 seconds, and does not leave out a window that was silent before the call.
+
+- user32: DdeConnect() asks all threads at once whether they read messages (WM_NULL with a callback), sends
+  WM_DDE_INITIATE to the windows of a thread as soon as it answers, and stops at the first conversation. Silent threads
+  are waited for up to 30 seconds, for all of them together. A program that is only busy is still reached: with a limit of
+  5 seconds, ShellExecute() on a document of a program that was busy for 10 seconds started the program a second time, and
+  after 20 seconds the document was lost (error 1156).
+- shell32: a folder view opens files from a thread of its own, so the window keeps working while a program starts. This is
+  what keeps the folder window usable; the 30 seconds above only delay the program that is being started.
+- shell32: SHOpenFolderAndSelectItems() waits at most 5 seconds for the folder window to take the selection. It normally
+  runs on the user interface thread of the application.
+- explorer: IShellWindows::FindWindowSW() leaves out windows that no longer exist. After a frozen folder window was killed,
+  "Reveal in Explorer" of the same folder did nothing until the application was started again.
+
+An application that calls ShellExecute() itself for a type with a ddeexec entry, while a silent window exists and the
+program of the type does not run, waits up to 30 seconds, as on Windows (without the patch: for good).
+
+Kill switch NEUTRON_REVEAL_NOHANG=0 (all four parts).
+
+
+--- a/dlls/shell32/shlfolder.c
++++ b/dlls/shell32/shlfolder.c
+@@ -645,6 +645,7 @@
+     unsigned char *ptr;
+     IShellWindows *sw;
+     BOOL ret = FALSE;
++    WCHAR nohang[4];
+     HRESULT hr;
+     LONG hwnd;
+ 
+@@ -759,7 +760,17 @@
+     memcpy(cds.lpData, &child_count, sizeof(child_count));
+ 
+     SetForegroundWindow(GetAncestor((HWND)(LONG_PTR)hwnd, GA_ROOT));
+-    ret = SendMessageW((HWND)(LONG_PTR)hwnd, WM_COPYDATA, 0, (LPARAM)&cds);
++    if (GetEnvironmentVariableW(L"NEUTRON_REVEAL_NOHANG", nohang, ARRAY_SIZE(nohang)) == 1 && nohang[0] == '0')
++        ret = SendMessageW((HWND)(LONG_PTR)hwnd, WM_COPYDATA, 0, (LPARAM)&cds);
++    else
++    {
++        /* NEUTRON reveal-nohang: this is usually the user interface thread of an application. A folder
++         * window that does not read its messages must not stop it for good. */
++        DWORD_PTR result = 0;
++
++        if (SendMessageTimeoutW((HWND)(LONG_PTR)hwnd, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG, 5000, &result))
++            ret = !!result;
++    }
+     hr = ret ? S_OK : E_FAIL;
+ 
+ done:
+--- a/dlls/shell32/shlview.c
++++ b/dlls/shell32/shlview.c
+@@ -1058,6 +1058,71 @@
+ 
+ }
+ 
++/* NEUTRON reveal-nohang: starting a program can take long (DDE, a program that is slow to come up), and
++ * the thread of a folder window that waits for it neither paints nor answers other programs. Start the
++ * files from a thread of their own. NEUTRON_REVEAL_NOHANG=0 starts them on the window's thread. */
++struct neutron_open_files
++{
++    HMODULE      module;
++    WCHAR        dir[MAX_PATH];
++    unsigned int count;
++    ITEMIDLIST  *pidls[1];
++};
++
++static void neutron_open_files( struct neutron_open_files *files )
++{
++    SHELLEXECUTEINFOW info;
++    unsigned int i;
++
++    for (i = 0; i < files->count; i++)
++    {
++        memset( &info, 0, sizeof(info) );
++        info.cbSize      = sizeof(info);
++        info.fMask       = SEE_MASK_INVOKEIDLIST;
++        info.lpDirectory = files->dir[0] ? files->dir : NULL;
++        info.nShow       = SW_NORMAL;
++        info.lpIDList    = files->pidls[i];
++        ShellExecuteExW( &info );    /* Discard error/success info */
++        ILFree( files->pidls[i] );
++    }
++}
++
++static DWORD WINAPI neutron_open_files_thread( void *arg )
++{
++    struct neutron_open_files *files = arg;
++    HMODULE module = files->module;
++    HRESULT hr = CoInitializeEx( NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE );
++
++    neutron_open_files( files );
++    free( files );
++    if (SUCCEEDED(hr)) CoUninitialize();
++    FreeLibraryAndExitThread( module, 0 );
++}
++
++static void neutron_start_files( struct neutron_open_files *files )
++{
++    WCHAR value[4];
++    HANDLE thread;
++
++    if (!files->count)
++    {
++        free( files );
++        return;
++    }
++    if (!(GetEnvironmentVariableW( L"NEUTRON_REVEAL_NOHANG", value, ARRAY_SIZE(value) ) == 1 && value[0] == '0')
++        && GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)neutron_start_files, &files->module ))
++    {
++        if ((thread = CreateThread( NULL, 0, neutron_open_files_thread, files, 0, NULL )))
++        {
++            CloseHandle( thread );
++            return;
++        }
++        FreeLibrary( files->module );
++    }
++    neutron_open_files( files );
++    free( files );
++}
++
+ /**********************************************************
+  *	ShellView_OpenSelectedItems()
+  */
+@@ -1072,6 +1137,7 @@
+ 	LPCITEMIDLIST parent_pidl;
+ 	WCHAR parent_path[MAX_PATH];
+ 	LPCWSTR parent_dir = NULL;
++	struct neutron_open_files *files;
+ 	SFGAOF attribs;
+ 	int i;
+ 
+@@ -1113,33 +1179,24 @@
+ 	  parent_dir = parent_path;
+ 	}
+ 
+-	for (i = pIDList->cidl; i > 0; --i)
++	if ((files = calloc(1, offsetof(struct neutron_open_files, pidls[pIDList->cidl]))))
+ 	{
+-	  LPCITEMIDLIST pidl;
+-
+-	  pidl = (LPCITEMIDLIST)((LPBYTE)pIDList+pIDList->aoffset[i]);
+-
+-	  attribs = SFGAO_FOLDER;
+-	  hr = IShellFolder_GetAttributesOf(This->pSFParent, 1, &pidl, &attribs);
++	  if (parent_dir) lstrcpyW(files->dir, parent_dir);
+ 
+-	  if (SUCCEEDED(hr) && ! (attribs & SFGAO_FOLDER))
++	  for (i = pIDList->cidl; i > 0; --i)
+ 	  {
+-	    SHELLEXECUTEINFOW shexinfo;
++	    LPCITEMIDLIST pidl;
+ 
+-	    shexinfo.cbSize = sizeof(SHELLEXECUTEINFOW);
+-	    shexinfo.fMask = SEE_MASK_INVOKEIDLIST;	/* SEE_MASK_IDLIST is also possible. */
+-	    shexinfo.hwnd = NULL;
+-	    shexinfo.lpVerb = NULL;
+-	    shexinfo.lpFile = NULL;
+-	    shexinfo.lpParameters = NULL;
+-	    shexinfo.lpDirectory = parent_dir;
+-	    shexinfo.nShow = SW_NORMAL;
+-	    shexinfo.lpIDList = ILCombine(parent_pidl, pidl);
++	    pidl = (LPCITEMIDLIST)((LPBYTE)pIDList+pIDList->aoffset[i]);
+ 
+-	    ShellExecuteExW(&shexinfo);    /* Discard error/success info */
++	    attribs = SFGAO_FOLDER;
++	    hr = IShellFolder_GetAttributesOf(This->pSFParent, 1, &pidl, &attribs);
+ 
+-            ILFree(shexinfo.lpIDList);
++	    if (SUCCEEDED(hr) && ! (attribs & SFGAO_FOLDER) &&
++	        (files->pidls[files->count] = ILCombine(parent_pidl, pidl)))
++	      files->count++;
+ 	  }
++	  neutron_start_files(files);
+ 	}
+ 
+ 	GlobalUnlock(stgm.hGlobal);
+--- a/dlls/user32/dde_client.c
++++ b/dlls/user32/dde_client.c
+@@ -33,6 +33,149 @@
+ const char WDML_szClientConvClassA[] = "WineDdeClientA";
+ const WCHAR WDML_szClientConvClassW[] = L"WineDdeClientW";
+ 
++/* NEUTRON reveal-nohang: a conversation starts with WM_DDE_INITIATE sent to every top-level window.
++ * One window whose thread never reads its messages (a hidden helper window of a worker thread is
++ * enough, and large apps have several) kept DdeConnect(), and with it the ShellExecute() call that
++ * opens a document through DDE, waiting for good: SMTO_ABORTIFHUNG is only checked when the message
++ * is sent.
++ *
++ * Ask every thread that owns a top-level window at the same time whether it reads its messages, and
++ * send WM_DDE_INITIATE to the windows of each thread as soon as it answers. Stop at the first window
++ * that opens a conversation. A thread that stays silent is waited for up to 30 seconds, for all of
++ * them together: it can be a program that is busy, for example with loading a document, and that
++ * offers the service. Windows 11 gives up after 30 to 45 seconds (measured with 1 and 4 silent
++ * windows), and does not leave out a window that was already silent before the call.
++ * NEUTRON_REVEAL_NOHANG=0 restores the plain broadcast. */
++#define NEUTRON_DDE_TIMEOUT 30000
++
++struct neutron_dde_ping
++{
++    LONG  ref;       /* one for the list, one for the callback of a thread that has not answered */
++    DWORD tid;
++    BOOL  answered;
++};
++
++struct neutron_dde_target
++{
++    HWND hwnd;       /* NULL once WM_DDE_INITIATE was sent */
++    struct neutron_dde_ping *ping;
++};
++
++struct neutron_dde_targets
++{
++    struct neutron_dde_target *list;
++    unsigned int count, size;
++};
++
++static BOOL neutron_dde_nohang(void)
++{
++    WCHAR value[4];
++    DWORD len = GetEnvironmentVariableW( L"NEUTRON_REVEAL_NOHANG", value, ARRAY_SIZE(value) );
++    return len != 1 || value[0] != '0';
++}
++
++static void neutron_dde_release_ping( struct neutron_dde_ping *ping )
++{
++    if (!InterlockedDecrement( &ping->ref )) free( ping );
++}
++
++static void CALLBACK neutron_dde_answered( HWND hwnd, UINT msg, ULONG_PTR data, LRESULT result )
++{
++    struct neutron_dde_ping *ping = (struct neutron_dde_ping *)data;
++
++    ping->answered = TRUE;
++    neutron_dde_release_ping( ping );
++}
++
++static BOOL CALLBACK neutron_dde_add_target( HWND hwnd, LPARAM lparam )
++{
++    struct neutron_dde_targets *targets = (struct neutron_dde_targets *)lparam;
++    DWORD tid = GetWindowThreadProcessId( hwnd, NULL );
++    struct neutron_dde_ping *ping = NULL;
++    unsigned int i;
++
++    if (!tid) return TRUE;
++    if (targets->count == targets->size)
++    {
++        unsigned int size = max( 64, targets->size * 2 );
++        struct neutron_dde_target *list = realloc( targets->list, size * sizeof(*list) );
++
++        if (!list) return FALSE;
++        targets->list = list;
++        targets->size = size;
++    }
++    for (i = 0; i < targets->count && !ping; i++)
++        if (targets->list[i].ping->tid == tid) ping = targets->list[i].ping;
++    if (ping) ping->ref++;
++    else
++    {
++        if (!(ping = malloc( sizeof(*ping) ))) return FALSE;
++        ping->ref = 2;
++        ping->tid = tid;
++        ping->answered = FALSE;
++        if (!SendMessageCallbackW( hwnd, WM_NULL, 0, 0, neutron_dde_answered, (ULONG_PTR)ping ))
++        {
++            free( ping );  /* the window is gone, there will be no answer */
++            return TRUE;
++        }
++    }
++    targets->list[targets->count].hwnd = hwnd;
++    targets->list[targets->count].ping = ping;
++    targets->count++;
++    return TRUE;
++}
++
++/* the WM_DDE_ACK of a server has set the window of the conversation */
++static BOOL neutron_dde_connected( HWND client )
++{
++    WDML_CONV *conv = WDML_GetConvFromWnd( client );
++    return conv && conv->hwndServer;
++}
++
++static void neutron_dde_initiate( HWND client, LPARAM lparam )
++{
++    struct neutron_dde_targets targets = {0};
++    DWORD start = GetTickCount(), elapsed = 0;
++    BOOL silent = TRUE, connected = FALSE, sent;
++    unsigned int i;
++    MSG msg;
++
++    EnumWindows( neutron_dde_add_target, (LPARAM)&targets );
++    while (silent && !connected && elapsed < NEUTRON_DDE_TIMEOUT)
++    {
++        silent = sent = FALSE;
++        /* the answers, like any other sent message, are handled inside PeekMessage() */
++        PeekMessageW( &msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
++        for (i = 0; i < targets.count && !connected; i++)
++        {
++            struct neutron_dde_target *target = &targets.list[i];
++
++            if (!target->hwnd) continue;
++            if (!target->ping->answered)
++            {
++                silent = TRUE;
++                continue;
++            }
++            if ((elapsed = GetTickCount() - start) >= NEUTRON_DDE_TIMEOUT) break;
++            SendMessageTimeoutW( target->hwnd, WM_DDE_INITIATE, (WPARAM)client, lparam,
++                                 SMTO_ABORTIFHUNG, NEUTRON_DDE_TIMEOUT - elapsed, NULL );
++            target->hwnd = 0;
++            sent = TRUE;
++            connected = neutron_dde_connected( client );
++        }
++        elapsed = GetTickCount() - start;
++        /* an answer can also have come in while SendMessageTimeoutW() waited: look again before waiting */
++        if (silent && !sent && !connected && elapsed < NEUTRON_DDE_TIMEOUT)
++        {
++            NtUserMsgWaitForMultipleObjectsEx( 0, NULL, NEUTRON_DDE_TIMEOUT - elapsed, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE );
++            elapsed = GetTickCount() - start;
++        }
++    }
++    if (silent && !connected) WARN( "threads that do not read their messages, stopped after %lu ms\n", elapsed );
++    for (i = 0; i < targets.count; i++) neutron_dde_release_ping( targets.list[i].ping );
++    free( targets.list );
++}
++
+ /******************************************************************************
+  * DdeConnectList [USER32.@]  Establishes conversation with DDE servers
+  *
+@@ -165,8 +308,11 @@
+     }
+ 
+     /* note: sent messages shall not use packing */
+-    SendMessageTimeoutW( HWND_BROADCAST, WM_DDE_INITIATE, (WPARAM)hwndClient, MAKELPARAM(aSrv, aTpc),
+-                         SMTO_ABORTIFHUNG, 0, NULL );
++    if (neutron_dde_nohang())
++        neutron_dde_initiate( hwndClient, MAKELPARAM(aSrv, aTpc) );
++    else
++        SendMessageTimeoutW( HWND_BROADCAST, WM_DDE_INITIATE, (WPARAM)hwndClient, MAKELPARAM(aSrv, aTpc),
++                             SMTO_ABORTIFHUNG, 0, NULL );
+ 
+     pInstance = WDML_GetInstance(idInst);
+     if (!pInstance)
+--- a/dlls/user32/tests/dde.c
++++ b/dlls/user32/tests/dde.c
+@@ -2705,6 +2705,148 @@
+     CloseHandle(client);
+ }
+ 
++static DWORD WINAPI hung_window_thread(void *arg)
++{
++    HANDLE *events = arg;
++    HWND hwnd = CreateWindowA("static", "hung", WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, 0, 0, 0, NULL);
++
++    ok(hwnd != NULL, "CreateWindow failed\n");
++    SetEvent(events[0]);
++    WaitForSingleObject(events[1], 120000);  /* never looks at its messages */
++    DestroyWindow(hwnd);
++    return 0;
++}
++
++static HDDEDATA CALLBACK busy_server_callback(UINT type, UINT fmt, HCONV conv, HSZ hsz1, HSZ hsz2,
++                                              HDDEDATA data, ULONG_PTR data1, ULONG_PTR data2)
++{
++    return type == XTYP_CONNECT ? (HDDEDATA)TRUE : NULL;
++}
++
++static LRESULT WINAPI slow_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    if (msg == WM_DDE_INITIATE) Sleep(1000);
++    return DefWindowProcA(hwnd, msg, wparam, lparam);
++}
++
++/* answers soon, but takes a second for WM_DDE_INITIATE */
++static DWORD WINAPI slow_window_thread(void *arg)
++{
++    HANDLE *events = arg;
++    DWORD end = GetTickCount() + 60000;
++    HWND hwnd = CreateWindowA("static", "slow", WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, 0, 0, 0, NULL);
++    MSG msg;
++
++    SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)slow_window_proc);
++    SetEvent(events[0]);
++    Sleep(300);
++    while (GetTickCount() < end && MsgWaitForMultipleObjects(1, &events[1], FALSE, 1000, QS_ALLINPUT) != WAIT_OBJECT_0)
++        while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
++    DestroyWindow(hwnd);
++    return 0;
++}
++
++static DWORD busy_server_delay;
++
++/* offers a service, but is busy for a while before it reads messages */
++static DWORD WINAPI busy_server_thread(void *arg)
++{
++    HANDLE *events = arg;
++    DWORD inst = 0, end;
++    HSZ service;
++    MSG msg;
++
++    DdeInitializeA(&inst, busy_server_callback, 0, 0);
++    service = DdeCreateStringHandleA(inst, "BusyService", CP_WINANSI);
++    ok(DdeNameService(inst, service, 0, DNS_REGISTER) != NULL, "DdeNameService failed\n");
++    SetEvent(events[0]);
++    Sleep(busy_server_delay);
++    end = GetTickCount() + 60000;
++    while (GetTickCount() < end && MsgWaitForMultipleObjects(1, &events[1], FALSE, 1000, QS_ALLINPUT) != WAIT_OBJECT_0)
++        while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
++    DdeFreeStringHandle(inst, service);
++    DdeUninitialize(inst);
++    return 0;
++}
++
++/* A window that never reads its messages must not keep DdeConnect() waiting for good. Windows 11 returns after
++ * 30 to 45 seconds. A server that is busy for less than that is reached, with or without such windows. */
++static void test_connect_hung_window(void)
++{
++    HANDLE events[2], threads[2], server, server_exit[2], slow;
++    DWORD inst = 0, start, elapsed, i;
++    HSZ service, topic;
++    HCONV conv;
++    UINT ret;
++
++    events[0] = CreateEventA(NULL, FALSE, FALSE, NULL);
++    events[1] = CreateEventA(NULL, TRUE, FALSE, NULL);
++    for (i = 0; i < ARRAY_SIZE(threads); i++)
++    {
++        threads[i] = CreateThread(NULL, 0, hung_window_thread, events, 0, NULL);
++        WaitForSingleObject(events[0], 10000);
++    }
++
++    ret = DdeInitializeA(&inst, client_ddeml_callback, APPCMD_CLIENTONLY, 0);
++    ok(ret == DMLERR_NO_ERROR, "Expected DMLERR_NO_ERROR, got %x\n", ret);
++    service = DdeCreateStringHandleA(inst, "NoSuchService", CP_WINANSI);
++    topic = DdeCreateStringHandleA(inst, "NoSuchTopic", CP_WINANSI);
++    start = GetTickCount();
++    conv = DdeConnect(inst, service, topic, NULL);
++    elapsed = GetTickCount() - start;
++    ok(!conv, "got a conversation\n");
++    ok(DdeGetLastError(inst) == DMLERR_NO_CONV_ESTABLISHED, "wrong error\n");
++    ok(elapsed < 60000, "DdeConnect took %lu ms\n", elapsed);
++    trace("DdeConnect returned after %lu ms\n", elapsed);
++    DdeFreeStringHandle(inst, service);
++
++    /* the server answers while the client is waiting for another window */
++    server_exit[0] = events[0];
++    server_exit[1] = CreateEventA(NULL, TRUE, FALSE, NULL);
++    slow = CreateThread(NULL, 0, slow_window_thread, server_exit, 0, NULL);
++    WaitForSingleObject(events[0], 10000);
++    busy_server_delay = 800;
++    server = CreateThread(NULL, 0, busy_server_thread, server_exit, 0, NULL);
++    WaitForSingleObject(events[0], 10000);
++    service = DdeCreateStringHandleA(inst, "BusyService", CP_WINANSI);
++    start = GetTickCount();
++    conv = DdeConnect(inst, service, topic, NULL);
++    elapsed = GetTickCount() - start;
++    ok(conv != NULL, "no conversation, error %#x, %lu ms\n", DdeGetLastError(inst), elapsed);
++    ok(elapsed < 15000, "DdeConnect took %lu ms\n", elapsed);
++    trace("DdeConnect next to a slow window returned after %lu ms\n", elapsed);
++    if (conv) DdeDisconnect(conv);
++    DdeFreeStringHandle(inst, service);
++    SetEvent(server_exit[1]);
++    WaitForSingleObject(server, 10000);
++    WaitForSingleObject(slow, 10000);
++    CloseHandle(server);
++    CloseHandle(slow);
++    CloseHandle(server_exit[1]);
++
++    busy_server_delay = 7000;
++    server = CreateThread(NULL, 0, busy_server_thread, events, 0, NULL);
++    WaitForSingleObject(events[0], 10000);
++    service = DdeCreateStringHandleA(inst, "BusyService", CP_WINANSI);
++    start = GetTickCount();
++    conv = DdeConnect(inst, service, topic, NULL);
++    elapsed = GetTickCount() - start;
++    ok(conv != NULL, "no conversation with a server that was busy, error %#x, %lu ms\n", DdeGetLastError(inst), elapsed);
++    trace("DdeConnect to a busy server returned after %lu ms\n", elapsed);
++    if (conv) DdeDisconnect(conv);
++    DdeFreeStringHandle(inst, service);
++    DdeFreeStringHandle(inst, topic);
++    DdeUninitialize(inst);
++
++    SetEvent(events[1]);
++    WaitForMultipleObjects(ARRAY_SIZE(threads), threads, TRUE, 10000);
++    WaitForSingleObject(server, 10000);
++    CloseHandle(server);
++    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle(threads[i]);
++    CloseHandle(events[0]);
++    CloseHandle(events[1]);
++}
++
+ START_TEST(dde)
+ {
+     int argc;
+@@ -2727,6 +2869,7 @@
+     }
+ 
+     test_initialisation();
++    test_connect_hung_window();
+ 
+     DdeInitializeW(&dde_inst, client_ddeml_callback, APPCMD_CLIENTONLY, 0);
+ 
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -1563,6 +1563,12 @@
+     return E_NOTIMPL;
+ }
+ 
++static BOOL neutron_keep_dead_windows(void)
++{
++    WCHAR value[4];
++    return GetEnvironmentVariableW(L"NEUTRON_REVEAL_NOHANG", value, ARRAY_SIZE(value)) == 1 && value[0] == '0';
++}
++
+ static HRESULT WINAPI shellwindows_FindWindowSW(IShellWindows *iface, VARIANT *location,
+         VARIANT *root, int class, LONG *hwnd, int options, IDispatch **disp)
+ {
+@@ -1596,7 +1602,9 @@
+ 
+     for (i = 0; i < sw->count; ++i)
+     {
+-        if (sw->windows[i].class == class && ILIsEqual(V_ARRAY(location)->pvData, sw->windows[i].pidl))
++        /* NEUTRON reveal-nohang: a folder window that was killed never revoked its entry */
++        if (sw->windows[i].class == class && ILIsEqual(V_ARRAY(location)->pvData, sw->windows[i].pidl)
++                && (neutron_keep_dead_windows() || IsWindow((HWND)(LONG_PTR)sw->windows[i].hwnd)))
+         {
+             *hwnd = sw->windows[i].hwnd;
+             LeaveCriticalSection(&sw->cs);
