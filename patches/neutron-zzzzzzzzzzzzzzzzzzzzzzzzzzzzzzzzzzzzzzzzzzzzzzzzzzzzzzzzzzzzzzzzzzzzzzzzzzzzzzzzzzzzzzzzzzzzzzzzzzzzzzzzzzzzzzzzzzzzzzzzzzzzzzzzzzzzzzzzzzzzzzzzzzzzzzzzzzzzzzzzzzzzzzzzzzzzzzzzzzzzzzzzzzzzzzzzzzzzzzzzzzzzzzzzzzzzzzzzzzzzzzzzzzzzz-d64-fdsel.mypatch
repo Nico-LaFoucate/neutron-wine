@@ -1,0 +1,463 @@
+shell32, comdlg32, comctl32: selecting a range of files in the file dialogs takes a moment, not a minute
+
+Shift+End over 500 files took 42 s in the new-style dialog (IFileDialog) and 3.7 s in the old one (GetOpenFileName); over 1,000 files 11.3 s in the old one. Clicking on another file afterwards took the same time again.
+
+Cause (measured with timers in a test build, 500 files). The list reports every row that changes, and the view passes each report to the dialog, which reads the whole selection, builds the text for the name field from
+all names and writes it. For n files that is n * n names.
+  new dialog: 40.7 of 41.3 s is that; 37.3 s of it are the questions to shell items (folder or not? name?), each of which reads the Unix folder again (see d58), 3.4 s writing the ever longer text into the name field.
+  old dialog: 3.4 of 3.7 s is writing the text; it asks the open folder, that is why it was faster.
+
+Fix.
+1. The new dialog asks the folder that the view has open for the names of the selection, as d58 does for the filter. Not when it picks folders. (The shell items were also not released there for skipped items; they are now.)
+2. A range comes out of one message to the list. The view now sees each message to its list begin and end. The first 4 changes of a message are reported one by one as before, as long as at most 64 files are
+selected; the other changes are followed by one report. That one is made before the list returns from the message, and before the view passes on anything else that the list says (click, double click, key, drag, rename, focus), so that
+nobody can ask in between and get an old answer. A click, a click with Ctrl, an arrow key, also with Shift, make at most 3 changes on 11.10-278 and are exactly as before.
+3. While a rubber band scrolls the list, the steps come from a timer outside any message. A list with our look (LVS_EX_NEUTRON_SHELL) now sends itself a private message for the step, so that rule 2 holds there too.
+Only in Neutron's two file dialogs. Explorer windows and programs that host the view themselves are as before. The old dialog now always tells the view that it is a file dialog, also when the program brings a hook or a template;
+whether it takes dropped files is decided as before.
+
+What Windows sends for a range is not known here. The number of OnSelectionChange / CDN_SELCHANGE for a range is now at most 5 for each message instead of one per file; the last one always has the final selection.
+
+Also: the date column of a file that is added while the dialog is open showed random text or a year like 29,574, because a failed conversion left the time uninitialized. It is empty now.
+
+How tested. Nested KWin, software rendering, real key and mouse input, medians of 5 runs (one run for the 42 s and the 11.3 s), load below 0.5; Shift+End, then a click on another file:
+  files                         11.10-278            now
+  500, new dialog               41.6 s / 41.6 s      0.02 s / 0.02 s
+  500, old dialog               3.7 s / 3.7 s        0.02 s / 0.02 s
+  1,000, old dialog             11.3 s / 11.1 s      0.04 s / 0.03 s
+  5,000, both                   not measured         1.1 to 1.2 s / 0.13 s
+The 1.2 s are nearly all the painting of the 95,000 characters in the name field; with d60 it is 0.16 s. Rubber band that scrolls through 5,000 files, old dialog: longest pause 0.07 s (before, 1,000 files: 2.5 s).
+Events, 60 actions in three dialogs, 64 and 32 bit, the program asks for the selection in each event: 52 the same as 278, 6 with fewer events and the same last state, 2 (a drag that starts on a file) differ from 278 but not from d58: that is
+the drop from d57. With the kill switch all are as d58. Returned files: 5,000 of 5,000 in both dialogs, 64 and 32 bit. Change of filter and folder with a selection, and closing the dialog inside an event: works.
+Not tested: a network drive, a graphics card, a real desk, real programs.
+Not solved: after Open the new dialog still needs seconds for thousands of files, on 278 as well (same code), because it asks shell items again.
+Kill switch: NEUTRON_FD_FASTSELECT=0 (every change is reported and read as before). Modules: shell32.dll, comdlg32.dll, comctl32.dll and comctl32_v6.dll, x86_64 and i386. Goes on top of d57 and d58.
+
+--- a/dlls/comctl32/listview.c
++++ b/dlls/comctl32/listview.c
+@@ -4489,7 +4489,10 @@
+         ((coords.x >= infoPtr->rcList.right) && (scroll & SCROLL_RIGHT)) ||
+         ((coords.y >= infoPtr->rcList.bottom) && (scroll & SCROLL_DOWN)))
+     {
+-        LISTVIEW_MarqueeHighlight(infoPtr, &coords, scroll);
++        if (infoPtr->dwLvExStyle & LVS_EX_NEUTRON_SHELL)
++            SendMessageW(infoPtr->hwndSelf, LVM_NEUTRON_BANDSTEP, scroll, (LPARAM)&coords);
++        else
++            LISTVIEW_MarqueeHighlight(infoPtr, &coords, scroll);
+     }
+ }
+ 
+@@ -13431,6 +13434,11 @@
+ 
+   switch (uMsg)
+   {
++  case LVM_NEUTRON_BANDSTEP:
++    if (!(infoPtr->dwLvExStyle & LVS_EX_NEUTRON_SHELL) || !infoPtr->bMarqueeSelect) return 0;
++    LISTVIEW_MarqueeHighlight(infoPtr, (POINT *)lParam, wParam);
++    return 0;
++
+   case LVM_APPROXIMATEVIEWRECT:
+     return LISTVIEW_ApproximateViewRect(infoPtr, (INT)wParam,
+                                         LOWORD(lParam), HIWORD(lParam));
+--- a/dlls/comdlg32/filedlgbrowser.c
++++ b/dlls/comdlg32/filedlgbrowser.c
+@@ -151,7 +151,8 @@
+  */
+ 
+ /*
+- * NEUTRON fd-drop: INeutronFileDialog, which tells the view that the dialog takes the drops. This dialog shows no pictures.
++ * NEUTRON fd-drop, fd-select: INeutronFileDialog, which tells the view that it is in a file dialog of ours, and whether the
++ * dialog takes the drops: not if the program brings a hook or a template. This dialog shows no pictures.
+  */
+ static inline IShellBrowserImpl *impl_from_INeutronFileDialog(INeutronFileDialog *iface)
+ {
+@@ -185,7 +186,8 @@
+ 
+ static HRESULT WINAPI IShellBrowserImpl_INeutronFileDialog_HandlesDrop(INeutronFileDialog *iface)
+ {
+-    return S_OK;    /* only given out if so */
++    FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(impl_from_INeutronFileDialog(iface)->hwndOwner);
++    return fodInfos && fodInfos->drop_target ? S_OK : S_FALSE;
+ }
+ 
+ static const INeutronFileDialogVtbl IShellBrowserImpl_INeutronFileDialog_Vtbl =
+@@ -248,8 +250,6 @@
+         *ppvObj = &This->IServiceProvider_iface;
+     else if(IsEqualIID(riid, &IID_INeutronFileDialog)) /* NEUTRON fd-drop */
+     {
+-        FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(This->hwndOwner);
+-        if (!fodInfos || !fodInfos->drop_target) return E_NOINTERFACE;
+         *ppvObj = &This->INeutronFileDialog_iface;
+     }
+ 
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -513,9 +513,50 @@
+     return SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME, This->set_filename);
+ }
+ 
++static BOOL neutron_env_on(const char *name, int *cache);
++
++/*
++ * NEUTRON fd-include: the view asks once for every file. A shell item knows its whole ID list only, so each question to it binds
++ * every folder of the path again, from the desktop down, and each of those looks for its desktop.ini; where there is none, that
++ * reads the whole Unix folder (names are compared without regard to case). For n files that was n * n directory entries,
++ * twice. The view has the folder open: ask that one, as the old dialog does (filedlgbrowser.c). They are the two
++ * calls that the shell item makes in the end, so that the answers are the same ones. S_FALSE: the view did not give its folder.
++ * Kill switch NEUTRON_FD_FASTFILTER=0; for the selection NEUTRON_FD_FASTSELECT=0.
++ */
++static HRESULT neutron_open_folder(IUnknown *shv, IShellFolder **folder)
++{
++    IFolderView *view;
++    HRESULT hr;
++
++    if (FAILED(IUnknown_QueryInterface(shv, &IID_IFolderView, (void **)&view))) return S_FALSE;
++    hr = IFolderView_GetFolder(view, &IID_IShellFolder, (void **)folder);
++    IFolderView_Release(view);
++    return FAILED(hr) ? S_FALSE : S_OK;
++}
++
++/* the name only if the item has none of the attributes */
++static HRESULT neutron_ask_folder(IShellFolder *folder, LPCITEMIDLIST pidl, SFGAOF mask, SFGAOF *attr, WCHAR **name)
++{
++    STRRET str;
++    HRESULT hr;
++
++    *attr = mask;
++    *name = NULL;
++    hr = IShellFolder_GetAttributesOf(folder, 1, &pidl, attr);
++    *attr &= mask;
++    if (FAILED(hr)) return hr;
++    if (!*attr && SUCCEEDED(IShellFolder_GetDisplayNameOf(folder, pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &str)) &&
++        FAILED(StrRetToStrW(&str, pidl, name)))
++        *name = NULL;
++    return S_OK;
++}
++
+ static void fill_filename_from_selection(FileDialogImpl *This)
+ {
+     IShellItem *psi;
++    IShellFolder *folder = NULL; /* NEUTRON fd-select */
++    IUnknown *view;
++    static int on = -1;
+     LPWSTR *names;
+     HRESULT hr;
+     DWORD item_count;
+@@ -531,6 +572,14 @@
+ 
+     names = malloc(item_count*sizeof(LPWSTR));
+ 
++    /* NEUTRON fd-select: the selected files are in the folder that the view shows */
++    if(!(This->options & FOS_PICKFOLDERS) && neutron_env_on("NEUTRON_FD_FASTSELECT", &on) &&
++       SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IUnknown, (void**)&view)))
++    {
++        if(neutron_open_folder(view, &folder) != S_OK) folder = NULL;
++        IUnknown_Release(view);
++    }
++
+     /* Get names of the selected items */
+     valid_count = 0; len_total = 0;
+     for(i = 0; i < item_count; i++)
+@@ -538,13 +587,33 @@
+         hr = IShellItemArray_GetItemAt(This->psia_selection, i, &psi);
+         if(SUCCEEDED(hr))
+         {
++            LPITEMIDLIST full;
+             DWORD attr;
+ 
++            if(folder && SUCCEEDED(SHGetIDListFromObject((IUnknown*)psi, &full)))
++            {
++                hr = neutron_ask_folder(folder, ILFindLastID(full), SFGAO_FOLDER, &attr, &names[valid_count]);
++                ILFree(full);
++                if(SUCCEEDED(hr))
++                {
++                    if(names[valid_count])
++                    {
++                        len_total += lstrlenW(names[valid_count]) + 3;
++                        valid_count++;
++                    }
++                    IShellItem_Release(psi);
++                    continue;
++                }
++            }
++
+             hr = IShellItem_GetAttributes(psi, SFGAO_FOLDER, &attr);
+             if(SUCCEEDED(hr) &&
+                (( (This->options & FOS_PICKFOLDERS) && !(attr & SFGAO_FOLDER)) ||
+                 (!(This->options & FOS_PICKFOLDERS) &&  (attr & SFGAO_FOLDER))))
++            {
++                IShellItem_Release(psi);
+                 continue;
++            }
+ 
+             hr = IShellItem_GetDisplayName(psi, (This->options & FOS_PICKFOLDERS) ? SIGDN_FILESYSPATH : SIGDN_PARENTRELATIVEPARSING, &names[valid_count]);
+             if(SUCCEEDED(hr))
+@@ -556,6 +625,8 @@
+         }
+     }
+ 
++    if(folder) IShellFolder_Release(folder);
++
+     if(valid_count == 1)
+     {
+         set_file_name(This, names[0]);
+@@ -5483,49 +5554,14 @@
+     return S_OK;
+ }
+ 
+-/*
+- * NEUTRON fd-include: the view asks once for every file. A shell item knows its whole ID list only, so each question to it binds
+- * every folder of the path again, from the desktop down, and each of those looks for its desktop.ini; where there is none, that
+- * reads the whole Unix folder (names are compared without regard to case). For n files that was n * n directory entries,
+- * twice. The view has the folder open: ask that one, as the old dialog does (filedlgbrowser.c). They are the two
+- * calls that the shell item makes in the end, so that the answers are the same ones. S_FALSE: the view did not give its folder.
+- * Kill switch NEUTRON_FD_FASTFILTER=0.
+- */
+-static HRESULT neutron_ask_folder(IShellView *shv, LPCITEMIDLIST pidl, SFGAOF mask, SFGAOF *attr, WCHAR **name)
+-{
+-    static int on = -1;
+-    IShellFolder *folder;
+-    IFolderView *view;
+-    STRRET str;
+-    HRESULT hr;
+-
+-    if (!neutron_env_on("NEUTRON_FD_FASTFILTER", &on)) return S_FALSE;
+-    if (FAILED(IShellView_QueryInterface(shv, &IID_IFolderView, (void **)&view))) return S_FALSE;
+-    hr = IFolderView_GetFolder(view, &IID_IShellFolder, (void **)&folder);
+-    IFolderView_Release(view);
+-    if (FAILED(hr)) return S_FALSE;
+-
+-    *attr = mask;
+-    *name = NULL;
+-    hr = IShellFolder_GetAttributesOf(folder, 1, &pidl, attr);
+-    *attr &= mask;
+-    if (SUCCEEDED(hr))
+-    {
+-        hr = S_OK;
+-        if (!(*attr & mask) && SUCCEEDED(IShellFolder_GetDisplayNameOf(folder, pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &str)) &&
+-            FAILED(StrRetToStrW(&str, pidl, name)))
+-            *name = NULL;
+-    }
+-    IShellFolder_Release(folder);
+-    return hr;
+-}
+-
+ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+                                                        IShellView *shv, LPCITEMIDLIST pidl)
+ {
+     FileDialogImpl *This = impl_from_ICommDlgBrowser3(iface);
+     IShellItem *psi;
+     LPWSTR filename;
++    IShellFolder *folder;
++    static int on = -1;
+     LPITEMIDLIST parent_pidl;
+     HRESULT hr;
+     ULONG attr;
+@@ -5534,7 +5570,12 @@
+     if(!This->current_filter && !(This->options & FOS_PICKFOLDERS))
+         return S_OK;
+ 
+-    hr = neutron_ask_folder(shv, pidl, SFGAO_FOLDER|SFGAO_LINK, &attr, &filename);
++    hr = S_FALSE;
++    if(neutron_env_on("NEUTRON_FD_FASTFILTER", &on) && neutron_open_folder((IUnknown*)shv, &folder) == S_OK)
++    {
++        hr = neutron_ask_folder(folder, pidl, SFGAO_FOLDER|SFGAO_LINK, &attr, &filename);
++        IShellFolder_Release(folder);
++    }
+     if(FAILED(hr))
+         return S_OK;
+     if(hr == S_OK)
+--- a/dlls/shell32/pidl.c
++++ b/dlls/shell32/pidl.c
+@@ -2326,7 +2326,12 @@
+     {
+     case PT_FOLDER:
+     case PT_VALUE:
+-        DosDateTimeToFileTime(pdata->u.file.uFileDate, pdata->u.file.uFileTime, pFt);
++        /* NEUTRON: no date in the list of a file that came while the folder was open (its ID list may have none) */
++        if (!DosDateTimeToFileTime(pdata->u.file.uFileDate, pdata->u.file.uFileTime, pFt))
++        {
++            memset(pFt, 0, sizeof(*pFt));
++            return FALSE;
++        }
+         break;
+     default:
+         return FALSE;
+@@ -2340,6 +2345,7 @@
+     SYSTEMTIME time;
+     BOOL ret;
+ 
++    pOut[0] = '\0';
+     if (_ILGetFileDateTime( pidl, &ft ))
+     {
+         FileTimeToLocalFileTime(&ft, &lft);
+--- a/dlls/shell32/shlview.c
++++ b/dlls/shell32/shlview.c
+@@ -157,8 +157,30 @@
+         SIZE            thumbs_cell;
+         int             thumbs_box, thumbs_line;
+         RECT            thumbs_seen;       /* scroll position, client size and item count of the last request round */
++        /* NEUTRON fd-select */
++        WNDPROC         list_proc;         /* the list's own procedure */
++        struct sel_frame *sel_frame;       /* the message the list is working on, or NULL */
+ } IShellViewImpl;
+ 
++/*
++ * NEUTRON fd-select: the list reports every row whose state changes, and for each report the file dialog reads the whole
++ * selection and writes all names into its name field, which for a range of n files is n * n names. A range comes out of
++ * one message to the list (a click with Shift, Shift+End, a move of the rubber band), so the view watches the messages:
++ * the changes made by one of them are reported one by one as long as they are few and few files are selected, which is
++ * everything that is about a single file; of the others one report is made, before the list returns from that message and
++ * before the view passes on anything else the list says. So nobody can ask in between and get an old answer.
++ * Only in Neutron's file dialogs. Kill switch NEUTRON_FD_FASTSELECT=0.
++ */
++struct sel_frame
++{
++    struct sel_frame *outer;
++    UINT count;     /* changes so far */
++    BOOL pending;   /* there are some that were not reported */
++    BOOL batch;     /* the view itself changes many rows: none one by one, over several messages */
++};
++#define NEUTRON_SEL_SINGLE_CHANGES 4  /* a click, also with Ctrl, and an arrow key, also with Shift, make at most 3 */
++#define NEUTRON_SEL_SINGLE_FILES   64
++
+ static inline IShellViewImpl *impl_from_IShellView3(IShellView3 *iface)
+ {
+     return CONTAINING_RECORD(iface, IShellViewImpl, IShellView3_iface);
+@@ -267,10 +289,55 @@
+     return ret;
+ }
+ 
++static HRESULT OnStateChange(IShellViewImpl *This, UINT change);
++
++/* report the changes that were held back; never while the program is being told something */
++static void ShellView_FlushSelection(IShellViewImpl *This)
++{
++    struct sel_frame *frame = This->sel_frame;
++
++    if (!frame || !frame->pending) return;
++    frame->pending = FALSE;
++    if (This->hWnd && IsWindow(This->hWndList)) OnStateChange(This, CDBOSC_SELCHANGE);
++}
++
++static void ShellView_SelectionChanged(IShellViewImpl *This)
++{
++    struct sel_frame *frame = This->sel_frame;
++
++    if (frame && (frame->batch || ++frame->count > NEUTRON_SEL_SINGLE_CHANGES ||
++                  SendMessageW(This->hWndList, LVM_GETSELECTEDCOUNT, 0, 0) > NEUTRON_SEL_SINGLE_FILES))
++        frame->pending = TRUE;
++    else
++        OnStateChange(This, CDBOSC_SELCHANGE);  /* the browser will get the IDataObject now */
++}
++
++static LRESULT CALLBACK ShellView_ListProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    IShellViewImpl *This = (IShellViewImpl *)GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA);
++    struct sel_frame frame = { 0 };
++    LRESULT ret;
++
++    if (!This || !This->list_proc) return DefWindowProcW(hwnd, msg, wparam, lparam);
++    if (This->sel_frame && This->sel_frame->batch)
++        return CallWindowProcW(This->list_proc, hwnd, msg, wparam, lparam);
++
++    IShellView3_AddRef(&This->IShellView3_iface); /* the program may close the dialog when it is told */
++    frame.outer = This->sel_frame;
++    This->sel_frame = &frame;
++    ret = CallWindowProcW(This->list_proc, hwnd, msg, wparam, lparam);
++    ShellView_FlushSelection(This);
++    This->sel_frame = frame.outer;
++    IShellView3_Release(&This->IShellView3_iface);
++    return ret;
++}
++
+ static HRESULT OnDefaultCommand(IShellViewImpl * This)
+ {
+     HRESULT ret = S_FALSE;
+ 
++    ShellView_FlushSelection(This);
++
+     if (IsInCommDlg(This))
+     {
+         TRACE("ICommDlgBrowser::OnDefaultCommand\n");
+@@ -284,11 +351,18 @@
+ static HRESULT OnStateChange(IShellViewImpl * This, UINT change)
+ {
+     HRESULT ret = S_FALSE;
++    struct sel_frame *frame;
++
++    if (change != CDBOSC_SELCHANGE) ShellView_FlushSelection(This);
+ 
+     if (IsInCommDlg(This))
+     {
++        /* what the program does now, a message loop of its own for one, is not part of the list's message */
++        frame = This->sel_frame;
++        This->sel_frame = NULL;
+         TRACE("ICommDlgBrowser::OnStateChange change=%d\n", change);
+         ret = ICommDlgBrowser_OnStateChange(This->pCommDlgBrowser, (IShellView *)&This->IShellView3_iface, change);
++        This->sel_frame = frame;
+         TRACE("-- returns 0x%08lx\n", ret);
+     }
+ 
+@@ -396,6 +470,16 @@
+ 	if(!This->hWndList)
+ 	  return FALSE;
+ 
++        /* NEUTRON fd-select */
++        This->sel_frame = NULL;
++        This->list_proc = NULL;
++        if (This->fd_host)
++        {
++            const char *e = getenv("NEUTRON_FD_FASTSELECT");
++            if (!(e && e[0] == '0'))
++                This->list_proc = (WNDPROC)SetWindowLongPtrW(This->hWndList, GWLP_WNDPROC, (LONG_PTR)ShellView_ListProc);
++        }
++
+         This->neutron_dpi = GetDpiForWindow(This->hWndList); /* NEUTRON fd-dpi-change */
+ 
+         /* NEUTRON dlg-pm-dpi (user32 dialog.c): the list's default font is the icon-title font at the SYSTEM dpi; on a
+@@ -1770,6 +1854,11 @@
+ 
+ 	TRACE("%p CtlID=%u lpnmh->code=%x\n",This,CtlID,lpnmh->code);
+ 
++	/* NEUTRON fd-select: these come while the list changes or draws rows, and nothing in the view asks for the selection */
++	if (lpnmh->code != LVN_ITEMCHANGED && lpnmh->code != LVN_ITEMCHANGING && lpnmh->code != LVN_DELETEITEM &&
++	    lpnmh->code != LVN_GETDISPINFOW && lpnmh->code != LVN_GETDISPINFOA && lpnmh->code != NM_CUSTOMDRAW)
++	  ShellView_FlushSelection(This);
++
+ 	switch(lpnmh->code)
+ 	{
+ 	  case NM_SETFOCUS:
+@@ -1910,7 +1999,7 @@
+ 
+ 	  case LVN_ITEMCHANGED:
+ 	    TRACE("-- LVN_ITEMCHANGED %p\n",This);
+-	    OnStateChange(This, CDBOSC_SELCHANGE);  /* the browser will get the IDataObject now */
++	    ShellView_SelectionChanged(This);
+ 	    break;
+ 
+ 	  case LVN_BEGINDRAG:
+@@ -2272,8 +2361,11 @@
+ 
+ 	if (!refCount)
+ 	{
++	  struct sel_frame last = { .batch = TRUE };
++
+ 	  TRACE(" destroying IShellView(%p)\n",This);
+ 
++	  This->sel_frame = &last; /* NEUTRON fd-select: no more references, nothing more to report */
+ 	  DestroyWindow(This->hWndList);
+ 	  if (This->neutron_list_font) DeleteObject(This->neutron_list_font); /* NEUTRON dlg-pm-dpi */
+ 
+--- a/include/wine/neutronui.h
++++ b/include/wine/neutronui.h
+@@ -215,6 +215,9 @@
+  * look. Chosen from ranges Windows leaves undefined so nothing else can set them by accident.
+  */
+ #define LVS_EX_NEUTRON_SHELL    0x20000000  /* listview: rounded inset rows, dim subitems */
++/* fd-select: a step of the rubber band while the list scrolls, sent by such a list to itself, so that who watches its
++ * messages (shell32 shlview.c) sees it; wparam: scroll directions, lparam: POINT * */
++#define LVM_NEUTRON_BANDSTEP    (0x1000 /* LVM_FIRST */ + 0x3f0)
+ #define TVS_EX_NEUTRON_SHELL    0x00001000  /* treeview: chevrons, grey selection, rounded rows */
+ #define HDS_NEUTRON_SHELL       0x00008000  /* header: caps label, palette colours, no dividers */
+ 

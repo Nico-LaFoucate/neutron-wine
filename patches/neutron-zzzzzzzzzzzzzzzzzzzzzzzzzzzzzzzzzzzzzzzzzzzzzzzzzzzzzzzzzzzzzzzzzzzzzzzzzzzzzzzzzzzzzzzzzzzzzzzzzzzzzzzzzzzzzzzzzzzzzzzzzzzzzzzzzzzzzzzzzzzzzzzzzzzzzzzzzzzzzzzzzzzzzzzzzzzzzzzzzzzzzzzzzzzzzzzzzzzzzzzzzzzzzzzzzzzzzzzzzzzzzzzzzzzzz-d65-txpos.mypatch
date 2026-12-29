@@ -1,0 +1,128 @@
+gdi32: drawing a long string of many runs no longer takes time with the square of the number of runs
+
+Uniscribe splits a string into runs (letters, digits, punctuation, each script). ScriptStringCPtoX() finds the x position of a character by walking over the runs from the first one and adding up their widths. ScriptStringOut()
+calls it twice for every run, so that drawing n runs takes n * n steps. The edit control draws its whole text that way, also the part that is outside. With the names of 5,000 files in the name field of a file dialog (95,000 characters,
+about 30,000 runs) painting took 1.2 s of 1.3 s, 0.2 s for 2,500 files.
+
+Fix. The widths of the runs never change after ScriptStringAnalyse(). They are added up once, in the same order, and kept with each run; the run of a character is found by bisection, since the runs are in the order of the characters.
+Why the answer is the same: the old loop returned (sum of the widths of the runs shown before the run of the character) + ScriptCPtoX() in that run. The sum has the same terms in the same order, and the last call has the same arguments. Characters before the
+string and after it are refused as before, with the same flag for ScriptStringValidate(). All that is written has only one possible value, as the width before, so that two threads may use one analysis as before.
+
+Kill switch: NEUTRON_TEXT_FASTPOS=0 (the old loop). Module: gdi32.dll, x86_64 and i386. Independent of the file dialog patches.
+
+How tested, 11.10-278 against this, 64 and 32 bit:
+- a program with 1,404 cases: 13 texts (Latin, file names, tabs, Hebrew and Arabic mixed with Latin and digits, combining marks, surrogate pairs, Chinese, Japanese, Korean, Devanagari, Thai, brackets, direction marks), 1 to 150 times in a row, 4 fonts, with and
+without font fallback, linking, tabs, breaks, password, both directions; 1.5 million answers of ScriptStringCPtoX, ScriptStringXtoCP, widths, order, size and validation, and the pixels of ScriptStringOut without and with a selection, clipping, an opaque
+background and a start outside the bitmap: all the same, with the kill switch too. A build that was made wrong on purpose differs in 780 cases, so the comparison does see errors. 40 cases (a string that begins with Arabic marks, 64 bit) crash inside
+ScriptStringAnalyse on 11.10-278 and here alike; that is not touched.
+- Wine's own usp10 tests: 27,831 tests, 0 failures, before, after and with the kill switch.
+Not tested: real programs, a graphics card.
+
+--- a/dlls/gdi32/uniscribe/usp10.c
++++ b/dlls/gdi32/uniscribe/usp10.c
+@@ -614,6 +614,7 @@
+     GOFFSET* pGoffset;
+     ABC abc;
+     int iMaxPosX;
++    int iStartX; /* NEUTRON: width of the runs shown before this one; valid once StringAnalysis.starts_known is set */
+     HFONT fallbackFont;
+ } StringGlyphs;
+ 
+@@ -636,6 +637,7 @@
+     SCRIPT_LOGATTR* logattrs;
+     SIZE sz;
+     int* logical2visual;
++    LONG starts_known; /* NEUTRON */
+ } StringAnalysis;
+ 
+ typedef struct {
+@@ -2352,6 +2354,79 @@
+     return S_OK;
+ }
+ 
++/*
++ * NEUTRON text-pos: ScriptStringCPtoX() walks over the runs of the string and adds up the widths of all that are shown before
++ * the wanted one. ScriptStringOut() asks it twice for every run, so drawing a string of n runs took n * n steps: a second
++ * for the 30,000 runs of 5,000 file names in a name field. The widths never change, so add them up once, in the same order,
++ * and find the run by its characters, which are in order in pItem. Same sums, same last step, same answer. Everything
++ * written here has one possible value only, as iMaxPosX before, so that two threads may use one analysis as before.
++ * Kill switch NEUTRON_TEXT_FASTPOS=0.
++ */
++static BOOL string_starts_enabled(void)
++{
++    static int on = -1;
++
++    if (on < 0)
++    {
++        char value[4];
++        DWORD len = GetEnvironmentVariableA("NEUTRON_TEXT_FASTPOS", value, sizeof(value));
++        on = !(len && len < sizeof(value) && value[0] == '0');
++    }
++    return on;
++}
++
++static HRESULT string_cp_to_x(StringAnalysis *analysis, int icp, BOOL trailing, int *x)
++{
++    int item, i, count, offset, lo, hi, sum = 0;
++
++    if (!analysis->numItems || icp >= analysis->pItem[analysis->numItems].iCharPos)
++    {
++        analysis->flags |= SCRIPT_STRING_ANALYSIS_FLAGS_INVALID;
++        return E_INVALIDARG;
++    }
++
++    if (!ReadAcquire(&analysis->starts_known))
++    {
++        for (item = 0; item < analysis->numItems; item++)
++        {
++            StringGlyphs *run;
++
++            i = analysis->logical2visual[item];
++            run = &analysis->glyphs[i];
++            count = analysis->pItem[i + 1].iCharPos - analysis->pItem[i].iCharPos;
++            if (run->iMaxPosX == -1)
++            {
++                if (analysis->pItem[i].a.fRTL)
++                    ScriptCPtoX(0, FALSE, count, run->numGlyphs, run->pwLogClust, run->psva, run->piAdvance,
++                                &analysis->pItem[i].a, &run->iMaxPosX);
++                else
++                    ScriptCPtoX(count, TRUE, count, run->numGlyphs, run->pwLogClust, run->psva, run->piAdvance,
++                                &analysis->pItem[i].a, &run->iMaxPosX);
++            }
++            run->iStartX = sum;
++            sum += run->iMaxPosX;
++        }
++        InterlockedExchange(&analysis->starts_known, TRUE);
++    }
++
++    /* the last run that starts at or before icp */
++    lo = 0;
++    hi = analysis->numItems - 1;
++    while (lo < hi)
++    {
++        i = lo + (hi - lo + 1) / 2;
++        if (analysis->pItem[i].iCharPos <= icp) lo = i;
++        else hi = i - 1;
++    }
++
++    count = analysis->pItem[lo + 1].iCharPos - analysis->pItem[lo].iCharPos;
++    ScriptCPtoX(icp - analysis->pItem[lo].iCharPos, trailing, count, analysis->glyphs[lo].numGlyphs,
++                analysis->glyphs[lo].pwLogClust, analysis->glyphs[lo].psva, analysis->glyphs[lo].piAdvance,
++                &analysis->pItem[lo].a, &offset);
++    *x = analysis->glyphs[lo].iStartX + offset;
++    return S_OK;
++}
++
+ /***********************************************************************
+  *      ScriptStringCPtoX (USP10.@)
+  *
+@@ -2374,6 +2449,9 @@
+         return E_INVALIDARG;
+     }
+ 
++    if (string_starts_enabled())
++        return string_cp_to_x(analysis, icp, fTrailing, pX);
++
+     for(item=0; item<analysis->numItems; item++)
+     {
+         int CP, i;
