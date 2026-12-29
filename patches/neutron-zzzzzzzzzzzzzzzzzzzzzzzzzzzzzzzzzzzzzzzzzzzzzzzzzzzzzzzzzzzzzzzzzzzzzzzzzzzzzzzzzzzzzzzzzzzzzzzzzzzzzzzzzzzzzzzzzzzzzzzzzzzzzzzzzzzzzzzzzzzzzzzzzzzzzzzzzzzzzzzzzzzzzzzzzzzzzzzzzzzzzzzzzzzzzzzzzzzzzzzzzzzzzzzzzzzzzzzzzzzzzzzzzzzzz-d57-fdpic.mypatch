@@ -1,0 +1,3014 @@
+shell32, comdlg32: the file dialog can show the files as pictures, and a file dropped on it is selected
+
+1. Pictures. A button at the right end of the dialog's top band (itemdlg.c) switches the list between the details and pictures of the files. The details stay the
+default; the choice is kept per prefix (HKCU\Software\Wine\Neutron\FileDialog, Thumbnails), only the button writes it. A folder picker has no button, the old
+GetOpenFileName dialog keeps its look.
+The view (shlview.c) stays the program's view mode for whoever asks; the list is in LVS_ICON with every cell drawn by us. neutron_thumbs.c gets the pictures: first the
+desktop's own cache (freedesktop thumbnail spec, all four sizes, checked against the file's time; read only, no thumbnailer is started), then png, jpg, gif, bmp and tif
+through WIC, else the file's icon. Two or three worker threads, only for the items on screen; they never hold up the dialog, hold a reference on the DLL and are not waited for.
+Limits, as a picture is untrusted and Wine's decoders allocate all of it at once: the size is read from the header first; 64 MB per file; 320 MB (32 bit: 96 MB) for all
+decoders of a process together, that is 83 (25) megapixels; 32 MB of pictures kept. Follows a change of the dpi.
+2. Drop. The dialog window is one drop target for files (neutron_fddrop.c, both dialogs), in place of the list, which knew only the shell's own format, so that a file from a
+Linux file manager did nothing. Open: goes to the files' folder and selects them (the first one, if the program takes one). If the type shown hides them, the first type of the program's
+list that shows them all is chosen; if there is none, the names go into the name field. A folder is opened. Save: only goes to the folder, the name typed stays. Pick a folder:
+the dropped folder, or the file's, is selected. Nothing on disk is touched, no button is pressed; the effect given back is copy or link, never move. Not in the old dialog when the program
+brings a hook or a template.
+The view finds the dialog through a private interface (include/wine/neutronfd.h), asked for through ICommDlgBrowser; without an answer it is as before.
+
+How tested. Nested KWin, software rendering, small programs, 64 and 32 bit. 11 kinds of dialog (open, several files, save, folder, IFileDialogCustomize, old, old with a hook) x 2: same results,
+same events, same pixels as 278 but for the button. Pictures: cache hit, outdated cache entry, no cache, 600 damaged files (64 and 32 bit), a pipe, 60000x60000 claimed, 81 megapixels. 101 changes of the
+folder while pictures load, 60 (32 bit: 50) times open and close: threads, handles, GDI objects stay. 5,000 files: 278 10.0-11.9 s, now 10.0-11.9 s, with pictures 10.1-11.3 s. 100 and 175 %, moved
+between both. Real drags from Dolphin: 1 and 3 files, a folder, open, save, folder picker, customized, old dialog: right, listing and checksums of 5,296 entries unchanged each time.
+Not tested: a graphics card, GNOME's file manager, a real desk, real programs.
+
+Known: dragging a file inside the dialog's own list onto a folder no longer moves it there. webp has pictures only from the desktop's cache.
+Kill switches: NEUTRON_FD_THUMBS=0 (1), NEUTRON_FD_DROP=0 (2); with both, pixels and results as 278. Modules: shell32.dll, comdlg32.dll, x86_64 and i386.
+
+
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -18,6 +18,7 @@
+ 	finddlg.c \
+ 	fontdlg.c \
+ 	itemdlg.c \
++	neutron_fddrop.c \
+ 	pd32_collate.svg \
+ 	pd32_landscape.svg \
+ 	pd32_nocollate.svg \
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -69,6 +69,7 @@
+ #include "shlwapi.h"
+ 
+ #include "wine/debug.h"
++#include "neutron_fddrop.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
+ 
+@@ -171,6 +172,7 @@
+ 
+ /* Functions used by the filetype combo box */
+ static HRESULT FILEDLG95_FILETYPE_Init(HWND hwnd);
++static void    filedlg_browse_to_pidl(const FileOpenDlgInfos *info, LPITEMIDLIST pidl);
+ static BOOL    FILEDLG95_FILETYPE_OnCommand(HWND hwnd, WORD wNotifyCode);
+ static int     FILEDLG95_FILETYPE_SearchExt(HWND hwnd,LPCWSTR lpstrExt);
+ static void    FILEDLG95_FILETYPE_Clean(HWND hwnd);
+@@ -1283,6 +1285,77 @@
+     return TRUE;
+ }
+ 
++/*
++ * NEUTRON fd-drop: files were dropped on the dialog (neutron_fddrop.c). The same rules as in the item dialog, see
++ * on_files_dropped in itemdlg.c.
++ */
++static BOOL filedlg_show_dropped_folder(FileOpenDlgInfos *info, const WCHAR *path, BOOL *moved)
++{
++    LPITEMIDLIST pidl = NULL;
++    BOOL ret;
++
++    *moved = FALSE;
++    if (FAILED(SHParseDisplayName(path, NULL, &pidl, 0, NULL)) || !pidl) return FALSE;
++    if (!(ret = ILIsEqual(pidl, info->ShellInfos.pidlAbsCurrent)))
++    {
++        filedlg_browse_to_pidl(info, pidl);
++        *moved = ret = ILIsEqual(pidl, info->ShellInfos.pidlAbsCurrent);
++    }
++    ILFree(pidl);
++    return ret;
++}
++
++static void filedlg_show_type_of_dropped(HWND hwnd, FileOpenDlgInfos *info, const struct neutron_dropped *dropped)
++{
++    HWND combo = info->DlgInfos.hwndFileTypeCB;
++    int i, count;
++
++    if (neutron_dropped_match(dropped, info->ShellInfos.lpstrCurrentFilter)) return;
++    count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
++    for (i = 0; i < count; i++)
++    {
++        const WCHAR *spec = (const WCHAR *)CBGetItemDataPtr(combo, i);
++
++        if ((INT_PTR)spec == CB_ERR || !neutron_dropped_match(dropped, spec)) continue;
++        SendMessageW(combo, CB_SETCURSEL, i, 0);
++        FILEDLG95_FILETYPE_OnCommand(hwnd, CBN_SELENDOK);
++        break;
++    }
++}
++
++static BOOL filedlg_on_files_dropped(HWND hwnd)
++{
++    FileOpenDlgInfos *info = get_filedlg_infoptr(hwnd);
++    struct neutron_dropped dropped;
++    BOOL single, moved;
++    UINT wanted, found;
++    WCHAR *text;
++
++    if (!info || !info->drop_target || !neutron_fddrop_take(hwnd, &dropped)) return FALSE;
++    single = !(info->ofnInfos->Flags & OFN_ALLOWMULTISELECT);
++
++    if (dropped.subfolder || (info->DlgInfos.dwDlgProp & FODPROP_SAVEDLG))
++        filedlg_show_dropped_folder(info, dropped.subfolder ? dropped.subfolder : dropped.folder, &moved);
++    else if (filedlg_show_dropped_folder(info, dropped.folder, &moved))
++    {
++        filedlg_show_type_of_dropped(hwnd, info, &dropped);
++        wanted = single ? 1 : dropped.count;
++        found = neutron_dropped_select(&dropped, info->Shell.FOIShellView, single, &info->selection_updating);
++        if (found < wanted && !moved && neutron_dropped_match(&dropped, info->ShellInfos.lpstrCurrentFilter))
++        {
++            IShellView_Refresh(info->Shell.FOIShellView);
++            found = neutron_dropped_select(&dropped, info->Shell.FOIShellView, single, &info->selection_updating);
++        }
++        if (found < wanted && (text = neutron_dropped_text(&dropped, single)))
++        {
++            SetWindowTextW(info->DlgInfos.hwndFileName, text);
++            free(text);
++        }
++    }
++    neutron_fddrop_free(&dropped);
++    return TRUE;
++}
++
+ /***********************************************************************
+  *          FileOpenDlgProc95
+  *
+@@ -1309,6 +1382,12 @@
+ 
+          SetPropW(hwnd, L"FileOpenDlgInfos", fodInfos);
+ 
++         /* NEUTRON fd-drop: not for programs that brought their own parts, before the first view is made (it asks) */
++         fodInfos->selection_updating = FALSE;
++         fodInfos->drop_target =
++             !(fodInfos->ofnInfos->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)) &&
++             neutron_fddrop_register(hwnd);
++
+          FILEDLG95_InitControls(hwnd);
+ 
+          if (fodInfos->ofnInfos->Flags & OFN_ENABLESIZING)
+@@ -1424,6 +1503,7 @@
+           HWND places_bar = GetDlgItem(hwnd, IDC_TOOLBARPLACES);
+           HIMAGELIST himl;
+ 
++          if (fodInfos && fodInfos->drop_target) neutron_fddrop_revoke(hwnd); /* NEUTRON fd-drop */
+           if (fodInfos && fodInfos->ofnInfos->Flags & OFN_ENABLESIZING)
+               MemDialogSize = fodInfos->sizedlg;
+           /* NEUTRON filedlg-share: store the size and place for the item dialog and the next GetOpenFileName */
+@@ -1484,6 +1564,7 @@
+         return FALSE;
+     }
+     default :
++      if (uMsg == neutron_fddrop_message()) return filedlg_on_files_dropped(hwnd); /* NEUTRON fd-drop */
+       if(uMsg >= CDM_FIRST && uMsg <= CDM_LAST)
+         return FILEDLG95_HandleCustomDialogMessages(hwnd, uMsg, wParam, lParam);
+       return FALSE;
+--- a/dlls/comdlg32/filedlgbrowser.c
++++ b/dlls/comdlg32/filedlgbrowser.c
+@@ -37,6 +37,7 @@
+ #include "cdlg.h"
+ #include "shlguid.h"
+ #include "servprov.h"
++#include "wine/neutronfd.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
+@@ -47,6 +48,7 @@
+     IShellBrowser IShellBrowser_iface;
+     ICommDlgBrowser ICommDlgBrowser_iface;
+     IServiceProvider IServiceProvider_iface;
++    INeutronFileDialog INeutronFileDialog_iface; /* NEUTRON fd-drop: for the shell view (wine/neutronfd.h) */
+     LONG ref;                                   /* Reference counter */
+     HWND hwndOwner;                             /* Owner dialog of the interface */
+ 
+@@ -148,6 +150,54 @@
+  *	IShellBrowser
+  */
+ 
++/*
++ * NEUTRON fd-drop: INeutronFileDialog, which tells the view that the dialog takes the drops. This dialog shows no pictures.
++ */
++static inline IShellBrowserImpl *impl_from_INeutronFileDialog(INeutronFileDialog *iface)
++{
++    return CONTAINING_RECORD(iface, IShellBrowserImpl, INeutronFileDialog_iface);
++}
++
++static HRESULT WINAPI IShellBrowserImpl_INeutronFileDialog_QueryInterface(INeutronFileDialog *iface, REFIID riid, void **out)
++{
++    return IShellBrowser_QueryInterface(&impl_from_INeutronFileDialog(iface)->IShellBrowser_iface, riid, out);
++}
++
++static ULONG WINAPI IShellBrowserImpl_INeutronFileDialog_AddRef(INeutronFileDialog *iface)
++{
++    return IShellBrowser_AddRef(&impl_from_INeutronFileDialog(iface)->IShellBrowser_iface);
++}
++
++static ULONG WINAPI IShellBrowserImpl_INeutronFileDialog_Release(INeutronFileDialog *iface)
++{
++    return IShellBrowser_Release(&impl_from_INeutronFileDialog(iface)->IShellBrowser_iface);
++}
++
++static HRESULT WINAPI IShellBrowserImpl_INeutronFileDialog_ShowsThumbnails(INeutronFileDialog *iface)
++{
++    return S_FALSE;
++}
++
++static HRESULT WINAPI IShellBrowserImpl_INeutronFileDialog_ThumbnailsLeft(INeutronFileDialog *iface)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI IShellBrowserImpl_INeutronFileDialog_HandlesDrop(INeutronFileDialog *iface)
++{
++    return S_OK;    /* only given out if so */
++}
++
++static const INeutronFileDialogVtbl IShellBrowserImpl_INeutronFileDialog_Vtbl =
++{
++    IShellBrowserImpl_INeutronFileDialog_QueryInterface,
++    IShellBrowserImpl_INeutronFileDialog_AddRef,
++    IShellBrowserImpl_INeutronFileDialog_Release,
++    IShellBrowserImpl_INeutronFileDialog_ShowsThumbnails,
++    IShellBrowserImpl_INeutronFileDialog_ThumbnailsLeft,
++    IShellBrowserImpl_INeutronFileDialog_HandlesDrop
++};
++
+ /**************************************************************************
+ *  IShellBrowserImpl_Construct
+ */
+@@ -166,6 +216,7 @@
+     sb->IShellBrowser_iface.lpVtbl = &IShellBrowserImpl_Vtbl;
+     sb->ICommDlgBrowser_iface.lpVtbl = &IShellBrowserImpl_ICommDlgBrowser_Vtbl;
+     sb->IServiceProvider_iface.lpVtbl = &IShellBrowserImpl_IServiceProvider_Vtbl;
++    sb->INeutronFileDialog_iface.lpVtbl = &IShellBrowserImpl_INeutronFileDialog_Vtbl;
+     SHGetSpecialFolderLocation(hwndOwner, CSIDL_DESKTOP,
+                                &fodInfos->ShellInfos.pidlAbsCurrent);
+ 
+@@ -195,6 +246,12 @@
+         *ppvObj = &This->ICommDlgBrowser_iface;
+     else if(IsEqualIID(riid, &IID_IServiceProvider))
+         *ppvObj = &This->IServiceProvider_iface;
++    else if(IsEqualIID(riid, &IID_INeutronFileDialog)) /* NEUTRON fd-drop */
++    {
++        FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(This->hwndOwner);
++        if (!fodInfos || !fodInfos->drop_target) return E_NOINTERFACE;
++        *ppvObj = &This->INeutronFileDialog_iface;
++    }
+ 
+     if(*ppvObj) {
+         IUnknown_AddRef((IUnknown*)*ppvObj);
+@@ -767,6 +824,7 @@
+ 
+     fodInfos = get_filedlg_infoptr(This->hwndOwner);
+     TRACE("(%p do=%p view=%p)\n", This, fodInfos->Shell.FOIDataObject, fodInfos->Shell.FOIShellView);
++    if (fodInfos->selection_updating) return S_OK; /* NEUTRON fd-drop */
+ 
+     /* release old selections */
+     if (fodInfos->Shell.FOIDataObject)
+--- a/dlls/comdlg32/filedlgbrowser.h
++++ b/dlls/comdlg32/filedlgbrowser.h
+@@ -93,6 +93,8 @@
+     } HookMsg;
+ 
+     BOOL ole_initialized;
++    BOOL drop_target;           /* NEUTRON fd-drop: the dialog window takes the files dropped on it */
++    BOOL selection_updating;    /* more selection changes follow at once, the last one is the one to read */
+     LPITEMIDLIST places[5];
+ } FileOpenDlgInfos;
+ 
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -37,11 +37,15 @@
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ #include "wine/neutronui.h"
++#include "wine/neutronfd.h"
++#include "neutron_fddrop.h"
+ 
+ #define IDC_NAV_TOOLBAR      200
+ #define IDC_NAVBACK          201
+ #define IDC_NAVFORWARD       202
+ #define IDC_NAVUP            203
++#define IDC_VIEW_TOOLBAR     204    /* NEUTRON fd-thumbs */
++#define IDC_VIEW_THUMBS      205
+ 
+ #include <initguid.h>
+ /* This seems to be another version of IID_IFileDialogCustomize. If
+@@ -106,6 +110,7 @@
+     ICommDlgBrowser3       ICommDlgBrowser3_iface;
+     IOleWindow             IOleWindow_iface;
+     IFileDialogCustomize   IFileDialogCustomize_iface;
++    INeutronFileDialog     INeutronFileDialog_iface; /* NEUTRON: for the shell view (wine/neutronfd.h) */
+     LONG ref;
+ 
+     FILEOPENDIALOGOPTIONS options;
+@@ -170,6 +175,9 @@
+     HFONT hfont_dpi;
+     LONG font_base_height;
+     UINT font_base_dpi;
++    BOOL thumbs;                /* NEUTRON fd-thumbs: the list shows pictures */
++    BOOL drop_target;           /* NEUTRON fd-drop: the dialog window takes the files dropped on it */
++    BOOL selection_updating;    /* more selection changes follow at once, the last one is the one to read */
+ } FileDialogImpl;
+ 
+ /**************************************************************************
+@@ -2278,6 +2286,16 @@
+     { {{{7, 12}, {17, 12}}, 2}, {{{12, 7}, {17, 12}, {12, 17}}, 3} };
+ static const struct neutron_stroke neutron_nav_up[] =
+     { {{{12, 19}, {12, 6}}, 2}, {{{6.5f, 11.5f}, {12, 6}, {17.5f, 11.5f}}, 3} };
++/* NEUTRON fd-thumbs: the view the button leads to, four pictures or the lines of a list */
++static const struct neutron_stroke neutron_view_thumbs[] =
++    { {{{10, 5}, {5, 5}, {5, 10}}, 3},    {{{5, 10}, {10, 10}, {10, 5}}, 3},
++      {{{19, 5}, {14, 5}, {14, 10}}, 3},  {{{14, 10}, {19, 10}, {19, 5}}, 3},
++      {{{10, 14}, {5, 14}, {5, 19}}, 3},  {{{5, 19}, {10, 19}, {10, 14}}, 3},
++      {{{19, 14}, {14, 14}, {14, 19}}, 3}, {{{14, 19}, {19, 19}, {19, 14}}, 3} };
++static const struct neutron_stroke neutron_view_list[] =
++    { {{{9, 7}, {19, 7}}, 2},   {{{5, 7}, {5.2f, 7}}, 2},
++      {{{9, 12}, {19, 12}}, 2}, {{{5, 12}, {5.2f, 12}}, 2},
++      {{{9, 17}, {19, 17}}, 2}, {{{5, 17}, {5.2f, 17}}, 2} };
+ 
+ static void neutron_draw_nav_glyph(HDC hdc, const RECT *btn, const struct neutron_stroke *strokes,
+                                    int nstrokes, int cell, COLORREF color, BOOL disabled)
+@@ -2681,7 +2699,7 @@
+     NMTBCUSTOMDRAW *cd = (NMTBCUSTOMDRAW *)lparam;
+     LRESULT ret = CDRF_DODEFAULT;
+ 
+-    if (hdr->idFrom != IDC_NAV_TOOLBAR || hdr->code != NM_CUSTOMDRAW)
++    if ((hdr->idFrom != IDC_NAV_TOOLBAR && hdr->idFrom != IDC_VIEW_TOOLBAR) || hdr->code != NM_CUSTOMDRAW)
+         return FALSE;
+ 
+     switch (cd->nmcd.dwDrawStage)
+@@ -2698,7 +2716,7 @@
+                                                                      : NEUTRON_NAV_HOT,
+                                CLR_NONE, neutron_scale(4, This->dpi_x));
+         }
+-        if (neutron_nav_glyph_on())
++        if (neutron_nav_glyph_on() || hdr->idFrom == IDC_VIEW_TOOLBAR)
+         {
+             const struct neutron_stroke *strokes = NULL;
+             int count = 0;
+@@ -2708,6 +2726,10 @@
+             case IDC_NAVBACK:    strokes = neutron_nav_back;    count = ARRAY_SIZE(neutron_nav_back);    break;
+             case IDC_NAVFORWARD: strokes = neutron_nav_forward; count = ARRAY_SIZE(neutron_nav_forward); break;
+             case IDC_NAVUP:      strokes = neutron_nav_up;      count = ARRAY_SIZE(neutron_nav_up);      break;
++            case IDC_VIEW_THUMBS:
++                strokes = This->thumbs ? neutron_view_list : neutron_view_thumbs;
++                count = This->thumbs ? ARRAY_SIZE(neutron_view_list) : ARRAY_SIZE(neutron_view_thumbs);
++                break;
+             }
+             if (strokes)
+             {
+@@ -2716,7 +2738,7 @@
+ 
+                 neutron_draw_nav_glyph(cd->nmcd.hdc, &rc, strokes, count, cell, NEUTRON_NAV_GLYPH,
+                                        (cd->nmcd.uItemState & CDIS_DISABLED) != 0);
+-                if (!This->nav_glyph_reported)
++                if (!This->nav_glyph_reported && hdr->idFrom == IDC_NAV_TOOLBAR)
+                 {
+                     This->nav_glyph_reported = TRUE;
+                     if (neutron_wl_diag())
+@@ -2743,7 +2765,7 @@
+     RECT dialog_rc;
+     RECT cancel_rc, dropdown_rc, open_rc;
+     RECT filetype_rc, filetypelabel_rc, filename_rc, filenamelabel_rc, frame_rc;
+-    RECT toolbar_rc, ebrowser_rc, customctrls_rc;
++    RECT toolbar_rc, ebrowser_rc, customctrls_rc, view_rc;
+     static const UINT min_width = 320, min_height = 200;
+     /* NEUTRON: the mockup's geometry -- a 7px margin all round, panels separated by the
+      * same, a label column for the field rows, fields to the right edge, buttons bottom
+@@ -2886,6 +2908,18 @@
+         SetRect(&toolbar_rc, margin, 0, margin, nav_h);
+     SetRect(&This->rc_crumbs, toolbar_rc.right + neutron_scale(10, This->dpi_x), 0,
+             dialog_rc.right - margin, nav_h - 1);
++    /* NEUTRON fd-thumbs: the view button at the band's right end, its edge on the list's */
++    SetRectEmpty(&view_rc);
++    if((hwnd = GetDlgItem(This->dlg_hwnd, IDC_VIEW_TOOLBAR)))
++    {
++        RECT button = { 0 };
++        SendMessageW(hwnd, TB_GETITEMRECT, 0, (LPARAM)&button);
++        view_rc.right = dialog_rc.right - margin;
++        view_rc.left = view_rc.right - button.right;
++        view_rc.top = toolbar_rc.top;
++        view_rc.bottom = view_rc.top + button.bottom + neutron_scale(2, This->dpi_y);
++        This->rc_crumbs.right = view_rc.left - neutron_scale(10, This->dpi_x);
++    }
+     neutron_reset_crumb_rects(This);
+ 
+     /* The ExplorerBrowser control. */
+@@ -2899,7 +2933,7 @@
+      */
+ 
+     /* FIXME: The Save Dialog uses a slightly different layout. */
+-    hdwp = BeginDeferWindowPos(11);
++    hdwp = BeginDeferWindowPos(12);
+ 
+     if(hdwp && This->peb)
+         IExplorerBrowser_SetRect(This->peb, &hdwp, ebrowser_rc);
+@@ -2954,6 +2988,11 @@
+                        toolbar_rc.right - toolbar_rc.left, toolbar_rc.bottom - toolbar_rc.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+ 
++    if(hdwp && (hwnd = GetDlgItem(This->dlg_hwnd, IDC_VIEW_TOOLBAR)) )
++        DeferWindowPos(hdwp, hwnd, NULL, view_rc.left, view_rc.top,
++                       view_rc.right - view_rc.left, view_rc.bottom - view_rc.top,
++                       SWP_NOZORDER | SWP_NOACTIVATE);
++
+     if(hdwp)
+         EndDeferWindowPos(hdwp);
+     else
+@@ -2976,6 +3015,9 @@
+     /* Create ExplorerBrowser instance */
+     OleInitialize(NULL);
+ 
++    /* NEUTRON fd-drop: before the first view is made, it asks */
++    This->drop_target = neutron_fddrop_register(This->dlg_hwnd);
++
+     hr = CoCreateInstance(&CLSID_ExplorerBrowser, NULL, CLSCTX_INPROC_SERVER,
+                           &IID_IExplorerBrowser, (void**)&This->peb);
+     if(FAILED(hr))
+@@ -3087,6 +3129,202 @@
+     SendMessageW(htoolbar, TB_AUTOSIZE, 0, 0);
+ }
+ 
++/*
++ * NEUTRON fd-thumbs: the button that switches the list between the details and pictures (shell32 shlview.c,
++ * neutron_thumbs.c). A folder picker has none, it lists no files. The choice is one per prefix, and only this button
++ * writes it: HKCU\\Software\\Wine\\Neutron\\FileDialog, Thumbnails (REG_DWORD). Kill switch NEUTRON_FD_THUMBS=0: no button,
++ * and the stored choice is not looked at.
++ */
++#define NEUTRON_FD_KEY L"Software\\Wine\\Neutron\\FileDialog"
++
++static BOOL neutron_thumbs_offered(FileDialogImpl *This)
++{
++    static int on = -1;
++    return neutron_env_on("NEUTRON_FD_THUMBS", &on) && !(This->options & FOS_PICKFOLDERS);
++}
++
++static BOOL neutron_load_thumbs(void)
++{
++    DWORD value = 0, size = sizeof(value);
++    return !RegGetValueW(HKEY_CURRENT_USER, NEUTRON_FD_KEY, L"Thumbnails", RRF_RT_REG_DWORD, NULL, &value, &size) && value;
++}
++
++static void neutron_save_thumbs(BOOL on)
++{
++    DWORD value = on;
++    RegSetKeyValueW(HKEY_CURRENT_USER, NEUTRON_FD_KEY, L"Thumbnails", REG_DWORD, &value, sizeof(value));
++}
++
++static void neutron_size_view_button(FileDialogImpl *This, HWND hwnd)
++{
++    SendMessageW(hwnd, TB_SETBUTTONSIZE, 0, MAKELPARAM(neutron_scale(NEUTRON_NAV_BTN_W, This->dpi_x),
++                                                       neutron_scale(NEUTRON_NAV_BTN_H, This->dpi_y)));
++    SendMessageW(hwnd, TB_AUTOSIZE, 0, 0);
++}
++
++static void init_view_button(FileDialogImpl *This, HWND hwnd)
++{
++    TBBUTTON button = { 0 };
++    HWND toolbar;
++
++    if (!neutron_thumbs_offered(This)) return;
++    toolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL,
++                              TBSTYLE_FLAT | TBSTYLE_TRANSPARENT | CCS_NODIVIDER | CCS_NORESIZE | WS_CHILD | WS_VISIBLE,
++                              0, 0, 0, 0, hwnd, (HMENU)IDC_VIEW_TOOLBAR, NULL, NULL);
++    if (!toolbar) return;
++    button.iBitmap = I_IMAGENONE;
++    button.idCommand = IDC_VIEW_THUMBS;
++    button.fsState = TBSTATE_ENABLED;
++    button.fsStyle = BTNS_BUTTON;
++    SendMessageW(toolbar, TB_BUTTONSTRUCTSIZE, sizeof(button), 0);
++    SendMessageW(toolbar, TB_SETBITMAPSIZE, 0, MAKELPARAM(1, 1));
++    SendMessageW(toolbar, TB_ADDBUTTONSW, 1, (LPARAM)&button);
++    neutron_size_view_button(This, toolbar);
++}
++
++static void neutron_show_thumbs(FileDialogImpl *This, BOOL on)
++{
++    HWND toolbar = GetDlgItem(This->dlg_hwnd, IDC_VIEW_TOOLBAR), view;
++    IShellView *psv;
++
++    This->thumbs = on;
++    if (toolbar) InvalidateRect(toolbar, NULL, TRUE);
++    if (This->peb && SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void **)&psv)))
++    {
++        if (SUCCEEDED(IShellView_GetWindow(psv, &view))) SendMessageW(view, NEUTRON_SVM_SETTHUMBS, on, 0);
++        IShellView_Release(psv);
++    }
++}
++
++static LRESULT on_view_thumbs(FileDialogImpl *This)
++{
++    if (!neutron_thumbs_offered(This)) return FALSE;
++    neutron_show_thumbs(This, !This->thumbs);
++    neutron_save_thumbs(This->thumbs);
++    return FALSE;
++}
++
++/*
++ * NEUTRON fd-drop: files were dropped on the dialog (neutron_fddrop.c). Nothing here opens, saves or writes anything; it is
++ * what the user could do by hand:
++ *  - open: go to the files' folder and select them (one, if the program takes one). If the type shown hides them, the first
++ *    type in the program's own list that shows all of them is chosen, as if picked by hand; if none does, the type stays and
++ *    the names go into the name field, which is what typing them there would be.
++ *  - a folder: go there.
++ *  - save: only go to the folder. The name typed stays, so that Save cannot hit the dropped file by accident.
++ *  - pick a folder: the dropped folder (or the dropped file's) is selected in its parent, ready for the button.
++ */
++static BOOL neutron_is_current_folder(FileDialogImpl *This, IShellItem *item)
++{
++    WCHAR *a = NULL, *b = NULL;
++    BOOL ret = FALSE;
++    int order;
++
++    if (!This->psi_folder) return FALSE;
++    if (SUCCEEDED(IShellItem_GetDisplayName(This->psi_folder, SIGDN_FILESYSPATH, &a)) &&
++        SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &b)) && a && b)
++        ret = !lstrcmpW(a, b);
++    CoTaskMemFree(a);
++    CoTaskMemFree(b);
++    return ret || IShellItem_Compare(This->psi_folder, item, SICHINT_CANONICAL, &order) == S_OK;
++}
++
++static BOOL neutron_browse_to_path(FileDialogImpl *This, const WCHAR *path, BOOL *moved)
++{
++    IShellItem *item;
++    BOOL ret = TRUE;
++    HRESULT hr;
++
++    *moved = FALSE;
++    if (!This->peb) return FALSE;
++    if (FAILED(hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item)))
++    {
++        WARN("neutron: no shell item for a dropped file's folder, %#lx\n", hr);
++        return FALSE;
++    }
++    if (!neutron_is_current_folder(This, item))
++    {
++        /* the program may refuse in OnFolderChanging */
++        IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)item, SBSP_DEFBROWSER);
++        *moved = ret = This->peb && neutron_is_current_folder(This, item);
++    }
++    IShellItem_Release(item);
++    return ret;
++}
++
++static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM lparam);
++
++static void neutron_show_type_of_dropped(FileDialogImpl *This, const struct neutron_dropped *dropped)
++{
++    HWND combo = GetDlgItem(This->dlg_hwnd, IDC_FILETYPE);
++    UINT i;
++
++    if (neutron_dropped_match(dropped, This->current_filter)) return;
++    for (i = 0; i < This->filterspec_count; i++)
++    {
++        if (!neutron_dropped_match(dropped, This->filterspecs[i].pszSpec)) continue;
++        if (i == This->filetypeindex || !combo) set_current_filter(This, This->filterspecs[i].pszSpec);
++        else
++        {
++            SendMessageW(combo, CB_SETCURSEL, i, 0);
++            on_command_filetype(This, MAKEWPARAM(IDC_FILETYPE, CBN_SELCHANGE), (LPARAM)combo);
++        }
++        break;
++    }
++}
++
++static UINT neutron_select_dropped(FileDialogImpl *This, const struct neutron_dropped *dropped, BOOL single, BOOL refresh)
++{
++    IShellView *view;
++    UINT found = 0;
++
++    if (!This->peb || FAILED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void **)&view))) return 0;
++    if (refresh) IShellView_Refresh(view);
++    found = neutron_dropped_select(dropped, view, single, &This->selection_updating);
++    IShellView_Release(view);
++    return found;
++}
++
++static void on_files_dropped(FileDialogImpl *This)
++{
++    BOOL single = !(This->options & FOS_ALLOWMULTISELECT), moved;
++    struct neutron_dropped dropped;
++    UINT wanted, found;
++    WCHAR *text;
++
++    if (!neutron_fddrop_take(This->dlg_hwnd, &dropped)) return;
++    IFileDialog2_AddRef(&This->IFileDialog2_iface);
++
++    if (This->options & FOS_PICKFOLDERS)
++    {
++        neutron_dropped_to_folder(&dropped);
++        if (!dropped.folder) neutron_browse_to_path(This, dropped.subfolder, &moved);
++        else if (neutron_browse_to_path(This, dropped.folder, &moved) &&
++                 !neutron_select_dropped(This, &dropped, TRUE, FALSE) &&
++                 (moved || !neutron_select_dropped(This, &dropped, TRUE, TRUE)))
++            set_file_name(This, dropped.subfolder);
++    }
++    else if (dropped.subfolder || This->dlg_type == ITEMDLG_TYPE_SAVE)
++        neutron_browse_to_path(This, dropped.subfolder ? dropped.subfolder : dropped.folder, &moved);
++    else if (neutron_browse_to_path(This, dropped.folder, &moved))
++    {
++        neutron_show_type_of_dropped(This, &dropped);
++        wanted = single ? 1 : dropped.count;
++        found = neutron_select_dropped(This, &dropped, single, FALSE);
++        /* a file made since the folder was read */
++        if (found < wanted && !moved && neutron_dropped_match(&dropped, This->current_filter))
++            found = neutron_select_dropped(This, &dropped, single, TRUE);
++        if (found < wanted && (text = neutron_dropped_text(&dropped, single)))
++        {
++            set_file_name(This, text);
++            free(text);
++        }
++    }
++
++    neutron_fddrop_free(&dropped);
++    IFileDialog2_Release(&This->IFileDialog2_iface);
++}
++
+ static void update_control_text(FileDialogImpl *This)
+ {
+     HWND hitem;
+@@ -3426,6 +3664,8 @@
+     }
+ 
+     neutron_init_frame(This);
++    This->thumbs = neutron_thumbs_offered(This) && neutron_load_thumbs(); /* NEUTRON fd-thumbs */
++    This->selection_updating = FALSE;
+ 
+     hitem = GetDlgItem(This->dlg_hwnd, pshHelp);
+     if(hitem) ShowWindow(hitem, SW_HIDE);
+@@ -3504,6 +3744,7 @@
+     ctrl_container_reparent(This, This->dlg_hwnd);
+     init_explorerbrowser(This);
+     init_toolbar(This, hwnd);
++    init_view_button(This, hwnd);
+     update_control_text(This);
+     update_layout(This);
+ 
+@@ -3623,6 +3864,7 @@
+                                         MulDiv(26, This->dpi_y, USER_DEFAULT_SCREEN_DPI)));
+             SendMessageW(toolbar, TB_AUTOSIZE, 0, 0);
+         }
++        if ((toolbar = GetDlgItem(hwnd, IDC_VIEW_TOOLBAR))) neutron_size_view_button(This, toolbar);
+         if (old_font) DeleteObject(old_font);
+         ERR("neutron-fd-dpi: file dialog %p laid out for %u dpi (was %u), font height %ld\n", hwnd, dpi, old, lf.lfHeight);
+     }
+@@ -3653,6 +3895,8 @@
+     TRACE("%p\n", This);
+ 
+     neutron_save_state(This);
++    neutron_fddrop_revoke(This->dlg_hwnd);
++    This->drop_target = FALSE;
+ 
+     if(This->peb)
+     {
+@@ -3792,6 +4036,7 @@
+     case IDC_NAVFORWARD:      return on_browse_forward(This);
+     case IDC_FILETYPE:        return on_command_filetype(This, wparam, lparam);
+     case IDC_NAVUP:           return on_browse_up(This);
++    case IDC_VIEW_THUMBS:     return on_view_thumbs(This);
+     case IDC_FILENAME:
+         /* NEUTRON: the painted field frame shows focus */
+         if(HIWORD(wparam) == EN_SETFOCUS || HIWORD(wparam) == EN_KILLFOCUS)
+@@ -3806,6 +4051,13 @@
+ {
+     FileDialogImpl *This = (FileDialogImpl*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+ 
++    /* NEUTRON fd-drop */
++    if(This && This->drop_target && umessage == neutron_fddrop_message())
++    {
++        on_files_dropped(This);
++        return TRUE;
++    }
++
+     switch(umessage)
+     {
+     case WM_INITDIALOG:       return on_wm_initdialog(hwnd, lparam);
+@@ -3977,6 +4229,8 @@
+     {
+         *ppvObject = &This->IFileDialogCustomize_iface;
+     }
++    else if(IsEqualGUID(riid, &IID_INeutronFileDialog))
++        *ppvObject = &This->INeutronFileDialog_iface;
+     else
+         FIXME("Unknown interface requested: %s.\n", debugstr_guid(riid));
+ 
+@@ -5202,6 +5456,7 @@
+     switch(uChange)
+     {
+     case CDBOSC_SELCHANGE:
++        if(This->selection_updating) break; /* NEUTRON fd-drop */
+         if(This->psia_selection)
+         {
+             IShellItemArray_Release(This->psia_selection);
+@@ -5345,6 +5600,61 @@
+ };
+ 
+ /**************************************************************************
++ * INeutronFileDialog implementation (wine/neutronfd.h)
++ */
++static inline FileDialogImpl *impl_from_INeutronFileDialog(INeutronFileDialog *iface)
++{
++    return CONTAINING_RECORD(iface, FileDialogImpl, INeutronFileDialog_iface);
++}
++
++static HRESULT WINAPI INeutronFileDialog_fnQueryInterface(INeutronFileDialog *iface, REFIID riid, void **ppvObject)
++{
++    FileDialogImpl *This = impl_from_INeutronFileDialog(iface);
++    return IFileDialog2_QueryInterface(&This->IFileDialog2_iface, riid, ppvObject);
++}
++
++static ULONG WINAPI INeutronFileDialog_fnAddRef(INeutronFileDialog *iface)
++{
++    FileDialogImpl *This = impl_from_INeutronFileDialog(iface);
++    return IFileDialog2_AddRef(&This->IFileDialog2_iface);
++}
++
++static ULONG WINAPI INeutronFileDialog_fnRelease(INeutronFileDialog *iface)
++{
++    FileDialogImpl *This = impl_from_INeutronFileDialog(iface);
++    return IFileDialog2_Release(&This->IFileDialog2_iface);
++}
++
++static HRESULT WINAPI INeutronFileDialog_fnShowsThumbnails(INeutronFileDialog *iface)
++{
++    return impl_from_INeutronFileDialog(iface)->thumbs ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI INeutronFileDialog_fnThumbnailsLeft(INeutronFileDialog *iface)
++{
++    FileDialogImpl *This = impl_from_INeutronFileDialog(iface);
++    HWND toolbar = GetDlgItem(This->dlg_hwnd, IDC_VIEW_TOOLBAR);
++
++    This->thumbs = FALSE;   /* for this dialog; the stored choice is the button's */
++    if(toolbar) InvalidateRect(toolbar, NULL, TRUE);
++    return S_OK;
++}
++
++static HRESULT WINAPI INeutronFileDialog_fnHandlesDrop(INeutronFileDialog *iface)
++{
++    return impl_from_INeutronFileDialog(iface)->drop_target ? S_OK : S_FALSE;
++}
++
++static const INeutronFileDialogVtbl vt_INeutronFileDialog = {
++    INeutronFileDialog_fnQueryInterface,
++    INeutronFileDialog_fnAddRef,
++    INeutronFileDialog_fnRelease,
++    INeutronFileDialog_fnShowsThumbnails,
++    INeutronFileDialog_fnThumbnailsLeft,
++    INeutronFileDialog_fnHandlesDrop
++};
++
++/**************************************************************************
+  * IOleWindow implementation
+  */
+ static inline FileDialogImpl *impl_from_IOleWindow(IOleWindow *iface)
+@@ -6339,6 +6649,7 @@
+     fdimpl->ICommDlgBrowser3_iface.lpVtbl = &vt_ICommDlgBrowser3;
+     fdimpl->IOleWindow_iface.lpVtbl = &vt_IOleWindow;
+     fdimpl->IFileDialogCustomize_iface.lpVtbl = &vt_IFileDialogCustomize;
++    fdimpl->INeutronFileDialog_iface.lpVtbl = &vt_INeutronFileDialog;
+ 
+     if(type == ITEMDLG_TYPE_OPEN)
+     {
+--- /dev/null
++++ b/dlls/comdlg32/neutron_fddrop.c
+@@ -0,0 +1,378 @@
++/*
++ * NEUTRON: a file dragged from the desktop's file manager onto an open file dialog is selected there.
++ *
++ * Before, the list (shell32's shell view) was the drop target, with Explorer's meaning: copy or move into the folder shown.
++ * That one wants the shell's own item list format, which a Linux file manager does not offer, so nothing happened at all.
++ * Now the dialog goes to the file's folder and selects the file, as the Linux desktops' and macOS' file dialogs do.
++ *
++ * Here the whole dialog window is one drop target. It takes files (CF_HDROP), never answers "move", and touches nothing on
++ * disk: Drop() copies the paths and posts a message, and the dialog does the rest outside the drag loop, because opening
++ * a folder can take longer than the 3 seconds the display driver gives a drop.
++ *
++ * Kill switch NEUTRON_FD_DROP=0: no target here, the list is its own one again (INeutronFileDialog::HandlesDrop).
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "ole2.h"
++#include "shlobj.h"
++#include "shellapi.h"
++#include "shlwapi.h"
++#include "wine/debug.h"
++
++#include "neutron_fddrop.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
++
++static const WCHAR drop_prop[] = L"neutron_fddrop";
++
++struct fd_drop_target
++{
++    IDropTarget IDropTarget_iface;
++    LONG ref;
++    HWND hwnd;                  /* NULL once the dialog is gone */
++    BOOL has_files;
++    struct neutron_dropped dropped;
++};
++
++static struct fd_drop_target *impl_from_IDropTarget(IDropTarget *iface)
++{
++    return CONTAINING_RECORD(iface, struct fd_drop_target, IDropTarget_iface);
++}
++
++BOOL neutron_fddrop_on(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv("NEUTRON_FD_DROP");
++        on = !(e && e[0] == '0');
++    }
++    return on;
++}
++
++UINT neutron_fddrop_message(void)
++{
++    static UINT msg;
++    if (!msg) msg = RegisterWindowMessageW(L"NeutronFileDialogDrop");
++    return msg;
++}
++
++void neutron_fddrop_free(struct neutron_dropped *dropped)
++{
++    UINT i;
++    for (i = 0; i < dropped->count; i++) free(dropped->names[i]);
++    free(dropped->names);
++    free(dropped->folder);
++    free(dropped->subfolder);
++    memset(dropped, 0, sizeof(*dropped));
++}
++
++/* names are the ones on disk on both sides (the drag's path, the folder's listing), so the case counts */
++static int __cdecl compare_names(const void *a, const void *b)
++{
++    return wcscmp(*(const WCHAR * const *)a, *(const WCHAR * const *)b);
++}
++
++/* splits a full path at its last separator; the folder keeps a root's one ("Z:\", "\\?\unix\") */
++static BOOL split_path(const WCHAR *path, WCHAR **folder, WCHAR **name)
++{
++    SIZE_T len = wcslen(path);
++    const WCHAR *end = path + len, *sep;
++    BOOL root;
++
++    while (end > path && (end[-1] == '\\' || end[-1] == '/')) end--;
++    for (sep = end; sep > path && sep[-1] != '\\' && sep[-1] != '/'; sep--) ;
++    if (sep == path || sep == end) return FALSE;
++    root = (sep - path == 3 && path[1] == ':') || (sep - path == 9 && !wcsnicmp(path, L"\\\\?\\unix", 8));
++    if (sep - path <= 2) return FALSE;
++    *name = calloc(end - sep + 1, sizeof(WCHAR));
++    *folder = calloc(sep - path + 1, sizeof(WCHAR));
++    if (!*name || !*folder)
++    {
++        free(*name);
++        free(*folder);
++        return FALSE;
++    }
++    memcpy(*name, sep, (end - sep) * sizeof(WCHAR));
++    memcpy(*folder, path, (sep - path - (root ? 0 : 1)) * sizeof(WCHAR));
++    return TRUE;
++}
++
++static WCHAR *get_drop_path(HDROP drop, UINT i)
++{
++    UINT len = DragQueryFileW(drop, i, NULL, 0);
++    WCHAR *path;
++
++    if (!len || !(path = calloc(len + 2, sizeof(WCHAR)))) return NULL;
++    DragQueryFileW(drop, i, path, len + 1);
++    return path;
++}
++
++/* The files of the first file's folder; folders only count if there is no file. */
++static BOOL read_drop(HDROP drop, struct neutron_dropped *d)
++{
++    UINT count = DragQueryFileW(drop, ~0u, NULL, 0), i;
++    WCHAR *path, *folder, *name, *first_folder = NULL;
++
++    memset(d, 0, sizeof(*d));
++    if (!count || !(d->names = calloc(count, sizeof(*d->names)))) return FALSE;
++    for (i = 0; i < count; i++)
++    {
++        DWORD attr;
++
++        if (!(path = get_drop_path(drop, i))) continue;
++        attr = GetFileAttributesW(path);
++        if (attr == INVALID_FILE_ATTRIBUTES)
++        {
++            free(path);
++            continue;
++        }
++        if (attr & FILE_ATTRIBUTE_DIRECTORY)
++        {
++            if (first_folder) free(path);
++            else first_folder = path;
++            continue;
++        }
++        if (split_path(path, &folder, &name))
++        {
++            if (!d->folder) { d->folder = folder; folder = NULL; }
++            if (!folder || !wcscmp(folder, d->folder)) d->names[d->count++] = name;
++            else free(name);
++            free(folder);
++        }
++        free(path);
++    }
++    if (d->count) qsort(d->names, d->count, sizeof(*d->names), compare_names);
++    else if (first_folder)
++    {
++        if (split_path(first_folder, &d->folder, &name)) free(name);
++        d->subfolder = first_folder;
++        first_folder = NULL;
++    }
++    free(first_folder);
++    if (d->folder || d->subfolder) return TRUE;
++    neutron_fddrop_free(d);
++    return FALSE;
++}
++
++static HRESULT WINAPI fd_drop_QueryInterface(IDropTarget *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDropTarget))
++    {
++        *out = iface;
++        IDropTarget_AddRef(iface);
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI fd_drop_AddRef(IDropTarget *iface)
++{
++    return InterlockedIncrement(&impl_from_IDropTarget(iface)->ref);
++}
++
++static ULONG WINAPI fd_drop_Release(IDropTarget *iface)
++{
++    struct fd_drop_target *This = impl_from_IDropTarget(iface);
++    ULONG ref = InterlockedDecrement(&This->ref);
++
++    if (!ref)
++    {
++        neutron_fddrop_free(&This->dropped);
++        free(This);
++    }
++    return ref;
++}
++
++/* "copy" is what a file manager offers for "give this to that program"; "move" would let it delete the file afterwards */
++static DWORD get_effect(struct fd_drop_target *This, DWORD allowed)
++{
++    if (!This->has_files || !This->hwnd || !IsWindowEnabled(This->hwnd)) return DROPEFFECT_NONE;
++    if (allowed & DROPEFFECT_COPY) return DROPEFFECT_COPY;
++    if (allowed & DROPEFFECT_LINK) return DROPEFFECT_LINK;
++    return DROPEFFECT_NONE;
++}
++
++static FORMATETC hdrop_format = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
++
++static HRESULT WINAPI fd_drop_DragEnter(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
++{
++    struct fd_drop_target *This = impl_from_IDropTarget(iface);
++
++    This->has_files = data && IDataObject_QueryGetData(data, &hdrop_format) == S_OK;
++    *effect = get_effect(This, *effect);
++    return S_OK;
++}
++
++static HRESULT WINAPI fd_drop_DragOver(IDropTarget *iface, DWORD keys, POINTL pt, DWORD *effect)
++{
++    *effect = get_effect(impl_from_IDropTarget(iface), *effect);
++    return S_OK;
++}
++
++static HRESULT WINAPI fd_drop_DragLeave(IDropTarget *iface)
++{
++    impl_from_IDropTarget(iface)->has_files = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI fd_drop_Drop(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
++{
++    struct fd_drop_target *This = impl_from_IDropTarget(iface);
++    STGMEDIUM medium = { 0 };
++
++    *effect = get_effect(This, *effect);
++    This->has_files = FALSE;
++    if (*effect == DROPEFFECT_NONE || !data || FAILED(IDataObject_GetData(data, &hdrop_format, &medium)))
++    {
++        *effect = DROPEFFECT_NONE;
++        return S_OK;
++    }
++    neutron_fddrop_free(&This->dropped);
++    if (medium.tymed == TYMED_HGLOBAL && read_drop((HDROP)medium.hGlobal, &This->dropped))
++        PostMessageW(This->hwnd, neutron_fddrop_message(), 0, 0);
++    else
++        *effect = DROPEFFECT_NONE;
++    TRACE("%u files, folder %s, subfolder %s\n", This->dropped.count, debugstr_w(This->dropped.folder),
++          debugstr_w(This->dropped.subfolder));
++    ReleaseStgMedium(&medium);
++    return S_OK;
++}
++
++static const IDropTargetVtbl fd_drop_vtbl =
++{
++    fd_drop_QueryInterface,
++    fd_drop_AddRef,
++    fd_drop_Release,
++    fd_drop_DragEnter,
++    fd_drop_DragOver,
++    fd_drop_DragLeave,
++    fd_drop_Drop
++};
++
++BOOL neutron_fddrop_register(HWND hwnd)
++{
++    struct fd_drop_target *This;
++
++    if (!neutron_fddrop_on() || !(This = calloc(1, sizeof(*This)))) return FALSE;
++    This->IDropTarget_iface.lpVtbl = &fd_drop_vtbl;
++    This->ref = 1;
++    This->hwnd = hwnd;
++    if (FAILED(RegisterDragDrop(hwnd, &This->IDropTarget_iface)) || !SetPropW(hwnd, drop_prop, This))
++    {
++        IDropTarget_Release(&This->IDropTarget_iface);
++        return FALSE;
++    }
++    return TRUE;    /* the property holds our reference */
++}
++
++void neutron_fddrop_revoke(HWND hwnd)
++{
++    struct fd_drop_target *This = RemovePropW(hwnd, drop_prop);
++
++    if (!This) return;
++    RevokeDragDrop(hwnd);
++    This->hwnd = NULL;
++    IDropTarget_Release(&This->IDropTarget_iface);
++}
++
++BOOL neutron_fddrop_take(HWND hwnd, struct neutron_dropped *dropped)
++{
++    struct fd_drop_target *This = GetPropW(hwnd, drop_prop);
++
++    if (!This || (!This->dropped.folder && !This->dropped.subfolder)) return FALSE;
++    *dropped = This->dropped;
++    memset(&This->dropped, 0, sizeof(This->dropped));
++    return TRUE;
++}
++
++/* a folder picker's view of a drop: the folder itself, or the one the files are in, as an item of its parent */
++void neutron_dropped_to_folder(struct neutron_dropped *dropped)
++{
++    WCHAR *target = dropped->subfolder ? dropped->subfolder : dropped->folder, *folder = NULL, *name = NULL;
++
++    if (dropped->subfolder) free(dropped->folder);
++    dropped->subfolder = dropped->folder = NULL;
++    neutron_fddrop_free(dropped);
++    dropped->subfolder = target;
++    if (!target || !split_path(target, &folder, &name)) return;
++    dropped->folder = folder;
++    if ((dropped->names = calloc(1, sizeof(*dropped->names)))) dropped->names[dropped->count++] = name;
++    else free(name);
++}
++
++BOOL neutron_dropped_match(const struct neutron_dropped *dropped, const WCHAR *spec)
++{
++    UINT i;
++
++    if (!spec || !spec[0]) return TRUE;
++    for (i = 0; i < dropped->count; i++) if (!PathMatchSpecW(dropped->names[i], spec)) return FALSE;
++    return TRUE;
++}
++
++WCHAR *neutron_dropped_text(const struct neutron_dropped *dropped, BOOL single)
++{
++    UINT i, count = single ? min(1, dropped->count) : dropped->count;
++    SIZE_T len = 1;
++    WCHAR *text, *p;
++
++    for (i = 0; i < count; i++) len += wcslen(dropped->names[i]) + 3;
++    if (!(text = calloc(len, sizeof(WCHAR)))) return NULL;
++    if (count == 1) return wcscpy(text, dropped->names[0]);
++    for (i = 0, p = text; i < count; i++) p += swprintf(p, len - (p - text), i ? L" \"%s\"" : L"\"%s\"", dropped->names[i]);
++    return text;
++}
++
++UINT neutron_dropped_select(const struct neutron_dropped *dropped, IShellView *view, BOOL single, BOOL *updating)
++{
++    IShellFolder *folder = NULL;
++    IFolderView2 *fv;
++    int count = 0, i, found = 0, *items = NULL;
++
++    if (FAILED(IShellView_QueryInterface(view, &IID_IFolderView2, (void **)&fv))) return 0;
++    if (SUCCEEDED(IFolderView2_GetFolder(fv, &IID_IShellFolder, (void **)&folder)) && folder &&
++        SUCCEEDED(IFolderView2_ItemCount(fv, SVGIO_ALLVIEW, &count)) && count > 0 &&
++        (items = malloc(count * sizeof(*items))))
++    {
++        UINT wanted = single ? min(1, dropped->count) : dropped->count;
++
++        for (i = 0; i < count && found < wanted; i++)
++        {
++            WCHAR name[MAX_PATH], *key = name;
++            LPITEMIDLIST pidl = NULL;
++            STRRET str;
++
++            if (FAILED(IFolderView2_Item(fv, i, &pidl)) || !pidl) continue;
++            if (SUCCEEDED(IShellFolder_GetDisplayNameOf(folder, pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &str)) &&
++                SUCCEEDED(StrRetToBufW(&str, pidl, name, ARRAY_SIZE(name))) &&
++                bsearch(&key, dropped->names, wanted, sizeof(*dropped->names), compare_names))
++                items[found++] = i;
++            ILFree(pidl);
++        }
++    }
++    *updating = found > 0;
++    IFolderView2_SelectItem(fv, -1, SVSI_DESELECTOTHERS);
++    for (i = 0; i < found; i++)
++    {
++        DWORD flags = SVSI_SELECT;
++
++        if (!i) flags |= SVSI_FOCUSED | SVSI_ENSUREVISIBLE;
++        if (i == found - 1) *updating = FALSE;
++        IFolderView2_SelectItem(fv, items[i], flags);
++    }
++    *updating = FALSE;
++    free(items);
++    if (folder) IShellFolder_Release(folder);
++    IFolderView2_Release(fv);
++    return found;
++}
+--- /dev/null
++++ b/dlls/comdlg32/neutron_fddrop.h
+@@ -0,0 +1,35 @@
++/* NEUTRON: files dropped on an open file dialog, see neutron_fddrop.c */
++
++#ifndef __COMDLG32_NEUTRON_FDDROP_H
++#define __COMDLG32_NEUTRON_FDDROP_H
++
++#include "shobjidl.h"
++
++BOOL neutron_fddrop_on(void);
++UINT neutron_fddrop_message(void);
++/* From now on a drop posts neutron_fddrop_message() to hwnd. FALSE: no drop target (switched off, or the window has one). */
++BOOL neutron_fddrop_register(HWND hwnd);
++void neutron_fddrop_revoke(HWND hwnd);
++
++/* what was dropped last, taken by the message's handler */
++struct neutron_dropped
++{
++    WCHAR *folder;              /* the folder to show */
++    WCHAR **names;              /* files in it, without a path, sorted (neutron_compare_name); NULL: just the folder */
++    UINT count;
++    WCHAR *subfolder;           /* one folder was dropped and nothing else: its full path (folder is its parent then) */
++};
++BOOL neutron_fddrop_take(HWND hwnd, struct neutron_dropped *dropped);
++void neutron_fddrop_free(struct neutron_dropped *dropped);
++/* for a folder picker: subfolder becomes the folder meant, folder its parent (NULL for a root), names its one name */
++void neutron_dropped_to_folder(struct neutron_dropped *dropped);
++
++/* the first of count filter specs ("*.png;*.jpg") that lets all dropped files through, or -1 */
++BOOL neutron_dropped_match(const struct neutron_dropped *dropped, const WCHAR *spec);
++/* the text a user would type for the files: one bare, several in quotes; free() */
++WCHAR *neutron_dropped_text(const struct neutron_dropped *dropped, BOOL single);
++/* Selects the dropped files in the view and nothing else. *updating is TRUE while more changes follow, FALSE for the last
++ * one, so that the dialog reads the selection once. Returns how many were found (at most 1 if single). */
++UINT neutron_dropped_select(const struct neutron_dropped *dropped, IShellView *view, BOOL single, BOOL *updating);
++
++#endif
+--- a/dlls/shell32/Makefile.in
++++ b/dlls/shell32/Makefile.in
+@@ -27,6 +27,7 @@
+ 	enumobjects.c \
+ 	folders.c \
+ 	iconcache.c \
++	neutron_thumbs.c \
+ 	new_menu.c \
+ 	pidl.c \
+ 	recyclebin.c \
+--- a/dlls/shell32/ebrowser.c
++++ b/dlls/shell32/ebrowser.c
+@@ -33,6 +33,7 @@
+ 
+ #include "shell32_main.h"
+ #include "pidl.h"
++#include "wine/neutronfd.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(shell);
+ 
+@@ -985,6 +986,10 @@
+     {
+         *ppvObject = &This->ICommDlgBrowser3_iface;
+     }
++    else if(IsEqualIID(riid, &IID_INeutronFileDialog)) /* NEUTRON: the view asks for the file dialog behind this browser */
++    {
++        return This->pcdb_site ? ICommDlgBrowser_QueryInterface(This->pcdb_site, riid, ppvObject) : E_NOINTERFACE;
++    }
+     else if(IsEqualIID(riid, &IID_IObjectWithSite))
+     {
+         *ppvObject = &This->IObjectWithSite_iface;
+--- /dev/null
++++ b/dlls/shell32/neutron_thumbs.c
+@@ -0,0 +1,1282 @@
++/*
++ * NEUTRON: pictures for the files of a shell view (the file dialog's thumbnails view).
++ *
++ * Where a picture comes from, in this order:
++ *  1. the desktop's own thumbnail cache (freedesktop.org Thumbnail Managing Standard): $XDG_CACHE_HOME/thumbnails or
++ *     ~/.cache/thumbnails, <size>/<md5 of the file's URI>.png, valid only if its Thumb::MTime is the file's. READ ONLY:
++ *     nothing is ever written there and no thumbnailer is started.
++ *  2. png, jpg, gif, bmp and tif files through WIC. A picture file is untrusted input and Wine's decoders allocate the whole
++ *     picture before a caller can ask for its size, so the size is read from the file's header here first.
++ *  3. none: the view draws the file's icon.
++ *
++ * Threads. The view (one window, one thread) owns the entries; workers only see copies: a job (path, serial number) goes
++ * out, a result (pixels, serial number) comes back through the list `done` and one posted message. An item that has gone, or
++ * a changed picture size, makes the serial number unknown and the result is thrown away. neutron_thumbs_destroy() never
++ * waits: the workers hold their own reference on the structure and on this DLL and leave at their next check.
++ *
++ * Memory. The pictures of one view are capped (CACHE_BYTES, least recently drawn ones go first), and so is what all
++ * decoders of the process may use at one time (DECODE_BUDGET).
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define COBJMACROS
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "winternl.h"
++#include "objbase.h"
++#include "shlobj.h"
++#include "shlwapi.h"
++#include "commctrl.h"
++#include "commoncontrols.h"
++#include "wine/debug.h"
++#include "wine/exception.h"
++#include "wine/list.h"
++#include "wine/rbtree.h"
++#include "wine/server.h"
++
++#include "pidl.h"
++#include "shell32_main.h"
++#include "neutron_thumbs.h"
++
++#include "initguid.h"
++#include "wincodec.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(shell);
++
++#define CACHE_BYTES     (32 * 1024 * 1024)
++#define MAX_FILE        (64 * 1024 * 1024)
++#define MAX_CACHED_PNG  (8 * 1024 * 1024)
++#define MAX_SIDE        65535
++#ifdef _WIN64
++#define DECODE_BUDGET   (320ull * 1024 * 1024)
++#define WORKERS         3
++#else
++#define DECODE_BUDGET   (96ull * 1024 * 1024)
++#define WORKERS         2
++#endif
++#define ICON_SLOTS      32
++
++struct md5_ctx
++{
++    unsigned int i[2];
++    unsigned int buf[4];
++    unsigned char in[64];
++    unsigned char digest[16];
++};
++extern void WINAPI MD5Init( struct md5_ctx * );
++extern void WINAPI MD5Update( struct md5_ctx *, const unsigned char *, unsigned int );
++extern void WINAPI MD5Final( struct md5_ctx * );
++
++struct pixels
++{
++    int w, h;
++    DWORD *bits;    /* premultiplied BGRA, w * h */
++};
++
++enum entry_state { ENTRY_QUEUED, ENTRY_LOADING, ENTRY_READY, ENTRY_NONE };
++
++struct entry
++{
++    struct wine_rb_entry node;
++    LPCITEMIDLIST pidl;         /* the key; owned by the list view item */
++    ULONG serial;
++    enum entry_state state;
++    struct list link;           /* QUEUED: thumbs->queue; READY: thumbs->lru */
++    WCHAR *path;                /* QUEUED */
++    struct pixels pix;          /* READY */
++};
++
++struct result
++{
++    struct list link;
++    LPCITEMIDLIST pidl;
++    ULONG serial;
++    struct pixels pix;          /* bits NULL: no picture */
++};
++
++struct icon_slot
++{
++    int index, size;
++    struct pixels pix;
++};
++
++struct neutron_thumbs
++{
++    LONG ref;
++    CRITICAL_SECTION cs;        /* everything the workers touch: hwnd, box, posted, queue, done, threads */
++    HWND hwnd;
++    UINT msg;
++    int box;
++    BOOL posted;
++    struct list queue, done;
++    unsigned int threads;
++    HANDLE wake;                /* semaphore: one count per job, WORKERS counts at the end */
++    LONG quit;
++    /* the view's thread only */
++    IShellFolder *folder;
++    struct wine_rb_tree tree;
++    struct list lru;
++    SIZE_T bytes;
++    ULONG serial;
++    HDC dc;
++    HBITMAP dib, old_dib;
++    DWORD *dib_bits;
++    int dib_size;
++    struct icon_slot icons[ICON_SLOTS];
++    unsigned int icon_next;
++};
++
++struct job
++{
++    LPCITEMIDLIST pidl;
++    ULONG serial;
++    WCHAR *path;
++    int box;
++};
++
++BOOL neutron_thumbs_on(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_FD_THUMBS" );
++        on = !(e && e[0] == '0');
++    }
++    return on;
++}
++
++/***********************************************************************
++ * area-average reduction, fed row by row; never enlarges
++ */
++struct shrink
++{
++    UINT w, h, tw, th, y;
++    UINT *first, *last;         /* source pixels of a target column */
++    float *wfirst, *wlast;      /* and the weights of the outer two */
++    float *row, *acc;
++    DWORD *out;
++};
++
++static void shrink_free( struct shrink *s )
++{
++    free( s->first ); free( s->last ); free( s->wfirst ); free( s->wlast ); free( s->row ); free( s->acc ); free( s->out );
++    memset( s, 0, sizeof(*s) );
++}
++
++static BOOL shrink_init( struct shrink *s, UINT w, UINT h, UINT box )
++{
++    UINT x;
++
++    memset( s, 0, sizeof(*s) );
++    if (!w || !h || !box) return FALSE;
++    s->w = s->tw = w;
++    s->h = s->th = h;
++    if (w > box || h > box)
++    {
++        if (w >= h) { s->tw = box; s->th = max( 1, ((ULONGLONG)h * box + w / 2) / w ); }
++        else        { s->th = box; s->tw = max( 1, ((ULONGLONG)w * box + h / 2) / h ); }
++    }
++    s->first = malloc( s->tw * sizeof(UINT) );
++    s->last = malloc( s->tw * sizeof(UINT) );
++    s->wfirst = malloc( s->tw * sizeof(float) );
++    s->wlast = malloc( s->tw * sizeof(float) );
++    s->row = malloc( s->tw * 4 * sizeof(float) );
++    s->acc = calloc( s->tw * 4, sizeof(float) );
++    s->out = malloc( (SIZE_T)s->tw * s->th * 4 );
++    if (!s->first || !s->last || !s->wfirst || !s->wlast || !s->row || !s->acc || !s->out)
++    {
++        shrink_free( s );
++        return FALSE;
++    }
++    for (x = 0; x < s->tw; x++)
++    {
++        ULONGLONG a = (ULONGLONG)x * w, b = (ULONGLONG)(x + 1) * w; /* in 1 / tw source pixels */
++        s->first[x] = a / s->tw;
++        s->last[x] = (b - 1) / s->tw;
++        if (s->first[x] == s->last[x])
++        {
++            s->wfirst[x] = (float)(b - a) / s->tw;
++            s->wlast[x] = 0;
++        }
++        else
++        {
++            s->wfirst[x] = (float)((ULONGLONG)(s->first[x] + 1) * s->tw - a) / s->tw;
++            s->wlast[x] = (float)(b - (ULONGLONG)s->last[x] * s->tw) / s->tw;
++        }
++    }
++    return TRUE;
++}
++
++static void shrink_flush( struct shrink *s, UINT ty )
++{
++    DWORD *out = s->out + (SIZE_T)ty * s->tw;
++    UINT x, c;
++
++    for (x = 0; x < s->tw; x++)
++    {
++        BYTE v[4];
++        for (c = 0; c < 4; c++)
++        {
++            int i = (int)(s->acc[x * 4 + c] + 0.5f);
++            v[c] = min( 255, max( 0, i ) );
++        }
++        for (c = 0; c < 3; c++) v[c] = min( v[c], v[3] );
++        out[x] = v[0] | (v[1] << 8) | (v[2] << 16) | ((DWORD)v[3] << 24);
++    }
++    memset( s->acc, 0, s->tw * 4 * sizeof(float) );
++}
++
++static void shrink_row( struct shrink *s, const DWORD *src )
++{
++    const float fx = (float)s->tw / s->w;
++    ULONGLONG a, b, end;
++    UINT x, i, ty;
++    float w1, w2;
++
++    if (s->y >= s->h) return;
++    for (x = 0; x < s->tw; x++)
++    {
++        const BYTE *p = (const BYTE *)(src + s->first[x]);
++        float c0 = p[0] * s->wfirst[x], c1 = p[1] * s->wfirst[x], c2 = p[2] * s->wfirst[x], c3 = p[3] * s->wfirst[x];
++        UINT i0 = 0, i1 = 0, i2 = 0, i3 = 0;
++
++        if (s->last[x] != s->first[x])
++        {
++            for (i = s->first[x] + 1, p += 4; i < s->last[x]; i++, p += 4)
++            {
++                i0 += p[0]; i1 += p[1]; i2 += p[2]; i3 += p[3];
++            }
++            c0 += p[0] * s->wlast[x]; c1 += p[1] * s->wlast[x]; c2 += p[2] * s->wlast[x]; c3 += p[3] * s->wlast[x];
++        }
++        s->row[x * 4] = (c0 + i0) * fx;
++        s->row[x * 4 + 1] = (c1 + i1) * fx;
++        s->row[x * 4 + 2] = (c2 + i2) * fx;
++        s->row[x * 4 + 3] = (c3 + i3) * fx;
++    }
++
++    a = (ULONGLONG)s->y * s->th;                /* in 1 / h target rows */
++    b = a + s->th;
++    ty = a / s->h;
++    end = (ULONGLONG)(ty + 1) * s->h;
++    w1 = (float)(min( b, end ) - a) / s->h;
++    w2 = b > end ? (float)(b - end) / s->h : 0;
++    for (x = 0; x < s->tw * 4; x++) s->acc[x] += s->row[x] * w1;
++    if (b >= end)
++    {
++        shrink_flush( s, ty );
++        if (w2 > 0) for (x = 0; x < s->tw * 4; x++) s->acc[x] = s->row[x] * w2;
++    }
++    s->y++;
++}
++
++/* EXIF orientation 1..8 */
++static BOOL orient_pixels( struct pixels *p, int orientation )
++{
++    DWORD *bits;
++    int x, y, w = p->w, h = p->h;
++
++    if (orientation < 2 || orientation > 8) return TRUE;
++    if (!(bits = malloc( (SIZE_T)w * h * 4 ))) return FALSE;
++    for (y = 0; y < h; y++) for (x = 0; x < w; x++)
++    {
++        DWORD v = p->bits[y * w + x];
++        switch (orientation)
++        {
++        case 2: bits[y * w + w - 1 - x] = v; break;
++        case 3: bits[(h - 1 - y) * w + w - 1 - x] = v; break;
++        case 4: bits[(h - 1 - y) * w + x] = v; break;
++        case 5: bits[x * h + y] = v; break;
++        case 6: bits[x * h + h - 1 - y] = v; break;
++        case 7: bits[(w - 1 - x) * h + h - 1 - y] = v; break;
++        case 8: bits[(w - 1 - x) * h + y] = v; break;
++        }
++    }
++    free( p->bits );
++    p->bits = bits;
++    if (orientation >= 5) { p->w = h; p->h = w; }
++    return TRUE;
++}
++
++/***********************************************************************
++ * what a picture file claims to be, read from its header
++ */
++struct sniffed
++{
++    const GUID *container;
++    ULONGLONG w, h;
++    ULONGLONG bytes;            /* what decoding it takes, estimated high */
++    int orientation;
++};
++
++static UINT be16( const BYTE *p ) { return p[0] << 8 | p[1]; }
++static UINT be32( const BYTE *p ) { return (UINT)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
++static UINT le16( const BYTE *p ) { return p[1] << 8 | p[0]; }
++static UINT le32( const BYTE *p ) { return (UINT)p[3] << 24 | p[2] << 16 | p[1] << 8 | p[0]; }
++
++struct tiff_info { UINT w, h, bits, samples, tw, th, rows, orientation; };
++
++static BOOL read_ifd0( const BYTE *d, DWORD len, struct tiff_info *t )
++{
++    UINT (*r16)(const BYTE *), (*r32)(const BYTE *), off, n, i;
++
++    memset( t, 0, sizeof(*t) );
++    t->bits = t->samples = 1;
++    if (len < 8) return FALSE;
++    if (!memcmp( d, "II*\0", 4 )) { r16 = le16; r32 = le32; }
++    else if (!memcmp( d, "MM\0*", 4 )) { r16 = be16; r32 = be32; }
++    else return FALSE;
++    off = r32( d + 4 );
++    if (off > len - 2) return FALSE;
++    n = r16( d + off );
++    off += 2;
++    for (i = 0; i < n && len - off >= 12; i++, off += 12)
++    {
++        UINT tag = r16( d + off ), type = r16( d + off + 2 ), count = r32( d + off + 4 ), v;
++
++        if (type == 3 && count <= 2) v = r16( d + off + 8 );
++        else if (type == 4 && count == 1) v = r32( d + off + 8 );
++        else if (type == 3 && r32( d + off + 8 ) <= len - 2) v = r16( d + r32( d + off + 8 ) );
++        else continue;
++        switch (tag)
++        {
++        case 256: t->w = v; break;
++        case 257: t->h = v; break;
++        case 258: t->bits = v; break;
++        case 274: t->orientation = v; break;
++        case 277: t->samples = v; break;
++        case 278: t->rows = v; break;
++        case 322: t->tw = v; break;
++        case 323: t->th = v; break;
++        }
++    }
++    return TRUE;
++}
++
++static BOOL sniff_jpeg( const BYTE *d, DWORD len, struct sniffed *s )
++{
++    DWORD pos = 2;
++
++    while (len - pos >= 4)
++    {
++        BYTE marker;
++        UINT size;
++
++        if (d[pos] != 0xff) return FALSE;
++        marker = d[pos + 1];
++        if (marker == 0xff) { pos++; continue; }
++        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { pos += 2; continue; }
++        if (marker == 0xd9 || marker == 0xda) return FALSE;
++        size = be16( d + pos + 2 );
++        if (size < 2 || len - pos - 2 < size) return FALSE;
++        if (marker == 0xe1 && size >= 16 && !memcmp( d + pos + 4, "Exif\0\0", 6 ))
++        {
++            struct tiff_info t;
++            if (read_ifd0( d + pos + 10, size - 8, &t )) s->orientation = t.orientation;
++        }
++        if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc)
++        {
++            if (size < 8) return FALSE;
++            s->h = be16( d + pos + 5 );
++            s->w = be16( d + pos + 7 );
++            s->bytes = s->w * s->h * (marker == 0xc0 || marker == 0xc1 ? 4 : 10);
++            s->container = &GUID_ContainerFormatJpeg;
++            return TRUE;
++        }
++        pos += 2 + size;
++    }
++    return FALSE;
++}
++
++/* the decoder reads every frame of an animation at once: end the file after the first one */
++static BOOL sniff_gif( BYTE *d, DWORD *plen, struct sniffed *s )
++{
++    DWORD len = *plen, pos = 13;
++
++    if (len < 14) return FALSE;
++    if (d[10] & 0x80) pos += 3u << ((d[10] & 7) + 1);
++    while (pos < len)
++    {
++        BOOL image = d[pos] == 0x2c;
++
++        if (image)
++        {
++            if (len - pos < 11) return FALSE;
++            s->w = max( le16( d + pos + 5 ), le16( d + 6 ) );
++            s->h = max( le16( d + pos + 7 ), le16( d + 8 ) );
++            s->bytes = s->w * s->h * 5;
++            if (d[pos + 9] & 0x80) pos += 3u << ((d[pos + 9] & 7) + 1);
++            pos += 11;
++        }
++        else if (d[pos] == 0x21) pos += 2;
++        else return FALSE;
++        while (pos < len && d[pos]) pos += d[pos] + 1;
++        if (pos >= len) return FALSE;
++        pos++;
++        if (image)
++        {
++            if (pos >= len) return FALSE;
++            d[pos] = 0x3b;
++            *plen = pos + 1;
++            s->container = &GUID_ContainerFormatGif;
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static BOOL sniff( BYTE *d, DWORD *plen, struct sniffed *s )
++{
++    DWORD len = *plen;
++
++    memset( s, 0, sizeof(*s) );
++    if (len < 32) return FALSE;
++    if (!memcmp( d, "\x89PNG\r\n\x1a\n", 8 ))
++    {
++        if (memcmp( d + 12, "IHDR", 4 )) return FALSE;
++        s->w = be32( d + 16 );
++        s->h = be32( d + 20 );
++        s->bytes = s->w * s->h * (d[24] == 16 ? 8 : 4);
++        s->container = &GUID_ContainerFormatPng;
++    }
++    else if (d[0] == 0xff && d[1] == 0xd8)
++    {
++        if (!sniff_jpeg( d, len, s )) return FALSE;
++    }
++    else if (!memcmp( d, "GIF87a", 6 ) || !memcmp( d, "GIF89a", 6 ))
++    {
++        if (!sniff_gif( d, plen, s )) return FALSE;
++    }
++    else if (d[0] == 'B' && d[1] == 'M')
++    {
++        if (le32( d + 14 ) == 12) { s->w = le16( d + 18 ); s->h = le16( d + 20 ); }
++        else
++        {
++            INT h = (INT)le32( d + 22 );
++            s->w = le32( d + 18 );
++            s->h = h < 0 ? -(LONGLONG)h : h;
++        }
++        s->bytes = s->w * s->h * 4;
++        s->container = &GUID_ContainerFormatBmp;
++    }
++    else
++    {
++        struct tiff_info t;
++        ULONGLONG bpp, chunk;
++
++        if (!read_ifd0( d, len, &t ) || t.bits > 64 || t.samples > 16) return FALSE;
++        if (t.tw > MAX_SIDE || t.th > MAX_SIDE) return FALSE;
++        s->w = t.w;
++        s->h = t.h;
++        bpp = max( 1, t.bits * t.samples / 8 );
++        chunk = t.tw ? (ULONGLONG)t.tw * t.th : s->w * min( t.rows ? t.rows : t.h, t.h );
++        s->bytes = max( chunk * bpp * 2, 16 * 1024 * 1024 );
++        s->orientation = t.orientation;
++        s->container = &GUID_ContainerFormatTiff;
++    }
++    if (!s->w || !s->h || s->w > MAX_SIDE || s->h > MAX_SIDE) return FALSE;
++    /* the picture's size bounds the time, its decoded size the memory */
++    return s->w * s->h <= DECODE_BUDGET / 4 && s->bytes <= DECODE_BUDGET;
++}
++
++/***********************************************************************
++ * the process-wide limit on memory in use for decoding
++ */
++static CRITICAL_SECTION budget_cs;
++static CRITICAL_SECTION_DEBUG budget_cs_debug =
++{
++    0, 0, &budget_cs, { &budget_cs_debug.ProcessLocksList, &budget_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": budget_cs") }
++};
++static CRITICAL_SECTION budget_cs = { &budget_cs_debug, -1, 0, 0, 0, 0 };
++static CONDITION_VARIABLE budget_cv = CONDITION_VARIABLE_INIT;
++static ULONGLONG budget_used;
++
++static BOOL budget_take( struct neutron_thumbs *thumbs, ULONGLONG bytes )
++{
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &budget_cs );
++    while (!ReadNoFence( &thumbs->quit ))
++    {
++        if (!budget_used || budget_used + bytes <= DECODE_BUDGET)
++        {
++            budget_used += bytes;
++            ret = TRUE;
++            break;
++        }
++        SleepConditionVariableCS( &budget_cv, &budget_cs, 100 );
++    }
++    LeaveCriticalSection( &budget_cs );
++    return ret;
++}
++
++static void budget_give( ULONGLONG bytes )
++{
++    EnterCriticalSection( &budget_cs );
++    budget_used -= bytes;
++    LeaveCriticalSection( &budget_cs );
++    WakeAllConditionVariable( &budget_cv );
++}
++
++/***********************************************************************
++ * decoding, on a worker thread
++ */
++static BOOL decode_wic( struct neutron_thumbs *thumbs, IWICImagingFactory *factory, BYTE *data, DWORD len,
++                        const struct sniffed *s, int box, struct pixels *out )
++{
++    IWICStream *stream = NULL;
++    IWICBitmapDecoder *decoder = NULL;
++    IWICBitmapFrameDecode *frame = NULL;
++    IWICFormatConverter *converter = NULL;
++    struct shrink shrink = { 0 };
++    DWORD *band = NULL;
++    UINT w, h, y, rows, i;
++    BOOL ret = FALSE;
++
++    if (FAILED(IWICImagingFactory_CreateStream( factory, &stream ))) goto done;
++    if (FAILED(IWICStream_InitializeFromMemory( stream, data, len ))) goto done;
++    if (FAILED(IWICImagingFactory_CreateDecoder( factory, s->container, NULL, &decoder ))) goto done;
++    if (FAILED(IWICBitmapDecoder_Initialize( decoder, (IStream *)stream, WICDecodeMetadataCacheOnDemand ))) goto done;
++    if (ReadNoFence( &thumbs->quit )) goto done;
++    if (FAILED(IWICBitmapDecoder_GetFrame( decoder, 0, &frame ))) goto done;
++    if (FAILED(IWICBitmapFrameDecode_GetSize( frame, &w, &h )) || !w || !h || w > s->w || h > s->h) goto done;
++    if (FAILED(IWICImagingFactory_CreateFormatConverter( factory, &converter ))) goto done;
++    if (FAILED(IWICFormatConverter_Initialize( converter, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA,
++                                               WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom ))) goto done;
++    if (!shrink_init( &shrink, w, h, box )) goto done;
++    rows = min( h, max( 1, 1024 * 1024 / (w * 4) ) );
++    if (!(band = malloc( (SIZE_T)w * 4 * rows ))) goto done;
++    for (y = 0; y < h; y += rows)
++    {
++        WICRect rc = { 0, y, w, min( rows, h - y ) };
++
++        if (ReadNoFence( &thumbs->quit )) goto done;
++        if (FAILED(IWICFormatConverter_CopyPixels( converter, &rc, w * 4, w * 4 * rc.Height, (BYTE *)band ))) goto done;
++        for (i = 0; i < rc.Height; i++) shrink_row( &shrink, band + (SIZE_T)i * w );
++    }
++    out->w = shrink.tw;
++    out->h = shrink.th;
++    out->bits = shrink.out;
++    shrink.out = NULL;
++    ret = TRUE;
++
++done:
++    shrink_free( &shrink );
++    free( band );
++    if (converter) IWICFormatConverter_Release( converter );
++    if (frame) IWICBitmapFrameDecode_Release( frame );
++    if (decoder) IWICBitmapDecoder_Release( decoder );
++    if (stream) IWICStream_Release( stream );
++    return ret;
++}
++
++/* a decoder that faults on a broken file must not take the program with it */
++static BOOL decode_guarded( struct neutron_thumbs *thumbs, IWICImagingFactory *factory, BYTE *data, DWORD len,
++                            const struct sniffed *s, int box, struct pixels *out )
++{
++    BOOL ret = FALSE;
++
++    __TRY
++    {
++        ret = decode_wic( thumbs, factory, data, len, s, box, out );
++    }
++    __EXCEPT_ALL
++    {
++        ERR( "neutron-fd-thumbs: exception %#lx in a picture decoder\n", GetExceptionCode() );
++        ret = FALSE;
++    }
++    __ENDTRY
++    if (!ret) memset( out, 0, sizeof(*out) );
++    return ret;
++}
++
++static BOOL decode_memory( struct neutron_thumbs *thumbs, IWICImagingFactory *factory, BYTE *data, DWORD len, int box,
++                           struct pixels *out )
++{
++    struct sniffed s;
++    BOOL ret;
++
++    if (!sniff( data, &len, &s )) return FALSE;
++    if (!budget_take( thumbs, s.bytes )) return FALSE;
++    ret = decode_guarded( thumbs, factory, data, len, &s, box, out );
++    budget_give( s.bytes );
++    if (ret && !orient_pixels( out, s.orientation ))
++    {
++        free( out->bits );
++        memset( out, 0, sizeof(*out) );
++        ret = FALSE;
++    }
++    return ret;
++}
++
++static BYTE *read_file( struct neutron_thumbs *thumbs, const WCHAR *path, DWORD limit, DWORD *len )
++{
++    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL );
++    LARGE_INTEGER size;
++    BYTE *data = NULL;
++    DWORD pos = 0, got;
++
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    if (GetFileType( file ) == FILE_TYPE_DISK && GetFileSizeEx( file, &size ) && size.QuadPart > 0 &&
++        size.QuadPart <= limit && (data = malloc( size.QuadPart )))
++    {
++        while (pos < size.QuadPart && !ReadNoFence( &thumbs->quit ) &&
++               ReadFile( file, data + pos, min( 1024 * 1024, size.QuadPart - pos ), &got, NULL ) && got) pos += got;
++        if (pos != size.QuadPart)
++        {
++            free( data );
++            data = NULL;
++        }
++    }
++    CloseHandle( file );
++    *len = pos;
++    return data;
++}
++
++/***********************************************************************
++ * the desktop's thumbnail cache
++ */
++static const struct { const WCHAR *name; int size; } cache_dirs[] =
++    { { L"normal", 128 }, { L"large", 256 }, { L"x-large", 512 }, { L"xx-large", 1024 } };
++
++/* "\\?\Z:\home\...\.cache\thumbnails" or "\\?\unix\home\...", an empty string if there is none */
++static const WCHAR *get_cache_dir(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    static WCHAR dir[MAX_PATH];
++    BOOL pending;
++
++    if (InitOnceBeginInitialize( &once, 0, &pending, NULL ) && pending)
++    {
++        const WCHAR *cache = _wgetenv( L"WINE_HOST_XDG_CACHE_HOME" ), *home = _wgetenv( L"WINEHOMEDIR" );
++        WCHAR *p;
++
++        if (cache && cache[0] == '/' && wcslen( cache ) < MAX_PATH - 32)
++            swprintf( dir, ARRAY_SIZE(dir), L"\\\\?\\unix%s/thumbnails", cache );
++        else if (home && !wcsncmp( home, L"\\??\\", 4 ) && wcslen( home ) < MAX_PATH - 32)
++            swprintf( dir, ARRAY_SIZE(dir), L"\\\\?\\%s/.cache/thumbnails", home + 4 );
++        for (p = dir; *p; p++) if (*p == '/') *p = '\\'; /* taken literally after \\?\ */
++        if (dir[0] && GetFileAttributesW( dir ) == INVALID_FILE_ATTRIBUTES) dir[0] = 0;
++        TRACE( "%s (home %s, cache %s)\n", debugstr_w(dir), debugstr_w(home), debugstr_w(cache) );
++        InitOnceComplete( &once, 0, NULL );
++    }
++    return dir;
++}
++
++/* the file's Unix path with every link resolved, as the desktop's programs name it in the URI */
++static char *get_unix_path( HANDLE file )
++{
++    char *ret;
++    data_size_t size = 1024;
++
++    for (;;)
++    {
++        NTSTATUS status;
++        data_size_t len = 0;
++
++        if (!(ret = malloc( size + 1 ))) return NULL;
++        SERVER_START_REQ( get_handle_unix_name )
++        {
++            req->handle = wine_server_obj_handle( file );
++            wine_server_set_reply( req, ret, size );
++            status = wine_server_call( req );
++            len = reply->name_len;
++        }
++        SERVER_END_REQ;
++        if (!status && len && ret[0] == '/')
++        {
++            ret[len] = 0;
++            return ret;
++        }
++        free( ret );
++        if (status != STATUS_BUFFER_OVERFLOW || len <= size || len > 65536) return NULL;
++        size = len;
++    }
++}
++
++/* Qt leaves ';' alone and GLib escapes it; otherwise the two agree (Qt 6.x fromLocalFile, GLib g_filename_to_uri) */
++static void hash_uri( const char *path, BOOL escape_semicolon, WCHAR name[33] )
++{
++    static const char hex[] = "0123456789ABCDEF";
++    struct md5_ctx ctx;
++    unsigned int i;
++
++    MD5Init( &ctx );
++    MD5Update( &ctx, (const unsigned char *)"file://", 7 );
++    for (; *path; path++)
++    {
++        unsigned char c = *path, esc[3];
++
++        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr( "/-._~!$&'()*+,=:@", c ) ||
++            (c == ';' && !escape_semicolon))
++            MD5Update( &ctx, &c, 1 );
++        else
++        {
++            esc[0] = '%'; esc[1] = hex[c >> 4]; esc[2] = hex[c & 15];
++            MD5Update( &ctx, esc, 3 );
++        }
++    }
++    MD5Final( &ctx );
++    for (i = 0; i < 16; i++)
++    {
++        name[i * 2] = L"0123456789abcdef"[ctx.digest[i] >> 4];
++        name[i * 2 + 1] = L"0123456789abcdef"[ctx.digest[i] & 15];
++    }
++    name[32] = 0;
++}
++
++static BOOL png_mtime_is( const BYTE *d, DWORD len, LONGLONG mtime )
++{
++    DWORD pos = 8;
++
++    if (len < 8 || memcmp( d, "\x89PNG\r\n\x1a\n", 8 )) return FALSE;
++    while (len - pos >= 12)
++    {
++        UINT size = be32( d + pos );
++        const BYTE *p = d + pos + 8;
++
++        if (size > len - pos - 12) return FALSE;
++        if (!memcmp( d + pos + 4, "tEXt", 4 ) && size > 13 && !memcmp( p, "Thumb::MTime", 13 ))
++        {
++            LONGLONG v = 0;
++            UINT i;
++
++            for (i = 13; i < size && i < 13 + 18 && p[i] >= '0' && p[i] <= '9'; i++) v = v * 10 + p[i] - '0';
++            return i > 13 && (i == size || p[i] == '.') && v == mtime;
++        }
++        pos += size + 12;
++    }
++    return FALSE;
++}
++
++struct cache_key { WCHAR names[2][33]; unsigned int count; LONGLONG mtime; };
++
++static BOOL load_cached( struct neutron_thumbs *thumbs, IWICImagingFactory *factory, const struct cache_key *key,
++                         unsigned int dir, int box, struct pixels *out )
++{
++    WCHAR path[MAX_PATH + 64];
++    unsigned int i;
++
++    for (i = 0; i < key->count && !ReadNoFence( &thumbs->quit ); i++)
++    {
++        BYTE *data;
++        DWORD len;
++        BOOL ok;
++
++        swprintf( path, ARRAY_SIZE(path), L"%s\\%s\\%s.png", get_cache_dir(), cache_dirs[dir].name, key->names[i] );
++        if (!(data = read_file( thumbs, path, MAX_CACHED_PNG, &len ))) continue;
++        ok = png_mtime_is( data, len, key->mtime );
++        TRACE( "%s: %s\n", debugstr_w(path), ok ? "valid" : "stale" );
++        if (ok) ok = decode_memory( thumbs, factory, data, len, box, out );
++        free( data );
++        if (ok) return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL is_picture_name( const WCHAR *path )
++{
++    static const WCHAR * const exts[] = { L".png", L".jpg", L".jpeg", L".jpe", L".jfif", L".gif", L".bmp", L".dib",
++                                          L".tif", L".tiff" };
++    const WCHAR *ext = PathFindExtensionW( path );
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(exts); i++) if (!wcsicmp( ext, exts[i] )) return TRUE;
++    return FALSE;
++}
++
++static void load_picture( struct neutron_thumbs *thumbs, IWICImagingFactory *factory, const struct job *job,
++                          struct pixels *out )
++{
++    BOOL picture = is_picture_name( job->path );
++    struct cache_key key = { 0 };
++    int i;
++
++    if (get_cache_dir()[0])
++    {
++        /* attributes only: no other program's access to the file is in the way */
++        HANDLE file = CreateFileW( job->path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                                   NULL, OPEN_EXISTING, 0, NULL );
++        FILETIME ft;
++        char *unix_path;
++
++        if (file == INVALID_HANDLE_VALUE) return;
++        if (GetFileTime( file, NULL, NULL, &ft ) && (unix_path = get_unix_path( file )))
++        {
++            LARGE_INTEGER t;
++            t.u.LowPart = ft.dwLowDateTime;
++            t.u.HighPart = ft.dwHighDateTime;
++            key.mtime = (t.QuadPart - 116444736000000000) / 10000000;
++            hash_uri( unix_path, FALSE, key.names[0] );
++            TRACE( "%s: %s, %I64d\n", debugstr_a(unix_path), debugstr_w(key.names[0]), key.mtime );
++            key.count = 1;
++            if (strchr( unix_path, ';' )) hash_uri( unix_path, TRUE, key.names[key.count++] );
++            free( unix_path );
++        }
++        CloseHandle( file );
++
++        for (i = 0; i < ARRAY_SIZE(cache_dirs) && key.count; i++)
++            if (cache_dirs[i].size >= job->box && load_cached( thumbs, factory, &key, i, job->box, out )) return;
++    }
++
++    if (picture)
++    {
++        DWORD len;
++        BYTE *data = read_file( thumbs, job->path, MAX_FILE, &len );
++        BOOL ok = data && decode_memory( thumbs, factory, data, len, job->box, out );
++
++        free( data );
++        if (ok) return;
++    }
++
++    /* better a small picture than none */
++    for (i = ARRAY_SIZE(cache_dirs) - 1; i >= 0 && key.count; i--)
++        if (cache_dirs[i].size < job->box && load_cached( thumbs, factory, &key, i, job->box, out )) return;
++}
++
++static void free_result( struct result *r )
++{
++    free( r->pix.bits );
++    free( r );
++}
++
++static void thumbs_release( struct neutron_thumbs *thumbs )
++{
++    struct result *r, *next;
++
++    if (InterlockedDecrement( &thumbs->ref )) return;
++    LIST_FOR_EACH_ENTRY_SAFE( r, next, &thumbs->done, struct result, link ) free_result( r );
++    CloseHandle( thumbs->wake );
++    thumbs->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &thumbs->cs );
++    free( thumbs );
++}
++
++static BOOL take_job( struct neutron_thumbs *thumbs, struct job *job )
++{
++    struct list *head;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &thumbs->cs );
++    if (!thumbs->quit && (head = list_head( &thumbs->queue )))
++    {
++        struct entry *entry = LIST_ENTRY( head, struct entry, link );
++
++        list_remove( &entry->link );
++        entry->state = ENTRY_LOADING;
++        job->pidl = entry->pidl;
++        job->serial = entry->serial;
++        job->path = entry->path;
++        job->box = thumbs->box;
++        entry->path = NULL;
++        ret = TRUE;
++    }
++    LeaveCriticalSection( &thumbs->cs );
++    return ret;
++}
++
++static DWORD WINAPI thumbs_worker( void *arg )
++{
++    struct neutron_thumbs *thumbs = arg;
++    IWICImagingFactory *factory = NULL;
++    HRESULT init;
++
++    SetThreadDescription( GetCurrentThread(), L"neutron_fd_thumbs" );
++    SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL );
++    init = CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
++    if (FAILED(CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
++                                 (void **)&factory ))) factory = NULL;
++
++    while (!ReadNoFence( &thumbs->quit ))
++    {
++        struct result *r;
++        struct job job;
++        MSG msg;
++
++        /* an apartment has windows: other threads' broadcasts must not wait for this one */
++        DWORD wait = MsgWaitForMultipleObjects( 1, &thumbs->wake, FALSE, INFINITE, QS_ALLINPUT );
++
++        if (wait == WAIT_FAILED) break;
++        if (wait == WAIT_OBJECT_0 + 1)
++        {
++            while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++            continue;
++        }
++        while (take_job( thumbs, &job ))
++        {
++            if ((r = calloc( 1, sizeof(*r) )))
++            {
++                r->pidl = job.pidl;
++                r->serial = job.serial;
++                if (factory) load_picture( thumbs, factory, &job, &r->pix );
++                TRACE( "%s -> %dx%d\n", debugstr_w(job.path), r->pix.w, r->pix.h );
++                EnterCriticalSection( &thumbs->cs );
++                if (!thumbs->quit)
++                {
++                    list_add_tail( &thumbs->done, &r->link );
++                    r = NULL;
++                    if (!thumbs->posted) thumbs->posted = PostMessageW( thumbs->hwnd, thumbs->msg, 0, 0 );
++                }
++                LeaveCriticalSection( &thumbs->cs );
++                if (r) free_result( r );
++            }
++            free( job.path );
++            while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++        }
++    }
++
++    if (factory) IWICImagingFactory_Release( factory );
++    if (SUCCEEDED(init)) CoUninitialize();
++    thumbs_release( thumbs );
++    FreeLibraryAndExitThread( shell32_hInstance, 0 );
++    return 0;
++}
++
++/***********************************************************************
++ * the view's side
++ */
++static int compare_entry( const void *key, const struct wine_rb_entry *node )
++{
++    const struct entry *entry = WINE_RB_ENTRY_VALUE( node, const struct entry, node );
++    if ((ULONG_PTR)key < (ULONG_PTR)entry->pidl) return -1;
++    return (ULONG_PTR)key > (ULONG_PTR)entry->pidl;
++}
++
++static struct entry *find_entry( struct neutron_thumbs *thumbs, LPCITEMIDLIST pidl )
++{
++    struct wine_rb_entry *node = wine_rb_get( &thumbs->tree, pidl );
++    return node ? WINE_RB_ENTRY_VALUE( node, struct entry, node ) : NULL;
++}
++
++struct neutron_thumbs *neutron_thumbs_create( HWND hwnd, UINT msg, IShellFolder *folder, int box )
++{
++    struct neutron_thumbs *thumbs;
++
++    if (!(thumbs = calloc( 1, sizeof(*thumbs) ))) return NULL;
++    if (!(thumbs->wake = CreateSemaphoreW( NULL, 0, MAXLONG, NULL )))
++    {
++        free( thumbs );
++        return NULL;
++    }
++    thumbs->ref = 1;
++    InitializeCriticalSectionEx( &thumbs->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    thumbs->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": neutron_thumbs.cs");
++    thumbs->hwnd = hwnd;
++    thumbs->msg = msg;
++    thumbs->box = box;
++    thumbs->folder = folder;
++    IShellFolder_AddRef( folder );
++    list_init( &thumbs->queue );
++    list_init( &thumbs->done );
++    list_init( &thumbs->lru );
++    wine_rb_init( &thumbs->tree, compare_entry );
++    return thumbs;
++}
++
++/* thumbs->cs held, or no worker left that knows the entry */
++static void free_entry( struct neutron_thumbs *thumbs, struct entry *entry )
++{
++    if (entry->state == ENTRY_QUEUED || entry->state == ENTRY_READY) list_remove( &entry->link );
++    if (entry->state == ENTRY_READY) thumbs->bytes -= (SIZE_T)entry->pix.w * entry->pix.h * 4;
++    wine_rb_remove( &thumbs->tree, &entry->node );
++    free( entry->pix.bits );
++    free( entry->path );
++    free( entry );
++}
++
++static void free_all_entries( struct neutron_thumbs *thumbs )
++{
++    while (thumbs->tree.root) free_entry( thumbs, WINE_RB_ENTRY_VALUE( thumbs->tree.root, struct entry, node ) );
++}
++
++static void free_drawing( struct neutron_thumbs *thumbs )
++{
++    unsigned int i;
++
++    if (thumbs->dc)
++    {
++        SelectObject( thumbs->dc, thumbs->old_dib );
++        DeleteObject( thumbs->dib );
++        DeleteDC( thumbs->dc );
++        thumbs->dc = NULL;
++    }
++    for (i = 0; i < ICON_SLOTS; i++) free( thumbs->icons[i].pix.bits );
++    memset( thumbs->icons, 0, sizeof(thumbs->icons) );
++}
++
++void neutron_thumbs_destroy( struct neutron_thumbs *thumbs )
++{
++    if (!thumbs) return;
++    EnterCriticalSection( &thumbs->cs );
++    InterlockedExchange( &thumbs->quit, TRUE );
++    thumbs->hwnd = NULL;
++    free_all_entries( thumbs );
++    LeaveCriticalSection( &thumbs->cs );
++    ReleaseSemaphore( thumbs->wake, WORKERS, NULL );
++    WakeAllConditionVariable( &budget_cv );
++    free_drawing( thumbs );
++    IShellFolder_Release( thumbs->folder );
++    thumbs_release( thumbs );
++}
++
++void neutron_thumbs_reset( struct neutron_thumbs *thumbs, int box )
++{
++    EnterCriticalSection( &thumbs->cs );
++    free_all_entries( thumbs );
++    thumbs->box = box;
++    LeaveCriticalSection( &thumbs->cs );
++    free_drawing( thumbs );
++}
++
++void neutron_thumbs_forget( struct neutron_thumbs *thumbs, LPCITEMIDLIST pidl )
++{
++    struct entry *entry = find_entry( thumbs, pidl );
++
++    if (!entry) return;
++    EnterCriticalSection( &thumbs->cs );
++    free_entry( thumbs, entry );
++    LeaveCriticalSection( &thumbs->cs );
++}
++
++void neutron_thumbs_cancel_queue( struct neutron_thumbs *thumbs )
++{
++    struct entry *entry, *next;
++
++    EnterCriticalSection( &thumbs->cs );
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &thumbs->queue, struct entry, link ) free_entry( thumbs, entry );
++    LeaveCriticalSection( &thumbs->cs );
++}
++
++static WCHAR *get_item_path( IShellFolder *folder, LPCITEMIDLIST pidl )
++{
++    WCHAR buffer[MAX_PATH * 2], *ret;
++    STRRET str;
++
++    if (FAILED(IShellFolder_GetDisplayNameOf( folder, pidl, SHGDN_FORPARSING, &str ))) return NULL;
++    if (FAILED(StrRetToBufW( &str, pidl, buffer, ARRAY_SIZE(buffer) ))) return NULL;
++    if (!(ret = malloc( (wcslen( buffer ) + 9) * sizeof(WCHAR) ))) return NULL;
++    /* the Unix folders of the desktop tree name their files /home/... */
++    if (buffer[0] == '/') wcscpy( ret, L"\\\\?\\unix" );
++    else ret[0] = 0;
++    wcscat( ret, buffer );
++    return ret;
++}
++
++/* The newest request is served first. The list view paints its items from last to first, so the top left one is newest. */
++void neutron_thumbs_request( struct neutron_thumbs *thumbs, LPCITEMIDLIST pidl )
++{
++    struct entry *entry = find_entry( thumbs, pidl );
++    BOOL start = FALSE;
++
++    if (entry || !pidl) return;
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return;
++    entry->pidl = pidl;
++    entry->serial = ++thumbs->serial;
++    entry->state = ENTRY_NONE;
++    wine_rb_put( &thumbs->tree, pidl, &entry->node );
++    if (_ILIsFolder( pidl ) || !(entry->path = get_item_path( thumbs->folder, pidl ))) return;
++
++    EnterCriticalSection( &thumbs->cs );
++    entry->state = ENTRY_QUEUED;
++    list_add_head( &thumbs->queue, &entry->link );
++    if (thumbs->threads < WORKERS)
++    {
++        thumbs->threads++;
++        start = TRUE;
++    }
++    LeaveCriticalSection( &thumbs->cs );
++    ReleaseSemaphore( thumbs->wake, 1, NULL );
++
++    if (start)
++    {
++        HMODULE self;
++        HANDLE thread;
++
++        /* released by FreeLibraryAndExitThread() */
++        if (GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)thumbs_worker, &self ))
++        {
++            InterlockedIncrement( &thumbs->ref );
++            if ((thread = CreateThread( NULL, 0, thumbs_worker, thumbs, 0, NULL ))) CloseHandle( thread );
++            else
++            {
++                InterlockedDecrement( &thumbs->ref );
++                FreeLibrary( self );
++            }
++        }
++    }
++}
++
++void neutron_thumbs_collect( struct neutron_thumbs *thumbs, int visible,
++                             void (*changed)( void *ctx, LPCITEMIDLIST pidl ), void *ctx )
++{
++    SIZE_T cap = max( CACHE_BYTES, (SIZE_T)visible * 2 * thumbs->box * thumbs->box * 4 );
++    struct list done = LIST_INIT( done ), *head;
++    struct result *r, *next;
++
++    EnterCriticalSection( &thumbs->cs );
++    thumbs->posted = FALSE;
++    list_move_tail( &done, &thumbs->done );
++    LeaveCriticalSection( &thumbs->cs );
++
++    LIST_FOR_EACH_ENTRY_SAFE( r, next, &done, struct result, link )
++    {
++        struct entry *entry = find_entry( thumbs, r->pidl );
++
++        list_remove( &r->link );
++        if (entry && entry->serial == r->serial && entry->state == ENTRY_LOADING)
++        {
++            entry->state = ENTRY_NONE;
++            if (r->pix.bits)
++            {
++                entry->state = ENTRY_READY;
++                entry->pix = r->pix;
++                r->pix.bits = NULL;
++                thumbs->bytes += (SIZE_T)entry->pix.w * entry->pix.h * 4;
++                list_add_tail( &thumbs->lru, &entry->link );
++                changed( ctx, entry->pidl );
++            }
++        }
++        free_result( r );
++    }
++
++    while (thumbs->bytes > cap && (head = list_head( &thumbs->lru )))
++    {
++        EnterCriticalSection( &thumbs->cs );
++        free_entry( thumbs, LIST_ENTRY( head, struct entry, link ) );
++        LeaveCriticalSection( &thumbs->cs );
++    }
++}
++
++static BOOL draw_pixels( struct neutron_thumbs *thumbs, HDC hdc, const RECT *rc, const struct pixels *pix )
++{
++    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
++    int y;
++
++    if (thumbs->dc && (pix->w > thumbs->dib_size || pix->h > thumbs->dib_size))
++    {
++        SelectObject( thumbs->dc, thumbs->old_dib );
++        DeleteObject( thumbs->dib );
++        DeleteDC( thumbs->dc );
++        thumbs->dc = NULL;
++    }
++    if (!thumbs->dc)
++    {
++        BITMAPINFO bmi = {{ sizeof(BITMAPINFOHEADER) }};
++
++        thumbs->dib_size = max( thumbs->box, max( pix->w, pix->h ) );
++        bmi.bmiHeader.biWidth = thumbs->dib_size;
++        bmi.bmiHeader.biHeight = -thumbs->dib_size;
++        bmi.bmiHeader.biPlanes = 1;
++        bmi.bmiHeader.biBitCount = 32;
++        if (!(thumbs->dc = CreateCompatibleDC( hdc ))) return FALSE;
++        if (!(thumbs->dib = CreateDIBSection( thumbs->dc, &bmi, DIB_RGB_COLORS, (void **)&thumbs->dib_bits, NULL, 0 )))
++        {
++            DeleteDC( thumbs->dc );
++            thumbs->dc = NULL;
++            return FALSE;
++        }
++        thumbs->old_dib = SelectObject( thumbs->dc, thumbs->dib );
++    }
++    GdiFlush();
++    for (y = 0; y < pix->h; y++)
++        memcpy( thumbs->dib_bits + (SIZE_T)y * thumbs->dib_size, pix->bits + (SIZE_T)y * pix->w, pix->w * 4 );
++    return GdiAlphaBlend( hdc, rc->left + (rc->right - rc->left - pix->w) / 2, rc->top + (rc->bottom - rc->top - pix->h) / 2,
++                          pix->w, pix->h, thumbs->dc, 0, 0, pix->w, pix->h, blend );
++}
++
++BOOL neutron_thumbs_draw( struct neutron_thumbs *thumbs, HDC hdc, const RECT *rc, LPCITEMIDLIST pidl )
++{
++    struct entry *entry = find_entry( thumbs, pidl );
++
++    if (!entry || entry->state != ENTRY_READY) return FALSE;
++    list_remove( &entry->link );
++    list_add_tail( &thumbs->lru, &entry->link );
++    return draw_pixels( thumbs, hdc, rc, &entry->pix );
++}
++
++/* The system image list's largest picture of the icon, reduced here: the lists themselves hold 16, 32 and 48 px (at the
++ * system's dpi) and stretching one of those would show. */
++static BOOL render_icon( int index, int size, struct pixels *out )
++{
++    BITMAPINFO bmi = {{ sizeof(BITMAPINFOHEADER) }};
++    struct shrink shrink = { 0 };
++    HIMAGELIST list = NULL;
++    HBITMAP dib = NULL, old;
++    DWORD *bits;
++    BOOL alpha = FALSE;
++    HDC dc = NULL;
++    int cx, cy, i;
++
++    if (FAILED(SHGetImageList( SHIL_JUMBO, &IID_IImageList, (void **)&list )) || !list) return FALSE;
++    if (!ImageList_GetIconSize( list, &cx, &cy ) || cx <= 0 || cy <= 0 || cx > 1024 || cy > 1024) goto done;
++    bmi.bmiHeader.biWidth = cx;
++    bmi.bmiHeader.biHeight = -cy;
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    if (!(dc = CreateCompatibleDC( 0 ))) goto done;
++    if (!(dib = CreateDIBSection( dc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0 ))) goto done;
++    memset( bits, 0, (SIZE_T)cx * cy * 4 );
++    old = SelectObject( dc, dib );
++    ImageList_Draw( list, index, dc, 0, 0, ILD_TRANSPARENT );
++    GdiFlush();
++    for (i = 0; i < cx * cy && !alpha; i++) alpha = (bits[i] >> 24) != 0;
++    if (alpha && shrink_init( &shrink, cx, cy, size ))
++    {
++        for (i = 0; i < cy; i++) shrink_row( &shrink, bits + (SIZE_T)i * cx );
++        out->w = shrink.tw;
++        out->h = shrink.th;
++        out->bits = shrink.out;
++        shrink.out = NULL;
++        shrink_free( &shrink );
++    }
++    SelectObject( dc, old );
++done:
++    if (dib) DeleteObject( dib );
++    if (dc) DeleteDC( dc );
++    IImageList_Release( (IImageList *)list );
++    return out->bits != NULL;
++}
++
++void neutron_thumbs_draw_icon( struct neutron_thumbs *thumbs, HDC hdc, const RECT *rc, int index, int size )
++{
++    struct icon_slot *slot = NULL;
++    HIMAGELIST big_icons, small_icons;
++    unsigned int i;
++    int cx, cy;
++
++    if (index < 0) return;
++    for (i = 0; i < ICON_SLOTS; i++)
++        if (thumbs->icons[i].pix.bits && thumbs->icons[i].index == index && thumbs->icons[i].size == size)
++            slot = &thumbs->icons[i];
++    if (!slot)
++    {
++        struct pixels pix = { 0 };
++
++        if (render_icon( index, size, &pix ))
++        {
++            slot = &thumbs->icons[thumbs->icon_next++ % ICON_SLOTS];
++            free( slot->pix.bits );
++            slot->index = index;
++            slot->size = size;
++            slot->pix = pix;
++        }
++    }
++    if (slot)
++    {
++        draw_pixels( thumbs, hdc, rc, &slot->pix );
++        return;
++    }
++    /* an icon without an alpha channel: as it is */
++    if (Shell_GetImageLists( &big_icons, &small_icons ) && ImageList_GetIconSize( big_icons, &cx, &cy ))
++        ImageList_Draw( big_icons, index, hdc, rc->left + (rc->right - rc->left - cx) / 2,
++                        rc->top + (rc->bottom - rc->top - cy) / 2, ILD_TRANSPARENT );
++}
+--- /dev/null
++++ b/dlls/shell32/neutron_thumbs.h
+@@ -0,0 +1,25 @@
++/* NEUTRON: pictures for the files of a shell view, see neutron_thumbs.c */
++
++#ifndef __SHELL32_NEUTRON_THUMBS_H
++#define __SHELL32_NEUTRON_THUMBS_H
++
++struct neutron_thumbs;
++
++BOOL neutron_thumbs_on(void);
++/* box: the square a picture has to fit into, device pixels. msg is posted to hwnd when pictures arrived. */
++struct neutron_thumbs *neutron_thumbs_create(HWND hwnd, UINT msg, IShellFolder *folder, int box);
++void neutron_thumbs_destroy(struct neutron_thumbs *thumbs);
++void neutron_thumbs_reset(struct neutron_thumbs *thumbs, int box);
++/* the item with this pidl is going away (the pointer is the key, its content is not looked at) */
++void neutron_thumbs_forget(struct neutron_thumbs *thumbs, LPCITEMIDLIST pidl);
++/* drop the requests not started yet: other items are visible now */
++void neutron_thumbs_cancel_queue(struct neutron_thumbs *thumbs);
++void neutron_thumbs_request(struct neutron_thumbs *thumbs, LPCITEMIDLIST pidl);
++/* take the finished pictures; calls back with the pidl of every item to paint again */
++void neutron_thumbs_collect(struct neutron_thumbs *thumbs, int visible, void (*changed)(void *ctx, LPCITEMIDLIST pidl), void *ctx);
++/* draws the picture centred in rc; FALSE if there is none (yet) */
++BOOL neutron_thumbs_draw(struct neutron_thumbs *thumbs, HDC hdc, const RECT *rc, LPCITEMIDLIST pidl);
++/* draws icon index of the system image list centred in rc, size device pixels */
++void neutron_thumbs_draw_icon(struct neutron_thumbs *thumbs, HDC hdc, const RECT *rc, int index, int size);
++
++#endif
+--- a/dlls/shell32/shlview.c
++++ b/dlls/shell32/shlview.c
+@@ -62,6 +62,9 @@
+ #include "pidl.h"
+ #include "shell32_main.h"
+ #include "shellfolder.h"
++#include "commoncontrols.h"
++#include "wine/neutronfd.h"
++#include "neutron_thumbs.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(shell);
+ 
+@@ -147,6 +150,13 @@
+         UINT            columns;        /* Number of shell folder columns */
+         HFONT           neutron_list_font; /* NEUTRON dlg-pm-dpi: the list font at the window's dpi, or NULL */
+         UINT            neutron_dpi;       /* NEUTRON fd-dpi-change: the dpi the list is laid out for */
++        /* NEUTRON fd-thumbs */
++        INeutronFileDialog *fd_host;       /* the file dialog this view belongs to, or NULL */
++        struct neutron_thumbs *thumbs;     /* not NULL: the list shows pictures, whatever FolderSettings.ViewMode says */
++        HIMAGELIST      thumbs_himl;       /* empty; its size is the picture's, for the list's layout and hit test */
++        SIZE            thumbs_cell;
++        int             thumbs_box, thumbs_line;
++        RECT            thumbs_seen;       /* scroll position, client size and item count of the last request round */
+ } IShellViewImpl;
+ 
+ static inline IShellViewImpl *impl_from_IShellView3(IShellView3 *iface)
+@@ -204,6 +214,7 @@
+ #define ID_LISTVIEW     1
+ 
+ #define SHV_CHANGE_NOTIFY WM_USER + 0x1111
++#define NEUTRON_SVM_THUMBSREADY (NEUTRON_SVM_SETTHUMBS + 1) /* neutron_thumbs.c: pictures have arrived */
+ 
+ /*windowsx.h */
+ #define GET_WM_COMMAND_ID(wp, lp)               LOWORD(wp)
+@@ -483,6 +494,223 @@
+         SendMessageW(This->hWndList, LVM_SETCOLUMNWIDTH, 0, width);
+ }
+ 
++/*
++ * NEUTRON fd-thumbs: the file dialog's picture view.
++ *
++ * It is not one of the FOLDERVIEWMODEs: FolderSettings.ViewMode stays what the program (or the list's menu) set, so a
++ * program that asks sees what it always saw, and what it sets meanwhile applies once the pictures are switched off.
++ * The list is in LVS_ICON, laid out from the top, with an empty image list as large as a picture; every cell is drawn here.
++ * Kill switch NEUTRON_FD_THUMBS=0 (the dialog then has no button and never asks for it).
++ */
++/* As many columns as fit beside a scroll bar, whether it shows or not, and the rest spread over them: the list view arranges
++ * its icons before it knows about the scroll bar and would add a horizontal one. */
++static void ShellView_FitThumbs(IShellViewImpl *This, int width)
++{
++    int dpi = neutron_window_dpi(This->hWndList), cols, cell = neutron_scale(NEUTRON_THUMB_CELL_W, dpi);
++
++    if (GetWindowLongW(This->hWndList, GWL_EXSTYLE) & WS_EX_CLIENTEDGE) width -= 2 * GetSystemMetrics(SM_CXEDGE);
++    width -= GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
++    cols = max(1, width / cell);
++    cell = max(cell, width / cols);
++    if (cell == This->thumbs_cell.cx) return;
++    This->thumbs_cell.cx = cell;
++    SetRectEmpty(&This->thumbs_seen);
++    SendMessageW(This->hWndList, LVM_SETICONSPACING, 0, MAKELPARAM(This->thumbs_cell.cx, This->thumbs_cell.cy));
++}
++
++static void ShellView_LayoutThumbs(IShellViewImpl *This)
++{
++    int dpi = neutron_window_dpi(This->hWndList), pad = neutron_scale(NEUTRON_THUMB_PAD, dpi);
++    HFONT font = (HFONT)SendMessageW(This->hWndList, WM_GETFONT, 0, 0), old_font;
++    HIMAGELIST old = This->thumbs_himl;
++    TEXTMETRICW tm;
++    RECT rc;
++    HDC hdc;
++
++    hdc = GetDC(This->hWndList);
++    old_font = SelectObject(hdc, font);
++    GetTextMetricsW(hdc, &tm);
++    SelectObject(hdc, old_font);
++    ReleaseDC(This->hWndList, hdc);
++
++    This->thumbs_box = neutron_scale(NEUTRON_THUMB_BOX, dpi);
++    This->thumbs_line = tm.tmHeight;
++    This->thumbs_cell.cx = 0;
++    This->thumbs_cell.cy = This->thumbs_box + 3 * pad + 2 * This->thumbs_line;
++    SetRectEmpty(&This->thumbs_seen);
++
++    This->thumbs_himl = ImageList_Create(This->thumbs_box, This->thumbs_box, ILC_COLOR32, 0, 1);
++    SendMessageW(This->hWndList, LVM_SETIMAGELIST, LVSIL_NORMAL, (LPARAM)This->thumbs_himl);
++    if (old) ImageList_Destroy(old);
++    GetWindowRect(This->hWndList, &rc);
++    ShellView_FitThumbs(This, rc.right - rc.left);
++}
++
++static void ShellView_ShowThumbs(IShellViewImpl *This, BOOL on)
++{
++    int item;
++
++    if (!This->hWndList || on == (This->thumbs != NULL) || (on && !neutron_thumbs_on())) return;
++
++    SendMessageW(This->hWndList, WM_SETREDRAW, FALSE, 0);
++    if (on)
++    {
++        This->thumbs = neutron_thumbs_create(This->hWnd, NEUTRON_SVM_THUMBSREADY, This->pSFParent, 1);
++        if (This->thumbs)
++        {
++            ShellView_LayoutThumbs(This);
++            neutron_thumbs_reset(This->thumbs, This->thumbs_box);
++            SetStyle(This, LVS_ICON | LVS_ALIGNTOP, LVS_TYPEMASK | LVS_ALIGNMASK);
++        }
++    }
++    else
++    {
++        HIMAGELIST big_icons, small_icons;
++
++        neutron_thumbs_destroy(This->thumbs);
++        This->thumbs = NULL;
++        Shell_GetImageLists(&big_icons, &small_icons);
++        if (SIC_PmIconsOn()) big_icons = SIC_GetImageListForDpi(SHIL_LARGE, GetDpiForWindow(This->hWndList));
++        SendMessageW(This->hWndList, LVM_SETIMAGELIST, LVSIL_NORMAL, (LPARAM)big_icons);
++        ImageList_Destroy(This->thumbs_himl);
++        This->thumbs_himl = NULL;
++        SendMessageW(This->hWndList, LVM_SETICONSPACING, 0, -1);
++        SetStyle(This, ViewModeToListStyle(This->FolderSettings.ViewMode) | LVS_ALIGNLEFT, LVS_TYPEMASK | LVS_ALIGNMASK);
++        ShellView_FitNameColumn(This);
++    }
++
++    item = SendMessageW(This->hWndList, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
++    if (item >= 0) SendMessageW(This->hWndList, LVM_ENSUREVISIBLE, item, FALSE);
++    SendMessageW(This->hWndList, WM_SETREDRAW, TRUE, 0);
++    InvalidateRect(This->hWndList, NULL, TRUE);
++}
++
++/* the items whose cells are in the window, from the grid the list view makes of them */
++static int ShellView_VisibleThumbs(IShellViewImpl *This, RECT *seen, int *first)
++{
++    SCROLLINFO si = { sizeof(si), SIF_POS };
++    int count = SendMessageW(This->hWndList, LVM_GETITEMCOUNT, 0, 0), cols, last;
++    RECT rc;
++
++    if (!GetScrollInfo(This->hWndList, SB_VERT, &si)) si.nPos = 0;
++    GetClientRect(This->hWndList, &rc);
++    if (seen) SetRect(seen, si.nPos, rc.right, rc.bottom, count);
++    cols = max(1, rc.right / This->thumbs_cell.cx);
++    *first = max(0, si.nPos / This->thumbs_cell.cy) * cols;
++    last = min(count, ((si.nPos + rc.bottom) / This->thumbs_cell.cy + 1) * cols);
++    return max(0, last - *first);
++}
++
++static LPITEMIDLIST ShellView_GetItemPidl(IShellViewImpl *This, int index)
++{
++    LVITEMW item = { 0 };
++
++    item.mask = LVIF_PARAM;
++    item.iItem = index;
++    return SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&item) ? (LPITEMIDLIST)item.lParam : NULL;
++}
++
++/* Scrolling paints only the strip that came in, so the requests are made here for all visible items: whatever was asked for
++ * and is no longer visible is dropped first. */
++static void ShellView_RequestThumbs(IShellViewImpl *This)
++{
++    int first, count, i;
++    RECT seen;
++
++    count = ShellView_VisibleThumbs(This, &seen, &first);
++    if (EqualRect(&seen, &This->thumbs_seen)) return;
++    This->thumbs_seen = seen;
++    neutron_thumbs_cancel_queue(This->thumbs);
++    for (i = first + count - 1; i >= first; i--)
++        neutron_thumbs_request(This->thumbs, ShellView_GetItemPidl(This, i));
++}
++
++static void ShellView_ThumbChanged(void *ctx, LPCITEMIDLIST pidl)
++{
++    IShellViewImpl *This = ctx;
++    int first, count, i;
++
++    count = ShellView_VisibleThumbs(This, NULL, &first);
++    for (i = first; i < first + count; i++)
++    {
++        if (ShellView_GetItemPidl(This, i) != pidl) continue;
++        SendMessageW(This->hWndList, LVM_REDRAWITEMS, i, i);
++        break;
++    }
++}
++
++static LRESULT ShellView_OnThumbsReady(IShellViewImpl *This)
++{
++    int first;
++
++    if (This && This->thumbs)
++        neutron_thumbs_collect(This->thumbs, ShellView_VisibleThumbs(This, NULL, &first), ShellView_ThumbChanged, This);
++    return 0;
++}
++
++static LRESULT ShellView_DrawThumb(IShellViewImpl *This, NMLVCUSTOMDRAW *cd)
++{
++    const UINT label_flags = DT_CENTER | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX;
++    int dpi, pad, inset, old_mode;
++    BOOL selected, focus;
++    LPITEMIDLIST pidl;
++    COLORREF old_color;
++    WCHAR name[MAX_PATH];
++    LVITEMW item = { 0 };
++    HFONT old_font;
++    RECT cell, rc;
++    HDC hdc = cd->nmcd.hdc;
++
++    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT)
++    {
++        ShellView_RequestThumbs(This);
++        return CDRF_NOTIFYITEMDRAW;
++    }
++    if (cd->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
++
++    dpi = neutron_window_dpi(This->hWndList);
++    pad = neutron_scale(NEUTRON_THUMB_PAD, dpi);
++    inset = neutron_scale(2, dpi);
++    pidl = (LPITEMIDLIST)cd->nmcd.lItemlParam;
++    selected = (cd->nmcd.uItemState & CDIS_SELECTED) != 0;
++    focus = GetFocus() == This->hWndList;
++
++    /* the list view's own rectangle grows with a long name; the cell does not */
++    SetRect(&cell, cd->nmcd.rc.left + inset, cd->nmcd.rc.top + inset, cd->nmcd.rc.left + This->thumbs_cell.cx - inset,
++            cd->nmcd.rc.top + This->thumbs_cell.cy - inset);
++    if (selected)
++        neutron_round_rect(hdc, &cell, focus ? NEUTRON_THUMB_SELECTED : NEUTRON_TREE_SELECTED,
++                           focus ? NEUTRON_ACCENT : NEUTRON_FIELD_FOCUS, neutron_scale(NEUTRON_PANEL_RADIUS, dpi));
++    else if (cd->nmcd.uItemState & CDIS_HOT)
++        neutron_round_rect(hdc, &cell, NEUTRON_LIST_HOVER, CLR_NONE, neutron_scale(NEUTRON_PANEL_RADIUS, dpi));
++    else if (focus && (cd->nmcd.uItemState & CDIS_FOCUS))
++        neutron_round_rect(hdc, &cell, NEUTRON_PANEL_FILL, NEUTRON_FIELD_BORDER, neutron_scale(NEUTRON_PANEL_RADIUS, dpi));
++
++    rc.left = cd->nmcd.rc.left + (This->thumbs_cell.cx - This->thumbs_box) / 2;
++    rc.top = cd->nmcd.rc.top + pad;
++    rc.right = rc.left + This->thumbs_box;
++    rc.bottom = rc.top + This->thumbs_box;
++    neutron_thumbs_request(This->thumbs, pidl);
++    if (!neutron_thumbs_draw(This->thumbs, hdc, &rc, pidl))
++        neutron_thumbs_draw_icon(This->thumbs, hdc, &rc, SHMapPIDLToSystemImageListIndex(This->pSFParent, pidl, 0),
++                                 neutron_scale(NEUTRON_THUMB_ICON, dpi));
++
++    name[0] = 0;
++    item.iSubItem = 0;
++    item.pszText = name;
++    item.cchTextMax = ARRAY_SIZE(name);
++    SendMessageW(This->hWndList, LVM_GETITEMTEXTW, cd->nmcd.dwItemSpec, (LPARAM)&item);
++    SetRect(&rc, cell.left + inset, rc.bottom + pad, cell.right - inset, rc.bottom + pad + 2 * This->thumbs_line);
++    old_font = SelectObject(hdc, (HFONT)SendMessageW(This->hWndList, WM_GETFONT, 0, 0));
++    old_mode = SetBkMode(hdc, TRANSPARENT);
++    old_color = SetTextColor(hdc, selected ? NEUTRON_LIST_SELTEXT : NEUTRON_LIST_TEXT);
++    DrawTextW(hdc, item.pszText, -1, &rc, label_flags);
++    SetTextColor(hdc, old_color);
++    SetBkMode(hdc, old_mode);
++    SelectObject(hdc, old_font);
++    return CDRF_SKIPDEFAULT;
++}
++
+ /* NEUTRON fd-dpi-change (iconcache.c): the view's window moved to a monitor of another dpi (WM_DPICHANGED_AFTERPARENT):
+  * the list's font and icons at the new dpi, the column widths scaled by the dpi ratio, the name column refitted. */
+ static void ShellView_OnDpiChangedAfterParent(IShellViewImpl *This)
+@@ -528,6 +756,14 @@
+     ERR("neutron-fd-dpi: shell view list %p laid out for %u dpi (was %u)\n", This->hWndList, dpi, This->neutron_dpi);
+     This->neutron_dpi = dpi;
+     ShellView_FitNameColumn(This);
++    if (This->thumbs) /* NEUTRON fd-thumbs */
++    {
++        ShellView_LayoutThumbs(This);
++        neutron_thumbs_reset(This->thumbs, This->thumbs_box);
++        /* new spacing moves nothing by itself; this arranges the icons and sets the scroll bar's range */
++        SendMessageW(This->hWndList, WM_SETREDRAW, FALSE, 0);
++        SendMessageW(This->hWndList, WM_SETREDRAW, TRUE, 0);
++    }
+     InvalidateRect(This->hWndList, NULL, TRUE);
+ }
+ 
+@@ -798,6 +1034,7 @@
+ 	  lvItem.iItem = nItem;
+ 	  SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM) &lvItem);
+ 
++	  if (This->thumbs) neutron_thumbs_forget(This->thumbs, (LPITEMIDLIST)lvItem.lParam); /* NEUTRON fd-thumbs */
+ 	  SHFree((LPITEMIDLIST)lvItem.lParam);
+ 	  lvItem.mask = LVIF_PARAM;
+ 	  lvItem.iItem = nItem;
+@@ -832,6 +1069,8 @@
+         return hr;
+ 
+     IFolderView2_SetRedraw(folderview, FALSE);
++    /* NEUTRON fd-thumbs: the list view arranges all icons again for each one added; fill it as a report */
++    if (This->thumbs) SetStyle(This, LVS_REPORT, LVS_TYPEMASK);
+ 
+     /* copy the items into the array */
+     while ((S_OK == IEnumIDList_Next(pEnumIDList, 1, &pidl, &fetched)) && fetched)
+@@ -843,6 +1082,7 @@
+     }
+ 
+     SendMessageW(This->hWndList, LVM_SORTITEMS, (WPARAM)This->pSFParent, (LPARAM)ShellView_CompareItems);
++    if (This->thumbs) SetStyle(This, LVS_ICON, LVS_TYPEMASK);
+ 
+     IFolderView2_SetRedraw(folderview, TRUE);
+ 
+@@ -866,10 +1106,15 @@
+     {
+         ShellView_InitList(This);
+         ShellView_FillList(This);
++        if (This->fd_host && This->fd_host->lpVtbl->ShowsThumbnails(This->fd_host) == S_OK)
++            ShellView_ShowThumbs(This, TRUE);
+     }
+ 
+     hr = IShellView3_QueryInterface(iface, &IID_IDropTarget, (void**)&pdt);
+-    if (hr == S_OK)
++    /* NEUTRON fd-drop: OLE looks for a target from the window under the pointer up; the dialog is this view's */
++    if (hr == S_OK && This->fd_host && This->fd_host->lpVtbl->HandlesDrop(This->fd_host) == S_OK)
++        IDropTarget_Release(pdt);
++    else if (hr == S_OK)
+     {
+         RegisterDragDrop(This->hWnd, pdt);
+         IDropTarget_Release(pdt);
+@@ -1311,6 +1556,7 @@
+ 	/*resize the ListView to fit our window*/
+ 	if(This->hWndList)
+ 	{
++	  if (This->thumbs) ShellView_FitThumbs(This, wWidth);   /* NEUTRON fd-thumbs */
+ 	  MoveWindow(This->hWndList, 0, 0, wWidth, wHeight, TRUE);
+ 	  ShellView_FitNameColumn(This);   /* NEUTRON */
+ 	}
+@@ -1462,6 +1708,14 @@
+ {
+ 	TRACE("(%p)->(0x%08lx 0x%08lx %p) stub\n",This, dwCmdID, dwCmd, hwndCmd);
+ 
++	/* NEUTRON fd-thumbs: another view, chosen in the list's own menu */
++	if (This->thumbs && (dwCmdID == FCIDM_SHVIEW_SMALLICON || dwCmdID == FCIDM_SHVIEW_BIGICON ||
++	                     dwCmdID == FCIDM_SHVIEW_LISTVIEW || dwCmdID == FCIDM_SHVIEW_REPORTVIEW))
++	{
++	  ShellView_ShowThumbs(This, FALSE);
++	  if (This->fd_host) This->fd_host->lpVtbl->ThumbnailsLeft(This->fd_host);
++	}
++
+ 	switch(dwCmdID)
+ 	{
+ 	  case FCIDM_SHVIEW_SMALLICON:
+@@ -1532,6 +1786,8 @@
+ 
+ 	  case NM_CUSTOMDRAW:
+ 	    TRACE("-- NM_CUSTOMDRAW %p\n",This);
++	    if (This->thumbs && lpnmh->hwndFrom == This->hWndList) /* NEUTRON fd-thumbs */
++	      return ShellView_DrawThumb(This, (NMLVCUSTOMDRAW *)lpnmh);
+ 	    return CDRF_DODEFAULT;
+ 
+ 	  case NM_RELEASEDCAPTURE:
+@@ -1564,6 +1820,7 @@
+ 
+ 	  case LVN_DELETEITEM:
+ 	    TRACE("-- LVN_DELETEITEM %p\n",This);
++	    if (This->thumbs) neutron_thumbs_forget(This->thumbs, (LPITEMIDLIST)lpnmlv->lParam); /* NEUTRON fd-thumbs */
+ 	    SHFree((LPITEMIDLIST)lpnmlv->lParam);     /*delete the pidl because we made a copy of it*/
+ 	    break;
+ 
+@@ -1721,6 +1978,7 @@
+ 
+ 		if(SUCCEEDED(hr) && pidl)
+ 		{
++		  if (This->thumbs) neutron_thumbs_forget(This->thumbs, (LPITEMIDLIST)lvItem.lParam); /* NEUTRON fd-thumbs */
+ 	          lvItem.mask = LVIF_PARAM;
+ 		  lvItem.lParam = (LPARAM)pidl;
+ 		  SendMessageW(This->hWndList, LVM_SETITEMW, 0, (LPARAM) &lvItem);
+@@ -1894,6 +2152,9 @@
+ 					GET_WM_COMMAND_CMD(wParam, lParam),
+ 					GET_WM_COMMAND_HWND(wParam, lParam));
+ 	  case SHV_CHANGE_NOTIFY: return ShellView_OnChange(pThis, (const LPCITEMIDLIST*)wParam, (LONG)lParam);
++	  /* NEUTRON fd-thumbs */
++	  case NEUTRON_SVM_SETTHUMBS: if (pThis && pThis->fd_host) ShellView_ShowThumbs(pThis, wParam != 0); return 0;
++	  case NEUTRON_SVM_THUMBSREADY: return ShellView_OnThumbsReady(pThis);
+ 
+ 	  case WM_CONTEXTMENU:  ShellView_DoContextMenu(pThis, LOWORD(lParam), HIWORD(lParam), FALSE);
+ 	                        return 0;
+@@ -1908,8 +2169,15 @@
+ 	  case WM_DESTROY:	
+ 				SHChangeNotifyDeregister(pThis->hNotify);
+ 				RevokeDragDrop(pThis->hWnd);
++				neutron_thumbs_destroy(pThis->thumbs); /* NEUTRON fd-thumbs */
++				pThis->thumbs = NULL;
+ 	                        break;
+ 
++	  case WM_NCDESTROY:	/* the list view has gone */
++				if (pThis && pThis->thumbs_himl) ImageList_Destroy(pThis->thumbs_himl);
++				if (pThis) pThis->thumbs_himl = NULL;
++				break;
++
+ 	  case WM_ERASEBKGND:
+ 	    if ((pThis->FolderSettings.fFlags & FWF_DESKTOP) ||
+ 	        (pThis->FolderSettings.fFlags & FWF_TRANSPARENT))
+@@ -2157,6 +2425,8 @@
+     DestroyWindow(This->hWnd);
+     if (This->pShellBrowser) IShellBrowser_Release(This->pShellBrowser);
+     if (This->pCommDlgBrowser) ICommDlgBrowser_Release(This->pCommDlgBrowser);
++    if (This->fd_host) This->fd_host->lpVtbl->Release(This->fd_host); /* NEUTRON */
++    This->fd_host = NULL;
+ 
+     This->hMenu = NULL;
+     This->hWnd = NULL;
+@@ -2334,6 +2604,15 @@
+     if (hr == S_OK)
+         TRACE("-- CommDlgBrowser %p\n", This->pCommDlgBrowser);
+ 
++    /* NEUTRON fd-thumbs, fd-drop: one of our file dialogs? */
++    This->fd_host = NULL;
++    if (This->pCommDlgBrowser)
++    {
++        INeutronFileDialog *host = NULL;
++        if (SUCCEEDED(ICommDlgBrowser_QueryInterface(This->pCommDlgBrowser, &IID_INeutronFileDialog, (void **)&host)))
++            This->fd_host = host;
++    }
++
+     /* If our window class has not been registered, then do so */
+     if (!GetClassInfoW(shell32_hInstance, L"SHELLDLL_DefView", &wc))
+     {
+@@ -2914,6 +3193,7 @@
+     if (mode >= FVM_FIRST && mode <= FVM_LAST)
+     {
+         style = ViewModeToListStyle(mode);
++        if (!shellview->thumbs) /* NEUTRON fd-thumbs: applied when the pictures are switched off */
+         SetStyle(shellview, style, LVS_TYPEMASK);
+         shellview->FolderSettings.ViewMode = mode;
+     }
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1136,6 +1136,7 @@
+ 	wine/mscvpdb.h \
+ 	wine/mssign.h \
+ 	wine/neutron_wicgpu.h \
++	wine/neutronfd.h \
+ 	wine/neutronui.h \
+ 	wine/nsi.h \
+ 	wine/opengl_driver.h \
+--- /dev/null
++++ b/include/wine/neutronfd.h
+@@ -0,0 +1,45 @@
++/*
++ * NEUTRON: the private agreement between the file dialogs (comdlg32) and the shell view that draws their list (shell32).
++ *
++ * The view asks its host's ICommDlgBrowser for INeutronFileDialog. Only Neutron's two file dialogs answer; Explorer
++ * windows and programs that host the view themselves do not, and there the view behaves as before.
++ *
++ * Kill switches (environment): NEUTRON_FD_THUMBS=0 no picture view and no button for it; NEUTRON_FD_DROP=0 a file
++ * dropped on an open dialog is treated as before.
++ */
++
++#ifndef __WINE_NEUTRONFD_H
++#define __WINE_NEUTRONFD_H
++
++#include "objbase.h"
++
++/* {5b3f6a52-0c7e-4c0e-9d0f-6e6575746664} */
++static const GUID IID_INeutronFileDialog =
++    { 0x5b3f6a52, 0x0c7e, 0x4c0e, { 0x9d, 0x0f, 0x6e, 0x65, 0x75, 0x74, 0x66, 0x64 } };
++
++typedef struct INeutronFileDialog INeutronFileDialog;
++typedef struct INeutronFileDialogVtbl
++{
++    HRESULT (WINAPI *QueryInterface)(INeutronFileDialog *iface, REFIID riid, void **out);
++    ULONG   (WINAPI *AddRef)(INeutronFileDialog *iface);
++    ULONG   (WINAPI *Release)(INeutronFileDialog *iface);
++    /* S_OK: this dialog shows its files as pictures now; S_FALSE: it does not */
++    HRESULT (WINAPI *ShowsThumbnails)(INeutronFileDialog *iface);
++    /* the user chose another view in the list's own menu */
++    HRESULT (WINAPI *ThumbnailsLeft)(INeutronFileDialog *iface);
++    /* S_OK: the dialog window is the drop target, the view registers none; S_FALSE: the view's own one, as in Explorer */
++    HRESULT (WINAPI *HandlesDrop)(INeutronFileDialog *iface);
++} INeutronFileDialogVtbl;
++struct INeutronFileDialog { const INeutronFileDialogVtbl *lpVtbl; };
++
++/* dialog -> SHELLDLL_DefView window: wparam 1 pictures, 0 the view the folder settings name */
++#define NEUTRON_SVM_SETTHUMBS   (WM_USER + 0x1180)
++
++/* the picture view, logical (96 dpi) pixels */
++#define NEUTRON_THUMB_BOX       96                      /* a picture fits into this square        */
++#define NEUTRON_THUMB_CELL_W    124
++#define NEUTRON_THUMB_PAD       8                       /* above the picture, and picture - label */
++#define NEUTRON_THUMB_ICON      64                      /* files without a picture                */
++#define NEUTRON_THUMB_SELECTED  RGB(0x1f, 0x3d, 0x5c)   /* selected cell, the list has the focus  */
++
++#endif
