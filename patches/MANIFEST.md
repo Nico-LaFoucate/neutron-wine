@@ -3525,3 +3525,7 @@ Nested KWin, small programs, regression set as 278. Kill switches NEUTRON_DESKTO
 ### `...d59-dlate.mypatch` (2026-12-28) — win32u, winewayland: after a live scale change the mouse finds every window, and a program is told the dpi its window ended on (live-scale-mouse, dpichg-limit) — lab scale279 — for a runtime after d58
 wineserver kept the old monitor dpi of a per-monitor-aware window that did not move at WM_DPICHANGED: all its mouse messages were dropped until the next SetWindowPos. The limit of eight nested messages (d55, d56) could swallow the last one: a timer sends it. Corrects d52: MEASURED on Windows 12-28, After Effects un-maximizes at a live scale change there too, so d52 is a deliberate improvement over Windows, not parity.
 Nested KWin, small programs, regression set as 278. Kill switches NEUTRON_SCALE_STATE=0, NEUTRON_DPICHG_NEST=0. Modules: win32u.so, winewayland.so, x86_64 and i386.
+
+### `...d60-mplug.mypatch` (2026-12-28) — winewayland: windows are where KWin puts them after a monitor was switched off and on again (monitor-plug) — lab scale279 — for a runtime after d58
+KWin restores the windows before Win32's monitor list has the monitor: Win32 kept them on the other one, and the program's own moves were not carried out. 278 has it.
+Nested KWin, small program. Not tested: a real monitor or dock. Kill switch NEUTRON_MONITOR_PLUG=0. Module: winewayland.so, x86_64 and i386.
