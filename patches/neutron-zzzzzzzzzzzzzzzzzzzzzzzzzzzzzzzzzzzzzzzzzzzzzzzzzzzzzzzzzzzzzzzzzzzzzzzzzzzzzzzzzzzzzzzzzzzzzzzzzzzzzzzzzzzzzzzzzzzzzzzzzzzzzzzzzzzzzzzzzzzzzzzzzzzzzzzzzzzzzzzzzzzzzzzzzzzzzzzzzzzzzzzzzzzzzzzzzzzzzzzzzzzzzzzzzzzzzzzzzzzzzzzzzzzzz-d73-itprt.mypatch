@@ -1,0 +1,330 @@
+shell32: items of one folder in an IShellItemArray share their parent folder
+
+A program that asks the files of a file dialog for their paths (IShellItemArray::GetItemAt, IShellItem::GetDisplayName) waited as long again as for the dialog itself: 5,000 files 9 s, 1,000 files 0.5 s, growing with the square.
+The same for files dropped or taken from any other shell data object by SHCreateShellItemArrayFromDataObject.
+
+Cause. A shell item knows only its whole ID list. Every question for a name, a path or the attributes binds every folder of the path again, from the desktop down (for a path twice), and each bind looks for a desktop.ini; where there is none,
+that reads the whole Unix folder.
+
+Fix. On Windows an item keeps its parent folder; IParentAndItem gives it out. Here neighbouring items of an array with the same parent in their ID lists now share one, bound when the first of them needs it and freed with the last. The answers come from the
+same calls on an equal folder object.
+Only folders of the file system are kept (class ShellFSFolder): their object is not tied to a thread and answers from the path that it was bound with. A folder that a desktop.ini or a shell extension gives another class is bound for each question as before.
+Single items, arrays with one item and items on the desktop level are as before. IPersistIDList::SetIDList() on an item takes it out of the sharing.
+Not changed: SHGetPathFromIDList() and SHGetNameFromIDList(); a program that takes the ID lists out and asks these still binds each time.
+
+How tested. Nested KWin, software rendering, no graphics card. The program reads all paths, median of 5:
+    files    279         patch
+    30       5 ms        under 1 ms
+    500      155 ms      2 ms
+    1,000    484 ms      4 ms
+    2,500    2,514 ms    10 ms
+    5,000    9,327 ms    20 ms
+Switch off: 9,386 ms for 5,000 files (2 runs).
+A program of its own compares the items of arrays (several folders, virtual folders, My Computer, a folder with a desktop.ini, folder renamed and deleted under the items, data object, enumeration, SetIDList) with single items from the same ID lists: nine names,
+four attribute masks, data object, folder, Compare: 9,880 comparisons, 64 and 32 bit, 0 different; a build that shares without looking at the ID list is caught (72). 360 threads with and without COM race for the first question and the last release:
+no wrong answer. 300 arrays made and freed: no growth.
+Wine's shell32 tests shlfolder, shlview, ebrowser, shlfileop, shelllink, shellpath, 64 and 32 bit, twice: the same 36 failures in our test room before and after, line by line. Test build/tests/open-many-files.
+Not tested: real programs, a network drive, a graphics card, a real shell extension.
+Kill switch: NEUTRON_SHELL_ITEM_PARENT=0. Independent of d72. Module: shell32.dll, x86_64 and i386.
+
+--- a/dlls/shell32/pidl.c
++++ b/dlls/shell32/pidl.c
+@@ -1236,6 +1236,8 @@
+     return SHGetPathFromIDListEx(pidl, pszPath, MAX_PATH, 0);
+ }
+ 
++static BOOL get_path_from_folder(IShellFolder *psfFolder, LPCITEMIDLIST pidlLast, WCHAR *path, DWORD path_size);
++
+ /*************************************************************************
+  * SHGetPathFromIDListEx             [SHELL32.@]
+  */
+@@ -1244,8 +1246,7 @@
+     HRESULT hr;
+     LPCITEMIDLIST pidlLast;
+     LPSHELLFOLDER psfFolder;
+-    DWORD dwAttributes;
+-    STRRET strret;
++    BOOL ret;
+ 
+     TRACE_(shell)("(pidl=%p,%p,%lu,%x)\n", pidl, path, path_size, flags);
+     pdump(pidl);
+@@ -1260,15 +1261,24 @@
+     hr = SHBindToParent(pidl, &IID_IShellFolder, (VOID**)&psfFolder, &pidlLast);
+     if (FAILED(hr)) return FALSE;
+ 
++    ret = get_path_from_folder(psfFolder, pidlLast, path, path_size);
++    IShellFolder_Release(psfFolder);
++    return ret;
++}
++
++/* NEUTRON item-parent: SHGetPathFromIDListEx() from the parent folder on */
++static BOOL get_path_from_folder(IShellFolder *psfFolder, LPCITEMIDLIST pidlLast, WCHAR *path, DWORD path_size)
++{
++    DWORD dwAttributes;
++    STRRET strret;
++    HRESULT hr;
++
+     dwAttributes = SFGAO_FILESYSTEM;
+     hr = IShellFolder_GetAttributesOf(psfFolder, 1, &pidlLast, &dwAttributes);
+-    if (FAILED(hr) || !(dwAttributes & SFGAO_FILESYSTEM)) {
+-        IShellFolder_Release(psfFolder);
++    if (FAILED(hr) || !(dwAttributes & SFGAO_FILESYSTEM))
+         return FALSE;
+-    }
+-                
++
+     hr = IShellFolder_GetDisplayNameOf(psfFolder, pidlLast, SHGDN_FORPARSING, &strret);
+-    IShellFolder_Release(psfFolder);
+     if (FAILED(hr)) return FALSE;
+ 
+     hr = StrRetToBufW(&strret, pidlLast, path, path_size);
+@@ -1403,7 +1413,6 @@
+ {
+     IShellFolder *psfparent;
+     LPCITEMIDLIST child_pidl;
+-    STRRET disp_name;
+     HRESULT ret;
+ 
+     TRACE("%p 0x%08x %p\n", pidl, sigdnName, ppszName);
+@@ -1412,6 +1421,22 @@
+     ret = SHBindToParent(pidl, &IID_IShellFolder, (void**)&psfparent, &child_pidl);
+     if(SUCCEEDED(ret))
+     {
++        ret = SHELL32_GetNameFromFolder(psfparent, FALSE, pidl, sigdnName, ppszName);
++        IShellFolder_Release(psfparent);
++    }
++    return ret;
++}
++
++/* NEUTRON item-parent: SHGetNameFromIDList() for somebody who has the parent folder. known: it is a folder of the file system that
++ * would be bound again for the path */
++HRESULT SHELL32_GetNameFromFolder(IShellFolder *psfparent, BOOL known, LPCITEMIDLIST pidl, SIGDN sigdnName, WCHAR **ppszName)
++{
++    LPCITEMIDLIST child_pidl = ILFindLastID(pidl);
++    STRRET disp_name;
++    HRESULT ret;
++
++    *ppszName = NULL;
++    {
+         switch(sigdnName)
+         {
+                                                 /* sigdnName & 0xffff */
+@@ -1434,7 +1459,7 @@
+ 
+         case SIGDN_FILESYSPATH:
+             *ppszName = CoTaskMemAlloc(sizeof(WCHAR)*MAX_PATH);
+-            if(SHGetPathFromIDListW(pidl, *ppszName))
++            if(known ? get_path_from_folder(psfparent, child_pidl, *ppszName, MAX_PATH) : SHGetPathFromIDListW(pidl, *ppszName))
+             {
+                 TRACE("Got string %s\n", debugstr_w(*ppszName));
+                 ret = S_OK;
+@@ -1451,8 +1476,6 @@
+             FIXME("Unsupported SIGDN %x\n", sigdnName);
+             ret = E_FAIL;
+         }
+-
+-        IShellFolder_Release(psfparent);
+     }
+     return ret;
+ }
+--- a/dlls/shell32/pidl.h
++++ b/dlls/shell32/pidl.h
+@@ -280,4 +280,6 @@
+ LPITEMIDLIST SHSimpleIDListFromPathA(const char *path);
+ LPITEMIDLIST SHSimpleIDListFromPathW(const WCHAR *path);
+ 
++HRESULT SHELL32_GetNameFromFolder(IShellFolder *folder, BOOL known, LPCITEMIDLIST pidl, SIGDN type, WCHAR **name);
++
+ #endif
+--- a/dlls/shell32/shellitem.c
++++ b/dlls/shell32/shellitem.c
+@@ -33,10 +33,34 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(shell);
+ 
++/*
++ * NEUTRON item-parent: an item knows only its whole ID list, so each question to it (name, path, attributes) bound every
++ * folder of the path again, from the desktop down, and each bind looks for a desktop.ini; where there is none, that reads the
++ * whole Unix folder (names are compared without regard to case). A program that asks n files of one folder for their paths
++ * waited for n * n directory entries, several times. On Windows an item keeps its parent folder (IParentAndItem gives it
++ * out). Here the items of an array that lie in the same folder share one, bound when the first of them needs it.
++ * Only folders of the file system: their object is not tied to a thread and answers from the path that it was bound with.
++ * Kill switch NEUTRON_SHELL_ITEM_PARENT=0.
++ */
++struct shared_parent
++{
++    LONG          ref;
++    LONG          unusable;    /* another kind of folder (desktop.ini, shell extension): bound for each question as before */
++    IShellFolder *folder;
++};
++
++static void shared_parent_release(struct shared_parent *parent)
++{
++    if (!parent || InterlockedDecrement(&parent->ref)) return;
++    if (parent->folder) IShellFolder_Release(parent->folder);
++    free(parent);
++}
++
+ struct shell_item {
+     IShellItem2             IShellItem2_iface;
+     LONG                    ref;
+     LPITEMIDLIST            pidl;
++    struct shared_parent   *parent;
+     IPersistIDList          IPersistIDList_iface;
+     IShellItemImageFactory  IShellItemImageFactory_iface;
+ };
+@@ -117,6 +141,7 @@
+ 
+     if (ref == 0)
+     {
++        shared_parent_release(This->parent);
+         ILFree(This->pidl);
+         free(This);
+     }
+@@ -145,7 +170,7 @@
+     }
+ }
+ 
+-static HRESULT ShellItem_get_parent_shellfolder(struct shell_item *This, IShellFolder **ppsf)
++static HRESULT ShellItem_bind_parent_shellfolder(struct shell_item *This, IShellFolder **ppsf)
+ {
+     LPITEMIDLIST parent_pidl;
+     IShellFolder *desktop;
+@@ -173,6 +198,46 @@
+     return ret;
+ }
+ 
++/* NULL: this item has no shared folder */
++static IShellFolder *ShellItem_get_shared_parent(struct shell_item *This)
++{
++    struct shared_parent *parent = This->parent;
++    IShellFolder *folder;
++    IPersist *persist;
++    CLSID clsid;
++    BOOL fs = FALSE;
++
++    if (!parent || parent->unusable) return NULL;
++
++    if (!parent->folder)
++    {
++        if (FAILED(ShellItem_bind_parent_shellfolder(This, &folder))) return NULL;
++
++        if (SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersist, (void**)&persist)))
++        {
++            fs = SUCCEEDED(IPersist_GetClassID(persist, &clsid)) && IsEqualCLSID(&clsid, &CLSID_ShellFSFolder);
++            IPersist_Release(persist);
++        }
++        if (!fs)
++        {
++            InterlockedExchange(&parent->unusable, 1);
++            IShellFolder_Release(folder);
++            return NULL;
++        }
++        if (InterlockedCompareExchangePointer((void**)&parent->folder, folder, NULL))
++            IShellFolder_Release(folder);
++    }
++
++    IShellFolder_AddRef(parent->folder);
++    return parent->folder;
++}
++
++static HRESULT ShellItem_get_parent_shellfolder(struct shell_item *This, IShellFolder **ppsf)
++{
++    if ((*ppsf = ShellItem_get_shared_parent(This))) return S_OK;
++    return ShellItem_bind_parent_shellfolder(This, ppsf);
++}
++
+ static HRESULT ShellItem_get_shellfolder(struct shell_item *This, IBindCtx *pbc, IShellFolder **ppsf)
+ {
+     IShellFolder *desktop;
+@@ -265,8 +330,18 @@
+     LPWSTR *ppszName)
+ {
+     struct shell_item *This = impl_from_IShellItem2(iface);
++    IShellFolder *folder;
++    HRESULT ret;
++
+     TRACE("(%p,%x,%p)\n", iface, sigdnName, ppszName);
+ 
++    if ((folder = ShellItem_get_shared_parent(This)))
++    {
++        ret = SHELL32_GetNameFromFolder(folder, TRUE, This->pidl, sigdnName, ppszName);
++        IShellFolder_Release(folder);
++        return ret;
++    }
++
+     return SHGetNameFromIDList(This->pidl, sigdnName, ppszName);
+ }
+ 
+@@ -514,6 +589,8 @@
+ 
+     if (new_pidl)
+     {
++        shared_parent_release(This->parent);
++        This->parent = NULL;
+         ILFree(This->pidl);
+         This->pidl = new_pidl;
+         return S_OK;
+@@ -639,6 +716,7 @@
+     This->IShellItem2_iface.lpVtbl = &ShellItem2_Vtbl;
+     This->ref = 1;
+     This->pidl = NULL;
++    This->parent = NULL;
+     This->IPersistIDList_iface.lpVtbl = &ShellItem_IPersistIDList_Vtbl;
+     This->IShellItemImageFactory_iface.lpVtbl = &ShellItem_IShellItemImageFactory_Vtbl;
+ 
+@@ -1322,6 +1400,38 @@
+     IShellItemArray_fnEnumItems
+ };
+ 
++/* NEUTRON item-parent: neighbours in the same folder get one parent. The items are our own and nobody else has them yet. */
++static void share_parents(IShellItem **items, DWORD count)
++{
++    struct shell_item *prev = NULL, *item;
++    SIZE_T size, prev_size = 0;
++    static int on = -1;
++    DWORD i;
++
++    if (count < 2) return;
++    if (on < 0)
++    {
++        const char *e = getenv("NEUTRON_SHELL_ITEM_PARENT");
++        on = !e || e[0] != '0';
++    }
++    if (!on) return;
++
++    for (i = 0; i < count; i++, prev = item, prev_size = size)
++    {
++        item = impl_from_IShellItem2((IShellItem2 *)items[i]);
++        size = (char *)ILFindLastID(item->pidl) - (char *)item->pidl;
++        if (!size || !prev || size != prev_size || memcmp(item->pidl, prev->pidl, size)) continue;
++
++        if (!prev->parent)
++        {
++            if (!(prev->parent = calloc(1, sizeof(*prev->parent)))) return;
++            prev->parent->ref = 1;
++        }
++        item->parent = prev->parent;
++        InterlockedIncrement(&item->parent->ref);
++    }
++}
++
+ /* Caller is responsible to AddRef all items */
+ static HRESULT create_shellitemarray(IShellItem **items, DWORD count, IShellItemArray **ret)
+ {
+@@ -1381,6 +1491,7 @@
+ 
+     if(SUCCEEDED(ret))
+     {
++        share_parents(array, cidl);
+         ret = create_shellitemarray(array, cidl, ppsiItemArray);
+     }
+ 
+@@ -1494,6 +1605,7 @@
+ 
+     if(SUCCEEDED(ret))
+     {
++        share_parents(array, cidl);
+         ret = create_shellitemarray(array, cidl, psia);
+     }
+ 
