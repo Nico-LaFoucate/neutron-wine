@@ -1,0 +1,234 @@
+# DXGI_SCALING_NONE was ignored for D3D11: the back buffer was stretched over the whole window. Now it is drawn unscaled at the top
+# left with the swap chain's background color beside it, as Microsoft documents it (DXGI_SCALING, SetBackgroundColor), and the
+# Vulkan swap chain is marked so that winewayland cuts it at the edge of a smaller window. Same design and same limits as
+# vkd3d-proton 0009, see there. dxgi hands the color over through INeutronSwapChainBackground (dxvk-dxgi 0010).
+# ONLY together with Wine patch d76. DXGI_SCALING_STRETCH and ASPECT_RATIO_STRETCH: no change.
+# Tested: build/tests/scaling-none. Kill switch NEUTRON_SCALING_NONE=0. Applies after 0001-0017.
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -147,6 +147,13 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    // neutron scaling-none: private interface for dxgi's SetBackgroundColor
++    if (riid == __uuidof(INeutronSwapChainBackground)) {
++      AddRef();
++      *ppvObject = static_cast<INeutronSwapChainBackground*>(this);
++      return S_OK;
++    }
++
+     if (logQueryInterfaceError(__uuidof(IDXGIVkSwapChain), riid)) {
+       Logger::warn("D3D11SwapChain::QueryInterface: Unknown interface query");
+       Logger::warn(str::format(riid));
+@@ -170,6 +177,20 @@ namespace dxvk {
+   }
+ 
+ 
++  void STDMETHODCALLTYPE D3D11SwapChain::SetBackground(
++    const float*                    pRgba) {
++    m_background.float32[0] = pRgba[0];
++    m_background.float32[1] = pRgba[1];
++    m_background.float32[2] = pRgba[2];
++  }
++
++
++  bool D3D11SwapChain::IsUnscaled() const {
++    static const bool s_enabled = env::getEnvVar("NEUTRON_SCALING_NONE") != "0";
++    return s_enabled && m_desc.Scaling == DXGI_SCALING_NONE;
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D11SwapChain::GetDesc(
+           DXGI_SWAP_CHAIN_DESC1*    pDesc) {
+     *pDesc = m_desc;
+@@ -868,8 +889,15 @@ namespace dxvk {
+     viewInfo.layerIndex = 0u;
+     viewInfo.layerCount = 1u;
+ 
++    // neutron scaling-none
++    VkRect2D dstRect = { };
++    if (IsUnscaled())
++      dstRect.extent = { m_desc.Width, m_desc.Height };
++
+     immediateContext->EmitCs([
+       cDevice         = m_device,
++      cDstRect        = dstRect,
++      cBackground     = m_colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ? m_background : VkClearColorValue(),
+       cBlitter        = m_blitter,
+       cBackBuffer     = backBuffer->createView(viewInfo),
+       cSwapImage      = GetBackBufferView(),
+@@ -892,8 +920,8 @@ namespace dxvk {
+       auto contextObjects = ctx->beginExternalRendering();
+ 
+       cBlitter->present(contextObjects,
+-        cBackBuffer, VkRect2D(),
+-        cSwapImage, VkRect2D());
++        cBackBuffer, cDstRect,
++        cSwapImage, VkRect2D(), cBackground);
+ 
+       // Submit current command list and present
+       ctx->synchronizeWsi(cSync);
+@@ -1197,6 +1225,7 @@ namespace dxvk {
+     presenterDesc.window = static_cast<DxgiSurfaceFactory*>(m_surfaceFactory.ptr())->GetWindow();
+     presenterDesc.windowAlpha = m_desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD
+                              || m_desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL;
++    presenterDesc.unscaled = IsUnscaled();
+ 
+     m_presenter = new Presenter(m_device, m_frameLatencySignal, presenterDesc, [
+       cAdapter  = m_device->adapter(),
+--- a/src/d3d11/d3d11_swapchain.h
++++ b/src/d3d11/d3d11_swapchain.h
+@@ -17,7 +17,7 @@ namespace dxvk {
+   // neutron-bounded-acquire: also implements INeutronBoundedAcquire so the
+   // Wine dcomp bridge can stamp readback-blitted swapchains (see dxgi_interfaces.h).
+   class D3D11SwapChain : public ComObject<IDXGIVkSwapChain2>, public INeutronBoundedAcquire,
+-                         public INeutronFrameComplete {
++                         public INeutronFrameComplete, public INeutronSwapChainBackground {
+     constexpr static uint32_t DefaultFrameLatency = 1;
+   public:
+ 
+@@ -53,6 +53,10 @@ namespace dxvk {
+     void STDMETHODCALLTYPE CompleteFrame(
+       const DXGI_PRESENT_PARAMETERS*  pPresentParameters);
+ 
++    // neutron scaling-none: called by dxgi's SetBackgroundColor
++    void STDMETHODCALLTYPE SetBackground(
++      const float*              pRgba);
++
+     HRESULT STDMETHODCALLTYPE GetDesc(
+             DXGI_SWAP_CHAIN_DESC1*    pDesc);
+ 
+@@ -173,6 +177,12 @@ namespace dxvk {
+ 
+     VkColorSpaceKHR           m_colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+ 
++    // neutron scaling-none: DXGI_SCALING_NONE shows the back buffer unscaled at the top left and this color
++    // outside it. The image was stretched over the whole window. Kill switch NEUTRON_SCALING_NONE=0.
++    VkClearColorValue         m_background = { };
++
++    bool IsUnscaled() const;
++
+     double                    m_targetFrameRate = 0.0;
+ 
+     dxvk::mutex               m_frameStatisticsLock;
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -95,6 +95,19 @@ INeutronFrameComplete : public IUnknown {
+ };
+ 
+ 
++/**
++ * \brief Neutron swap chain background color (private)
++ *
++ * Implemented by DXVK's D3D11 swap chain and by our vkd3d-proton. DxgiSwapChain hands the color of
++ * SetBackgroundColor over; the next Present shows it (DXGI_SCALING_NONE, area outside the back buffer).
++ */
++MIDL_INTERFACE("3c1f7f0e-2b5a-4d0b-9a6e-7e5d41c8b2f3")
++INeutronSwapChainBackground : public IUnknown {
++  virtual void STDMETHODCALLTYPE SetBackground(
++    const float*                    pRgba) = 0;
++};
++
++
+ /**
+  * \brief Private DXGI presenter
+  *
+@@ -512,4 +525,5 @@ __CRT_UUID_DECL(IDXGIVkSwapChain2,         0xaed91093,0xe02e,0x458c,0xbd,0xef,0x
+ __CRT_UUID_DECL(IDXGIVkSwapChainFactory,   0xe7d6c3ca,0x23a0,0x4e08,0x9f,0x2f,0xea,0x52,0x31,0xdf,0x66,0x33);
+ __CRT_UUID_DECL(INeutronBoundedAcquire,    0xb5d0f6a1,0x7c4e,0x4d2a,0x9b,0x8e,0x3f,0x5a,0x2c,0x1d,0x0e,0x9f);
+ __CRT_UUID_DECL(INeutronFrameComplete,     0x6f0c2d5e,0x93b1,0x4e7a,0x8a,0x55,0x1d,0x7b,0x0e,0x94,0xc3,0xa6);
++__CRT_UUID_DECL(INeutronSwapChainBackground, 0x3c1f7f0e,0x2b5a,0x4d0b,0x9a,0x6e,0x7e,0x5d,0x41,0xc8,0xb2,0xf3);
+ #endif
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -64,7 +64,8 @@ namespace dxvk {
+     m_vkd(device->vkd()),
+     m_surfaceProc(std::move(proc)),
+     m_window(desc.window),
+-    m_windowAlpha(desc.windowAlpha) {
++    m_windowAlpha(desc.windowAlpha),
++    m_unscaled(desc.unscaled) {
+     // Only enable FSE if the user explicitly opts in. On Windows, FSE
+     // is required to support VRR or HDR, but blocks alt-tabbing or
+     // overlapping windows, which breaks a number of games.
+@@ -938,6 +939,16 @@ namespace dxvk {
+     if (m_device->features().nvLowLatency2)
+       latencyInfo.pNext = std::exchange(swapInfo.pNext, &latencyInfo);
+ 
++    // neutron scaling-none: win32u takes this off again (it must be the first struct) and has the driver crop the
++    // image, not stretch it, while the window is smaller. The host never sees it.
++    VkSwapchainPresentScalingCreateInfoKHR unscaledInfo = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR };
++    unscaledInfo.scalingBehavior = VK_PRESENT_SCALING_ONE_TO_ONE_BIT_KHR;
++    unscaledInfo.presentGravityX = VK_PRESENT_GRAVITY_MIN_BIT_KHR;
++    unscaledInfo.presentGravityY = VK_PRESENT_GRAVITY_MIN_BIT_KHR;
++
++    if (m_unscaled)
++      unscaledInfo.pNext = std::exchange(swapInfo.pNext, &unscaledInfo);
++
+     Logger::info(str::format(
+       "Presenter: Actual swapchain properties:"
+       "\n  Format:       ", swapInfo.imageFormat,
+--- a/src/dxvk/dxvk_presenter.h
++++ b/src/dxvk/dxvk_presenter.h
+@@ -44,6 +44,8 @@ namespace dxvk {
+     // which DWM blends by its alpha once the window enabled blur-behind (Wine's dwmapi marks such
+     // a window __wine_dwm_alpha); present with premultiplied alpha then.
+     bool windowAlpha = false;
++    // neutron scaling-none: the image must not be stretched into a smaller window (DXGI_SCALING_NONE)
++    bool unscaled = false;
+   };
+ 
+   /**
+@@ -298,6 +300,7 @@ namespace dxvk {
+     // primary scoping signal and the window mark only a fallback.
+     void*                       m_window = nullptr;
+     bool                        m_windowAlpha = false;
++    bool                        m_unscaled = false;
+ 
+     // neutron-bounded-acquire: sticky "this chain is readback-blitted" flag
+     std::atomic<bool>           m_boundedAcquire = { false };
+--- a/src/dxvk/dxvk_swapchain_blitter.cpp
++++ b/src/dxvk/dxvk_swapchain_blitter.cpp
+@@ -36,7 +36,8 @@ namespace dxvk {
+     const Rc<DxvkImageView>&  dstView,
+           VkRect2D            dstRect,
+     const Rc<DxvkImageView>&  srcView,
+-          VkRect2D            srcRect) {
++          VkRect2D            srcRect,
++          VkClearColorValue   background) {
+     std::unique_lock lock(m_mutex);
+ 
+     // Update HUD, if we have one
+@@ -101,6 +102,20 @@ namespace dxvk {
+     if (srcRect.extent != dstRect.extent)
+       attachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+ 
++    // neutron scaling-none: the part of the image outside dstRect shows the background color
++    if (dstRect.extent.width < dstExtent.width || dstRect.extent.height < dstExtent.height) {
++      attachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++      attachmentInfo.clearValue.color = background;
++
++      // the color is what the screen shows; a clear of an sRGB view takes a linear value
++      if (dstView->formatInfo()->flags.test(DxvkFormatFlag::ColorSpaceSrgb)) {
++        for (uint32_t i = 0; i < 3; i++) {
++          float c = background.float32[i];
++          attachmentInfo.clearValue.color.float32[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
++        }
++      }
++    }
++
+     VkRenderingInfo renderInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+     renderInfo.renderArea.offset = { 0u, 0u };
+     renderInfo.renderArea.extent = { dstExtent.width, dstExtent.height };
+--- a/src/dxvk/dxvk_swapchain_blitter.h
++++ b/src/dxvk/dxvk_swapchain_blitter.h
+@@ -135,7 +135,8 @@ namespace dxvk {
+       const Rc<DxvkImageView>&  dstView,
+             VkRect2D            dstRect,
+       const Rc<DxvkImageView>&  srcView,
+-            VkRect2D            srcRect);
++            VkRect2D            srcRect,
++            VkClearColorValue   background = { });
+ 
+     /**
+      * \brief Sets gamma ramp

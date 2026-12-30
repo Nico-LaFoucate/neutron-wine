@@ -1,0 +1,168 @@
+win32u, winewayland: the last frame of a DXGI_SCALING_NONE swap chain is cut, not squeezed, when its window gets smaller
+
+After Effects 2027 with Adobe's DirectX display: dragging the panel divider below the viewer upward and
+holding it shows a black strip above the viewer's tool bar, gone on release.
+
+After Effects presents a smaller back buffer first and makes its window smaller after that. The frame it
+presented is the picture with the background below it. No new frame comes while the mouse is held, and
+winewayland stretches the last image over the window's new area. That is right for DXGI_SCALING_STRETCH.
+With DXGI_SCALING_NONE Windows shows the image unscaled from the top left, and the window's edge cuts it.
+
+Our vkd3d-proton (0009) and DXVK (0018) mark such a swap chain with VkSwapchainPresentScalingCreateInfoKHR
+(one to one, both gravities MIN) as the first struct. win32u takes the struct off, so the host never sees it,
+and tells the driver with client_surface.neutron_unscaled at each present. While the window is smaller than
+the image, winewayland takes only the window's part of the image, per axis.
+
+Not covered: a window that grows shows its old picture until the next present (every scaling mode, not new).
+Without a monitor DPI (0) nothing is cut.
+winex11 does not use the field.
+
+How tested: see MANIFEST.md, build/tests/scaling-none.
+
+Kill switch: NEUTRON_SCALING_NONE=0 (the D3D modules read it too).
+Modules: win32u.so, winewayland.so; struct client_surface gets a new last field, so winex11.so and every
+other driver must be rebuilt with it. x86_64 (and i386 where the drivers are built for it).
+Applies after: neutron-...-d71-lgclr.mypatch
+
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -156,6 +156,7 @@
+     struct vulkan_swapchain obj;
+     struct surface *surface;
+     VkExtent2D extents;
++    BOOL neutron_unscaled; /* NEUTRON scaling-none */
+     PFN_vkWaitForPresentKHR neutron_wait;    /* NEUTRON offscreen-present-wait: the device enabled presentWait */
+     PFN_vkWaitForPresent2KHR neutron_wait2;  /* ... presentWait2 */
+     LONG neutron_waits, neutron_timeouts;
+@@ -2239,6 +2240,31 @@
+     return extents->width == rect->right - rect->left && extents->height == rect->bottom - rect->top;
+ }
+ 
++/* NEUTRON scaling-none (After Effects, DirectX display: a black strip above the viewer's tool bar while the panel divider is
++ * held). A window that changes its size shows its last image until the next present. winewayland stretches that image into the
++ * window, which is right for DXGI_SCALING_STRETCH; with DXGI_SCALING_NONE Windows shows it unscaled from the top left. Our
++ * vkd3d-proton and DXVK mark such a swap chain with VkSwapchainPresentScalingCreateInfoKHR (one to one, both gravities MIN) as
++ * the first struct of the chain. It is taken off here: the size of the host surface is ours, and the host may not support it.
++ * Kill switch NEUTRON_SCALING_NONE=0. */
++static BOOL neutron_take_unscaled( VkSwapchainCreateInfoKHR *info )
++{
++    static int on = -1;
++    const VkSwapchainPresentScalingCreateInfoKHR *scaling = info->pNext;
++
++    if (!scaling || scaling->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR ||
++        scaling->scalingBehavior != VK_PRESENT_SCALING_ONE_TO_ONE_BIT_KHR ||
++        scaling->presentGravityX != VK_PRESENT_GRAVITY_MIN_BIT_KHR ||
++        scaling->presentGravityY != VK_PRESENT_GRAVITY_MIN_BIT_KHR) return FALSE;
++    info->pNext = scaling->pNext;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_SCALING_NONE" );
++        on = !e || e[0] != '0';
++        ERR( "neutron-gateresolved: NEUTRON_SCALING_NONE = %d%s\n", on, e ? "" : " (default)" );
++    }
++    return on;
++}
++
+ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
+                                              const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
+ {
+@@ -2254,6 +2280,7 @@
+     VkSwapchainKHR host_swapchain;
+     RECT client_rect;
+     VkResult res;
++    BOOL unscaled;
+ 
+     if (!NtUserIsWindow( surface->hwnd ))
+     {
+@@ -2261,6 +2288,7 @@
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+ 
++    unscaled = neutron_take_unscaled( &create_info_host ); /* NEUTRON scaling-none */
+     if (surface) create_info_host.surface = surface->obj.host.surface;
+     if (old_swapchain) create_info_host.oldSwapchain = old_swapchain->obj.host.swapchain;
+ 
+@@ -2296,6 +2324,7 @@
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
+     swapchain->extents = create_info->imageExtent;
++    swapchain->neutron_unscaled = unscaled;
+     neutron_pw_swapchain_init( device, swapchain ); /* NEUTRON offscreen-present-wait */
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+@@ -2453,6 +2482,9 @@
+          * with this commit, not one commit late. */
+         surface->client->buffer_width = swapchain->extents.width;
+         surface->client->buffer_height = swapchain->extents.height;
++        /* NEUTRON scaling-none: image pixels per screen pixel, less than 1 for a window with DPI virtualization */
++        surface->client->neutron_unscaled = swapchain->neutron_unscaled ?
++            muldiv( 0x10000, NtUserGetDpiForWindow( surface->hwnd ), NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI ) ) : 0;
+         client_surface_update( surface->client );
+     }
+ 
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -3946,9 +3946,18 @@
+         static int clip_on = -1;
+         RECT vis = *client_rect;
+         UINT bw = client->client.buffer_width, bh = client->client.buffer_height;
++        UINT iw = bw, ih = bh;   /* the part of the image that fills the window */
+         double scale = surface->window.scale;
+         BOOL own_l = TRUE, own_t = TRUE, own_r = TRUE, own_b = TRUE;
+ 
++        /* NEUTRON scaling-none: an image that must not be stretched is cut at the right and bottom of a smaller window. In a
++         * larger window it is stretched until the next present, as before (the area beside it would have no content). */
++        if (client->client.neutron_unscaled > 0 && client_width > 0 && client_height > 0)
++        {
++            iw = min(bw, max(1, (UINT)(((ULONGLONG)client_width * client->client.neutron_unscaled + 0x8000) >> 16)));
++            ih = min(bh, max(1, (UINT)(((ULONGLONG)client_height * client->client.neutron_unscaled + 0x8000) >> 16)));
++        }
++
+         if (clip_on < 0) clip_on = neutron_gate("NEUTRON_CLIENT_CLIP", TRUE);
+         if (clip_on && clip)
+         {
+@@ -3964,7 +3973,10 @@
+         if (!clip_on || !clip || !bw || !bh || (own_l && own_t && own_r && own_b) ||
+             client_width <= 0 || client_height <= 0)
+         {
+-            neutron_client_unset_source(client);
++            if (iw < bw || ih < bh)
++                neutron_client_set_source(client, 0, 0, wl_fixed_from_int(iw), wl_fixed_from_int(ih));
++            else
++                neutron_client_unset_source(client);
+         }
+         else if (IsRectEmpty(&vis))
+         {
+@@ -3986,13 +3998,13 @@
+             int ny = (int)(own_t ? floor(vy / scale) : ceil(vy / scale));
+             int nx2 = (int)(own_r ? ceil(vx2 / scale) : floor(vx2 / scale));
+             int ny2 = (int)(own_b ? ceil(vy2 / scale) : floor(vy2 / scale));
+-            double sx = (nx * scale - client_x) * bw / client_width;
+-            double sy = (ny * scale - client_y) * bh / client_height;
+-            double sx2 = (nx2 * scale - client_x) * bw / client_width;
+-            double sy2 = (ny2 * scale - client_y) * bh / client_height;
++            double sx = (nx * scale - client_x) * iw / client_width;
++            double sy = (ny * scale - client_y) * ih / client_height;
++            double sx2 = (nx2 * scale - client_x) * iw / client_width;
++            double sy2 = (ny2 * scale - client_y) * ih / client_height;
+ 
+-            sx = max(0.0, min(sx, (double)bw)); sx2 = max(0.0, min(sx2, (double)bw));
+-            sy = max(0.0, min(sy, (double)bh)); sy2 = max(0.0, min(sy2, (double)bh));
++            sx = max(0.0, min(sx, (double)iw)); sx2 = max(0.0, min(sx2, (double)iw));
++            sy = max(0.0, min(sy, (double)ih)); sy2 = max(0.0, min(sy2, (double)ih));
+             {
+                 wl_fixed_t max_w = wl_fixed_from_int(bw), max_h = wl_fixed_from_int(bh);
+                 wl_fixed_t fx = wl_fixed_from_double(sx), fy = wl_fixed_from_double(sy);
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -282,6 +282,10 @@
+     /* NEUTRON move-wait: set by a driver while it keeps the surface out of a window that is visible (it waits to go
+      * into another toplevel): nobody sees the presents, win32u treats them as those to a hidden window. */
+     LONG                               neutron_unseen;
++    /* NEUTRON scaling-none: not 0 = the presented image must not be stretched (DXGI_SCALING_NONE). While the window is smaller
++     * than the image, a driver shows the window's part of it, from the top left. The value is the image pixels per screen
++     * pixel, 16.16. Set by win32u with buffer_width. */
++    LONG                               neutron_unscaled;
+ };
+ 
+ W32KAPI void *client_surface_create( UINT size, const struct client_surface_funcs *funcs, HWND hwnd );
