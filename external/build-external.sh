@@ -256,10 +256,12 @@ must = {
     "dxvk/x86_64-windows/dxgi.dll": [b"dcomp_register_external", b"dcomp_set_pending_hwnd",
                                      b"NEUTRON_DXVK_HIDE_NVIDIA",             # dxvk-dxgi 0007: the real GPU vendor
                                      b"NEUTRON_DXVK_SINGLETON_RETRY",         # dxvk-dxgi 0008: a failed instance is not counted (#78)
-                                     b"NEUTRON_DXVK_COMPLETE_FRAME"],         # dxvk-dxgi 0009: the bridge gets the completed frame
+                                     b"NEUTRON_DXVK_COMPLETE_FRAME",          # dxvk-dxgi 0009: the bridge gets the completed frame
+                                     b"NEUTRON_DXVK_SHARED_BUDGET"],          # dxvk-dxgi 0011: a program behind makes room on the card
     # patches/dxvk-stock 0002: the x86 dxgi reports the real GPU vendor too.
     # patches/dxvk-stock 0005 (#78): a DXVK instance that failed to start is not counted (dxgi + d3d9, both arches).
-    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA", b"NEUTRON_DXVK_SINGLETON_RETRY"],
+    # patches/dxvk-stock 0008: a program behind makes room on the card (the same change as dxvk-dxgi 0011).
+    "dxvk/i386-windows/dxgi.dll": [b"NEUTRON_DXVK_HIDE_NVIDIA", b"NEUTRON_DXVK_SINGLETON_RETRY", b"NEUTRON_DXVK_SHARED_BUDGET"],
     # patches/dxvk-stock 0001 (11.10-188): a copy-semantics D3D9 chain stays on the window's one surface.
     # patches/dxvk-stock 0003: D3D9 opens D3D11 shared textures and keeps an opened texture's contents; GetRenderTargetData source check.
     # patches/dxvk-stock 0004: transform state values that name no matrix never index the transform array.
@@ -314,7 +316,8 @@ dxgi_switches = {b"NEUTRON_DXVK_PRESENT_LOG", b"NEUTRON_DXVK_VBLANK_SPIN",
                  b"NEUTRON_DXVK_VBLANK_EARLY",   # 0006 (11.10-188): =1 brings back 0005's single sleep
                  b"NEUTRON_DXVK_HIDE_NVIDIA",    # 0007: =1 brings back upstream's AMD vendor id for NVIDIA without NVAPI
                  b"NEUTRON_DXVK_SINGLETON_RETRY",  # 0008 (#78): =0 brings back upstream's count-before-construct
-                 b"NEUTRON_DXVK_COMPLETE_FRAME"}  # 0009: =0 calls the bridge before the frame is complete, as before
+                 b"NEUTRON_DXVK_COMPLETE_FRAME",  # 0009: =0 calls the bridge before the frame is complete, as before
+                 b"NEUTRON_DXVK_SHARED_BUDGET"}  # 0011: =0 tells every program own use + free, wherever its window is
 home_needles = [home.encode() + b"/", (home + "/").encode("utf-16-le"),
                 home.replace("/", "\\").encode(), home.replace("/", "\\").encode("utf-16-le")]
 # DXVK's version is `git describe --dirty=+`; the hash abbreviation length varies by clone.

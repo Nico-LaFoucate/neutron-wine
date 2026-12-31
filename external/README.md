@@ -48,7 +48,8 @@ development. `test-vkenc.sh` tests the encoder on its own;
   DirectX display calls SetBackgroundColor every frame and never presents while it fails
   (Neutron#21). `0009` with DXVK's `0016` (11.10-273) hands the bridge a frame presented with dirty rects only
   after it was completed from the previous one, so a WebView2 page no longer turns black or shows older content around
-  a small change (kill switch `NEUTRON_DXVK_COMPLETE_FRAME=0`). DXVK's `0017` (Willian Zanella,
+  a small change (kill switch `NEUTRON_DXVK_COMPLETE_FRAME=0`). `0011` (and `0008` of `patches/dxvk-stock` for 32 bit)
+  tells a program behind to make room on the graphics card, as Windows does (kill switch `NEUTRON_DXVK_SHARED_BUDGET=0`). DXVK's `0017` (Willian Zanella,
   willzmkv, pull request 31) gives Wine's opencl.dll linear buffers in GPU memory that ROCm can map; nothing uses it unless
   `NEUTRON_CL_D3D11_LINEAR_SHARE=1` is set. `patches/dxvk` also changes dxgi (forwarding the bounded-wait handshake, tracing),
   but those changes never ran in daily use, so dxgi is built without them and the build checks that.

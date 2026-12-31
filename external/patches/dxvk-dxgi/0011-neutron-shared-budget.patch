@@ -1,0 +1,368 @@
+From: Neutron
+Subject: [PATCH] dxgi: a program behind is told to make room on the graphics card
+
+The budget a program was told was always "own use + what is free on the card". A program that fills its cache up to its budget
+(Lightroom Classic does) was therefore never asked to give anything back, and Linux does not page video memory between programs:
+with the card full, the next program's allocation fails, and NVIDIA's driver then refused every new program until a restart.
+
+Windows (measured: Windows 10, a 12 GB card, two programs) tells a program less as soon as another one is in front, far below its
+own use when both hold memory, and signals the budget event within 0.1 s. Now:
+
+- in front: what the driver says, exactly as before;
+- behind or minimized: at most max(0.62 T - 0.94 x, 0.49 T - 0.54 x, T / 8), T = 15/16 of the card, x = what the others use beyond
+  1/16 of the card (desktop and driver). The two lines fit the numbers measured on Windows. Never more than the driver says.
+  It holds as well when nobody else uses memory: a newcomer cannot be seen before its first allocation fails;
+- "the others" is card size minus own use minus free, so other prefixes, native programs and the desktop are in it, with any driver.
+  The limit never depends on the program's own use: what it gives back does not raise its own limit. Behind, it falls at once and
+  rises by 1/64 of the card per second; in front the full budget is back at once;
+- "in front" = the foreground window, or its owner, belongs to the program. A process without a window follows the program that
+  started it. A program that was not in front yet, or has no window at all, is told what the driver says;
+- the change event comes within about 0.1 s (place) or 0.5 s (memory). It could take 1.5 s.
+
+Only discrete cards; integrated graphics are unchanged. Allocations are never refused, the budget stays advice.
+Not covered: programs that ask Vulkan, OpenGL or CUDA for the free memory, and programs that ignore the budget. Memory a program
+takes through CUDA may count as "others" (depends on the driver).
+
+Kill switch NEUTRON_DXVK_SHARED_BUDGET=0. Log, big steps only: "DXGI: graphics memory budget: ... MiB (program behind, ...)".
+
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include <d3d10_1.h>
+ 
++#ifndef __unix__
++#include <tlhelp32.h>
++#endif
++
+ #include "dxgi_adapter.h"
+ #include "dxgi_enums.h"
+ #include "dxgi_factory.h"
+@@ -10,6 +14,7 @@
+ #include "dxgi_options.h"
+ #include "dxgi_output.h"
+ 
++#include "../util/util_env.h"
+ #include "../util/util_luid.h"
+ #include "../util/util_win32_compat.h"
+ 
+@@ -17,6 +22,160 @@
+ 
+ namespace dxvk {
+ 
++  // NEUTRON: a program behind is told to make room on the graphics card, as Windows does.
++  //
++  // The driver's budget is always "own use + what is free", so a program that fills its cache up to the budget is
++  // never asked to give anything back. Linux does not page video memory between programs: once the card is full,
++  // the next program's allocation fails. Windows tells a program less as soon as another one is in front.
++  //
++  // In front, a program is told what the driver says, unchanged. Behind, the limit depends on what the OTHERS use
++  // (card size minus own use minus free, so other prefixes, native programs and the desktop are all in it), never
++  // on the program's own use: what it gives back must not raise its own limit again.
++  // Only discrete cards: integrated graphics share the computer's memory, which Linux can page.
++  // Kill switch NEUTRON_DXVK_SHARED_BUDGET=0.
++  enum class NeutronPlace : uint32_t { Unknown, Front, Behind };
++
++  struct NeutronBudgetState {
++    NeutronPlace  place   = NeutronPlace::Unknown;
++    uint64_t      limit   = 0u;
++    uint64_t      time    = 0u;
++    uint64_t      logged  = 0u;
++  };
++
++
++#ifndef __unix__
++  static bool neutronSharedBudget() {
++    static const bool s_enable = env::getEnvVar("NEUTRON_DXVK_SHARED_BUDGET") != "0";
++    return s_enable;
++  }
++
++
++  struct NeutronWindowSearch {
++    DWORD pid;
++    bool  found;
++  };
++
++
++  static BOOL CALLBACK neutronWindowCallback(HWND hwnd, LPARAM lparam) {
++    auto search = reinterpret_cast<NeutronWindowSearch*>(lparam);
++    DWORD owner = 0u;
++
++    GetWindowThreadProcessId(hwnd, &owner);
++    search->found = owner == search->pid && IsWindowVisible(hwnd);
++    return !search->found;
++  }
++
++
++  static bool neutronHasWindow(DWORD pid) {
++    NeutronWindowSearch search = { pid, false };
++    EnumWindows(&neutronWindowCallback, reinterpret_cast<LPARAM>(&search));
++    return search.found;
++  }
++
++
++  // A process without a window of its own (a render helper, a GPU process) belongs to the program that started it.
++  // Returns the process whose windows decide, or 0 if there is none.
++  static DWORD neutronWindowProcess() {
++    DWORD pid = GetCurrentProcessId();
++
++    if (neutronHasWindow(pid))
++      return pid;
++
++    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++
++    if (snapshot == INVALID_HANDLE_VALUE)
++      return 0u;
++
++    std::unordered_map<DWORD, DWORD> parents;
++    PROCESSENTRY32W entry = { };
++    entry.dwSize = sizeof(entry);
++
++    for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry))
++      parents.insert({ entry.th32ProcessID, entry.th32ParentProcessID });
++
++    CloseHandle(snapshot);
++
++    for (uint32_t i = 0; i < 8; i++) {
++      auto parent = parents.find(pid);
++
++      if (parent == parents.end() || !parent->second)
++        return 0u;
++
++      if (neutronHasWindow(pid = parent->second))
++        return pid;
++    }
++
++    return 0u;
++  }
++
++
++  // Where the program is: its window, or a dialog it owns, is the foreground window or not. Wine hands the
++  // foreground to the desktop window when a native program or another prefix gets the keyboard focus.
++  static NeutronPlace neutronPlace() {
++    static dxvk::mutex  s_mutex;
++    static NeutronPlace s_place = NeutronPlace::Unknown;
++    static uint64_t     s_placeTime = 0u;
++    static DWORD        s_process = 0u;
++    static uint64_t     s_processTime = 0u;
++
++    std::lock_guard<dxvk::mutex> lock(s_mutex);
++    uint64_t now = GetTickCount64();
++
++    // Some programs ask for the budget in every frame
++    if (s_placeTime && now - s_placeTime < 50u)
++      return s_place;
++
++    s_placeTime = now;
++
++    // No foreground window: it is just changing hands
++    HWND foreground = GetForegroundWindow();
++
++    if (!foreground)
++      return s_place;
++
++    DWORD self = GetCurrentProcessId();
++    DWORD owners[2] = { };
++
++    if (foreground != GetDesktopWindow()) {
++      GetWindowThreadProcessId(foreground, &owners[0]);
++      GetWindowThreadProcessId(GetAncestor(foreground, GA_ROOTOWNER), &owners[1]);
++    }
++
++    if (owners[0] == self || owners[1] == self) {
++      s_process = self;
++      s_place = NeutronPlace::Front;
++      return s_place;
++    }
++
++    // Once a process had a window in front it is judged by itself, also when it closes to the tray
++    if (s_process != self && (!s_processTime || now - s_processTime >= 2000u)) {
++      s_process = neutronWindowProcess();
++      s_processTime = now;
++    }
++
++    if (s_process && (owners[0] == s_process || owners[1] == s_process))
++      s_place = NeutronPlace::Front;
++    else if (s_place != NeutronPlace::Unknown)
++      s_place = NeutronPlace::Behind;
++
++    // Still unknown: a program that is starting and has not been in front yet, or one without any window
++    return s_place;
++  }
++
++
++  // Largest budget a program behind is told. Measured on Windows (12 GB card, 768 MiB of it set aside), T = card minus
++  // that part, x = use of the program in front: 0.60 T at x = 0.02 T, 0.47 T at 0.16 T, 0.34 T at 0.29 T, 0.27 T at
++  // 0.41 T, 0.22 T at 0.50 T. That is own use + free minus a part of the card kept free for whoever comes next.
++  static uint64_t neutronLimitBehind(uint64_t card, uint64_t others) {
++    uint64_t aside = card / 16u;
++    double t = double(card - aside);
++    double x = double(others - std::min(others, aside));
++
++    return uint64_t(std::max({ 0.62 * t - 0.94 * x, 0.49 * t - 0.54 * x, 0.125 * t }));
++  }
++#endif
++
++
+   DxgiVkAdapter::DxgiVkAdapter(DxgiAdapter* pAdapter)
+   : m_adapter(pAdapter) {
+ 
+@@ -312,6 +471,9 @@
+       pVideoMemoryInfo->AvailableForReservation += memInfo.heaps[i].heapSize / 2;
+     }
+ 
++    if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
++      pVideoMemoryInfo->Budget = NeutronAdjustBudget(memInfo, nullptr);
++
+     // We don't implement reservation, but the observable
+     // behaviour should match that of Windows drivers
+     uint32_t segmentId = uint32_t(MemorySegmentGroup);
+@@ -518,10 +680,87 @@
+   }
+ 
+ 
++  uint64_t DxgiAdapter::NeutronAdjustBudget(
++    const DxvkAdapterMemoryInfo&  MemInfo,
++          bool*                   pBehind) const {
++    uint64_t card = 0u;
++    uint64_t budget = 0u;
++    uint64_t used = 0u;
++
++    for (uint32_t i = 0; i < MemInfo.heapCount; i++) {
++      if (MemInfo.heaps[i].heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
++        card += MemInfo.heaps[i].heapSize;
++        budget += MemInfo.heaps[i].memoryBudget;
++        used += MemInfo.heaps[i].memoryAllocated;
++      }
++    }
++
++    if (pBehind)
++      *pBehind = false;
++
++#ifndef __unix__
++    if (!neutronSharedBudget() || m_adapter->info().deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
++      return budget;
++
++    // Programs create and drop factories all the time, so this belongs to the process. One entry per card.
++    static dxvk::mutex s_mutex;
++    static std::unordered_map<uint64_t, NeutronBudgetState> s_states;
++
++    NeutronPlace place = neutronPlace();
++    uint64_t now = GetTickCount64();
++
++    std::lock_guard<dxvk::mutex> lock(s_mutex);
++    auto& state = s_states[uint64_t(uint32_t(m_desc.AdapterLuid.HighPart)) << 32 | m_desc.AdapterLuid.LowPart];
++
++    uint64_t others = card - std::min(card, budget);
++    uint64_t told = budget;
++
++    if (place == NeutronPlace::Behind) {
++      uint64_t limit = neutronLimitBehind(card, others);
++
++      // Down at once, up slowly: two programs behind must not chase each other
++      if (state.place == NeutronPlace::Behind && now - state.time < 5000u)
++        limit = std::min(limit, state.limit + card / 64u * (now - state.time) / 1000u);
++
++      state.limit = limit;
++      told = std::min(budget, limit);
++    }
++
++    state.place = place;
++    state.time = now;
++
++    if (pBehind)
++      *pBehind = place == NeutronPlace::Behind;
++
++    // Log big steps only, and nothing for a program that was never told less
++    uint64_t step = told > state.logged ? told - state.logged : state.logged - told;
++
++    if ((state.logged || told < budget) && step >= card / 16u) {
++      Logger::info(str::format("DXGI: graphics memory budget: ", told >> 20, " MiB (program ",
++        place == NeutronPlace::Behind ? "behind" : "in front", ", in use ", used >> 20,
++        ", others ", others >> 20, ", card ", card >> 20, ")"));
++      state.logged = place == NeutronPlace::Behind ? told : 0u;
++    }
++
++    return told;
++#else
++    return budget;
++#endif
++  }
++
++
+   void DxgiAdapter::runEventThread() {
+     env::setThreadName(str::format("dxvk-adapter-", m_index));
+ 
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
++
++#ifndef __unix__
++    if (neutronSharedBudget() && m_adapter->info().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
++      runNeutronEventThread(lock);
++      return;
++    }
++#endif
++
+     DxvkAdapterMemoryInfo memoryInfoOld = m_adapter->getMemoryHeapInfo();
+ 
+     while (true) {
+@@ -547,5 +786,41 @@
+       }
+     }
+   }
+-  
++
++
++#ifndef __unix__
++  void DxgiAdapter::runNeutronEventThread(std::unique_lock<dxvk::mutex>& Lock) {
++    // Windows signals within 0.1 s when the program comes to the front or goes behind. Look at that ten times a
++    // second and at the memory twice a second; signal big changes at once and small ones every 1.5 s, as before.
++    bool behindOld = false;
++    uint64_t toldOld = NeutronAdjustBudget(m_adapter->getMemoryHeapInfo(), &behindOld);
++
++    for (uint32_t tick = 1, quiet = 1; ; tick++, quiet++) {
++      m_cond.wait_for(Lock, std::chrono::milliseconds(100),
++        [this] { return m_eventCookie == ~0u; });
++
++      if (m_eventCookie == ~0u)
++        return;
++
++      if (tick % 5u && (neutronPlace() == NeutronPlace::Behind) == behindOld)
++        continue;
++
++      bool behind = false;
++      auto memInfo = m_adapter->getMemoryHeapInfo();
++      uint64_t told = NeutronAdjustBudget(memInfo, &behind);
++      uint64_t step = told > toldOld ? told - toldOld : toldOld - told;
++
++      if (behind == behindOld && step < (64u << 20) && (!step || quiet < 15u))
++        continue;
++
++      behindOld = behind;
++      toldOld = told;
++      quiet = 0u;
++
++      for (const auto& pair : m_eventMap)
++        SetEvent(pair.second);
++    }
++  }
++#endif
++
+ }
+--- a/src/dxgi/dxgi_adapter.h
++++ b/src/dxgi/dxgi_adapter.h
+@@ -130,6 +130,15 @@
+ 
+     void runEventThread();
+ 
++    // NEUTRON: what the program is told, see dxgi_adapter.cpp
++    uint64_t NeutronAdjustBudget(
++      const DxvkAdapterMemoryInfo&  MemInfo,
++            bool*                   pBehind) const;
++
++#ifndef __unix__
++    void runNeutronEventThread(std::unique_lock<dxvk::mutex>& Lock);
++#endif
++
+   };
+ 
+ }
