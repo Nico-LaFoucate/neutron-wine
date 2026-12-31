@@ -1,0 +1,299 @@
+winewayland: a window dragged quickly to a monitor of another dpi snaps, and gets the program's new size (drag-not-full, drag-answer)
+
+Dragged from a 175 % monitor to a 1920x1080 one of 100 % a window has the old size in pixels until its program answers
+WM_DPICHANGED (Photoshop: 0.2 to 0.3 s). Its client covered the monitor, so it was made full screen in the middle of the drag:
+that ended the drag, a snap was lost and the window stayed at an odd place. A framed window that is being moved does not ask for
+full screen any more. Two more things, both hidden by that until now:
+- let go before the answer, our read-back of its place reached the program some 20 ms after WM_DPICHANGED and it never gave its new
+  size (3456x1894 stayed on the 1920x1080 monitor). The read-back waits for the answer, at most 0.5 s after the message.
+- until the answer its old pixels keep the size on screen they were made for. They were shown 3454 points wide under the user's
+  hand, and let go then the window went back to the monitor it came from.
+Kill switch for all of it: NEUTRON_DRAG_NOT_FULL=0.
+
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -557,6 +557,10 @@
+     struct wl_callback *neutron_mr_cb;
+     uint32_t neutron_first_output;
+     uint32_t neutron_followed_output;   /* NEUTRON follow-once: the output follow-output-normal last settled on */
++    DWORD neutron_answer_time;   /* NEUTRON drag-answer (window.c): a follow during a drag told the window a new dpi then, ... */
++    SIZE neutron_answer_size;    /* ... it still had this size afterwards */
++    BOOL neutron_answer_held;    /* ... and the read-back at the release waits for the program's answer */
++    double neutron_answer_scale; /* ... the scale its pixels were made for, shown at that one until then */
+     DWORD neutron_follow_time;          /* NEUTRON app-move: tick of the last follow-output-normal move (the user's) */
+     DWORD neutron_follow_hold;          /* NEUTRON follow-atomic: tick while a follow's move + WM_DPICHANGED run (no commit) */
+     /* NEUTRON follow-settle: the last follow the application answered by keeping its size in pixels: its tick (0: none)
+@@ -996,6 +1000,7 @@
+     /* window rects, relative to parent client area */
+     struct window_rects rects;
+     BOOL is_fullscreen;
++    SIZE neutron_carried;   /* NEUTRON drag-not-full (window.c): the size it covered a monitor with while it was moved; 0: none */
+     BOOL managed;
+     BOOL layered_attribs_set;
+     /* NEUTRON: the window surface was flushed while this window had no role; see
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -462,6 +462,31 @@
+     pthread_mutex_unlock(&win_data_mutex);
+ }
+ 
++/* NEUTRON drag-answer (see neutron_answer_wait): the window came to a monitor of another dpi in the user's drag and still has
++ * the pixels it had: they are shown at the size on screen they were made for until the program has answered, or
++ * NEUTRON_ANSWER_MS are over. win_data locked */
++#define NEUTRON_ANSWER_MS 500
++static BOOL neutron_answer_due(const struct wayland_win_data *data)
++{
++    const struct wayland_surface *surface = data->wayland_surface;
++
++    return surface && surface->neutron_answer_time && NtGetTickCount() - surface->neutron_answer_time < NEUTRON_ANSWER_MS &&
++           data->rects.window.right - data->rects.window.left == surface->neutron_answer_size.cx &&
++           data->rects.window.bottom - data->rects.window.top == surface->neutron_answer_size.cy;
++}
++
++/* the scale of the monitor win32u has the window on, whatever it is shown at meanwhile; win_data locked */
++static double neutron_window_monitor_scale(const struct wayland_win_data *data)
++{
++    const struct wayland_surface *surface = data->wayland_surface;
++    UINT dpi;
++
++    if (!neutron_answer_due(data)) return surface->window.scale;
++    dpi = NtUserGetWinMonitorDpi(data->hwnd, MDT_RAW_DPI);
++    if (dpi && fabs(surface->preferred_scale * 96.0 - dpi) <= 2.0) return surface->preferred_scale;
++    return dpi ? dpi / 96.0 : surface->window.scale;
++}
++
+ static void wayland_win_data_get_config(struct wayland_win_data *data,
+                                         struct wayland_window_config *conf)
+ {
+@@ -535,6 +560,7 @@
+                 data->wayland_surface ? data->wayland_surface->preferred_scale : 0.0,
+                 (int)InterlockedCompareExchange(&neutron_last_precise_scale120, 0, 0), conf->scale);
+     }
++    if (neutron_answer_due(data)) conf->scale = data->wayland_surface->neutron_answer_scale;   /* NEUTRON drag-answer */
+     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
+     conf->managed = data->managed;
+ }
+@@ -3094,6 +3120,48 @@
+     return ret;
+ }
+ 
++/* NEUTRON drag-not-full: fs-client's rule for a window that is being MOVED. A framed window dragged from a 175 % monitor to a
++ * 1920x1080 one of 100 % still has the first one's size in pixels when it gets there (MEASURED, a program that draws its own
++ * title bar: 3456x1894, its client nearly the same), until the program has answered WM_DPICHANGED. For that moment its client
++ * covers the monitor and it asked for full screen in the middle of the user's drag: the compositor resized it to
++ * 1920x1080 and could end the drag. Nothing asked for full screen, it only came to a smaller monitor; Windows moves it.
++ * So a framed window that is not full screen yet does not become it while the user moves it or while Win32 follows it to
++ * another monitor, nor later as long as it keeps the size it had then. A size it gives itself afterwards counts as before.
++ * Kill switch NEUTRON_DRAG_NOT_FULL=0. */
++static __thread BOOL neutron_in_follow;   /* follow-once: never re-entered from the messages its own move sends */
++
++static BOOL neutron_drag_not_full_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_DRAG_NOT_FULL", TRUE);
++    return on;
++}
++
++static BOOL neutron_drag_not_full(HWND hwnd, const struct window_rects *rects)
++{
++    DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
++    INT w = rects->window.right - rects->window.left, h = rects->window.bottom - rects->window.top;
++    struct wayland_win_data *data;
++    BOOL moving, ret = FALSE;
++
++    if (!neutron_drag_not_full_on() || (style & WS_CAPTION) != WS_CAPTION || (style & (WS_MAXIMIZE | WS_MINIMIZE))) return FALSE;
++    moving = neutron_in_follow || neutron_kp_move_running(hwnd);
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    if (!data->is_fullscreen)
++    {
++        if (moving && (data->neutron_carried.cx != w || data->neutron_carried.cy != h))
++        {
++            data->neutron_carried.cx = w;
++            data->neutron_carried.cy = h;
++            ERR("neutron-drag-not-full: hwnd=%p covers a monitor with %dx%d while it is being moved: not full screen\n", hwnd, w, h);
++        }
++        ret = data->neutron_carried.cx == w && data->neutron_carried.cy == h;
++        if (!ret) data->neutron_carried.cx = data->neutron_carried.cy = 0;
++    }
++    wayland_win_data_release(data);
++    return ret;
++}
++
+ extern LONG neutron_popup_creates;   /* NEUTRON owned-popup-on-tile (wayland_surface.c) */
+ extern HWND neutron_op_noslide_hwnd;
+ static void neutron_op_restack(HWND hwnd, HWND parent);
+@@ -3144,6 +3212,7 @@
+ 
+     /* NEUTRON fs-client: a framed window the size of its monitor is not fullscreen, see neutron_fullscreen_client */
+     if (fullscreen && !neutron_fullscreen_client(hwnd, new_rects)) fullscreen = FALSE;
++    if (fullscreen && neutron_drag_not_full(hwnd, new_rects)) fullscreen = FALSE;   /* NEUTRON drag-not-full */
+ 
+     /* NEUTRON owned-offscreen-owner rule 4: the owner's restore is done, its popups are shown */
+     if (neutron_offowner_opening == hwnd && !(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE))
+@@ -4506,6 +4575,14 @@
+     ERR("neutron-cfg: configure_window hwnd=%p serial=%u state=%#x -> width=%d height=%d%s\n",
+         hwnd, surface->processing.serial, state, width, height, state ? "" : " (SIZE IGNORED, state=0)");
+ 
++    /* NEUTRON drag-answer: the compositor gives the window a size (a tile, maximized) in points of the monitor it is on: no
++     * wait any more. A plain configure's size is only a hint, and one comes right after every follow */
++    if (width > 0 && surface->neutron_answer_time)
++    {
++        surface->window.scale = neutron_window_monitor_scale(data);
++        surface->neutron_answer_time = 0;
++    }
++
+     if ((state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && !surface->resizing)
+     {
+         surface->resizing = TRUE;
+@@ -5254,8 +5331,6 @@
+     return on;
+ }
+ 
+-static __thread BOOL neutron_in_follow;   /* follow-once: never re-entered from the messages its own move sends */
+-
+ /* NEUTRON follow-atomic (11-28, his "the file dialog window itself flickers when moving via drag between screens").
+  * MEASURED (lab fdflick A1, his layout, 230d): dragging the Open dialog across the 175%/100% boundary, the follow below
+  * moves the window to the other monitor with SWP_NOSIZE and win32u then sends WM_DPICHANGED, whose handler resizes
+@@ -5469,6 +5544,82 @@
+            w * r <= work->right - work->left + 1 && h * r <= work->bottom - work->top + 1;
+ }
+ 
++/* NEUTRON drag-answer: a window the user drags onto a monitor of another dpi and lets go at once. The read-back at the release
++ * moved it some 20 ms after WM_DPICHANGED, and a program that gives its new size a little later then never gave it (MEASURED:
++ * Photoshop, 175 % -> 100 %, 3456x1894 stayed on the 1920x1080 monitor; its size came 200 to 290 ms after the message, and
++ * let go after that it was right, 1975x1082). The full-screen request drag-not-full removes had hidden it. So while the
++ * answer is due the read-back waits, until NEUTRON_ANSWER_MS after the message; the compositor shows the window where the
++ * user left it meanwhile. And its old pixels keep their size on screen for that time: at the new scale they were a window
++ * 3454 points wide under the user's hand for 0.2 s, the compositor kept the pointer's place in that one, and let go then
++ * the window had its middle on the monitor it came from once it was small again, and went back there. Windows shows no such
++ * size, the new one comes with the message. Off with drag-not-full: NEUTRON_DRAG_NOT_FULL=0. */
++
++/* window thread, a follow during the user's drag is about to be made */
++static void neutron_answer_wait(HWND hwnd, double r)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    BOOL aware = NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE(NtUserGetWindowDpiAwarenessContext(hwnd));
++
++    if (!neutron_drag_not_full_on() || !(data = wayland_win_data_get(hwnd))) return;
++    if ((surface = data->wayland_surface))
++    {
++        surface->neutron_answer_size.cx = data->rects.window.right - data->rects.window.left;
++        surface->neutron_answer_size.cy = data->rects.window.bottom - data->rects.window.top;
++        surface->neutron_answer_scale = surface->window.scale;
++        surface->neutron_answer_time = aware && fabs(r - 1.0) > 0.001 ? NtGetTickCount() | 1 : 0;
++        aware = surface->neutron_answer_time != 0;
++    }
++    wayland_win_data_release(data);
++    if (surface && aware) NtUserSetSystemTimer(hwnd, NEUTRON_DRIVER_TIMER, NEUTRON_ANSWER_MS + 10);
++}
++
++/* window thread, the user's drag is over: TRUE when its read-back is to wait */
++static BOOL neutron_answer_hold(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    DWORD past = 0;
++    BOOL held;
++
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    surface = data->wayland_surface;
++    if ((held = neutron_answer_due(data)))
++    {
++        past = NtGetTickCount() - surface->neutron_answer_time;
++        surface->neutron_answer_held = TRUE;
++    }
++    wayland_win_data_release(data);
++    if (!held) return FALSE;
++    ERR("neutron-drag-answer: hwnd=%p let go %u ms after WM_DPICHANGED, no new size yet: read back later\n", hwnd, (unsigned)past);
++    NtUserSetSystemTimer(hwnd, NEUTRON_DRIVER_TIMER, past < NEUTRON_ANSWER_MS ? NEUTRON_ANSWER_MS + 10 - past : 10);
++    return TRUE;
++}
++
++/* the driver's timer */
++static void neutron_answer_over(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    BOOL held = FALSE, kept = FALSE;
++    RECT win;
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    win = data->rects.window;
++    if ((surface = data->wayland_surface))
++    {
++        held = surface->neutron_answer_held;
++        surface->neutron_answer_held = FALSE;
++        kept = surface->neutron_answer_time != 0;
++        surface->neutron_answer_time = 0;
++        /* follow-settle counts from the change of its size on screen */
++        if (kept && surface->neutron_fs_tick) surface->neutron_fs_tick = NtGetTickCount() | 1;
++    }
++    wayland_win_data_release(data);
++    if (kept) neutron_follow_commit(hwnd, &win);   /* the program keeps its size: shown at the new scale from now on */
++    if (held) NtUserPostMessage(hwnd, WM_WAYLAND_KWIN_READBACK, 0, 0);
++}
++
+ /* follow-once: keep a followed window inside its new monitor's work area. Windows' Win+Shift+Arrow puts the window on the
+  * other monitor whole; the compositor shows a toplevel at most work-area sized (its configure), so a Win32 rect larger than
+  * that is UI the user cannot see (Media Composer's 2194x1202 main window on the 1920x1048 work area of the 100% screen). */
+@@ -5691,6 +5842,7 @@
+             wayland_win_data_release(fd);
+         }
+     }
++    if (user_drag) neutron_answer_wait(hwnd, r);   /* NEUTRON drag-answer */
+     neutron_in_follow = TRUE;
+     if (neutron_follow_atomic_on()) neutron_follow_hold_set(hwnd, TRUE);   /* NEUTRON follow-atomic */
+     neutron_driver_setpos(hwnd, new_rect, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+@@ -5795,7 +5947,7 @@
+         /* NEUTRON owned-sendback: the compositor took this owned toplevel to its owner's new output and our move back
+          * is on its way (wayland_surface.c): that output was never the user's choice, nothing to follow */
+         if (surface->neutron_sb_restoring && NtGetTickCount() - surface->neutron_sb_restoring < 1000) id = 0;
+-        cur_scale = surface->window.scale;
++        cur_scale = neutron_window_monitor_scale(data);
+         pref_scale = surface->preferred_scale;
+         restored = surface->neutron_session_restored;   /* NEUTRON follow-output-normal */
+         first_output = surface->neutron_first_output;
+@@ -7276,7 +7428,7 @@
+         followed = surface->neutron_follow_time;
+         out_id = neutron_kp_shown_output(surface);
+         stopped = surface->neutron_kp_stopped;
+-        wscale = surface->window.scale;   /* NEUTRON follow-own-place */
++        wscale = neutron_window_monitor_scale(data);   /* NEUTRON follow-own-place */
+         tiled = !!((surface->current.state | surface->pending.state) & WAYLAND_SURFACE_CONFIG_STATE_TILED);
+         /* NEUTRON crop-place: the frame starts at the crop origin -- the one the commit for this rect applies (an
+          * application move flushes at once; after a minimize the last commit's crop is the parking position's) */
+@@ -8201,6 +8353,8 @@
+ {
+     if (!neutron_kwin_place_on() && !neutron_place_readback_on()) return;   /* NEUTRON place-readback */
+     surface->neutron_kp_drag = NtGetTickCount() | 1;
++    surface->neutron_answer_time = 0;   /* NEUTRON drag-answer: another drag, another release */
++    surface->neutron_answer_held = FALSE;
+     neutron_kp_drag_tick = surface->neutron_kp_drag;
+     InterlockedExchangePointer((void **)&neutron_kp_drag_hwnd, hwnd);
+ }
+@@ -8468,7 +8622,7 @@
+         nids = min(surface->entered_output_count, (int)ARRAY_SIZE(ids));
+         for (i = 0; i < nids; i++) ids[i] = surface->entered_outputs[i];
+         pref_scale = surface->preferred_scale;
+-        cur_scale = surface->window.scale;
++        cur_scale = neutron_window_monitor_scale(data);
+         state = (surface->processing.serial ? &surface->processing : &surface->current)->state;
+         win = data->rects.window;
+         followed = surface->neutron_follow_time;
+@@ -9619,6 +9773,7 @@
+         neutron_fs_timer = TRUE;
+         wayland_window_follow_output(hwnd);
+         neutron_fs_timer = FALSE;
++        neutron_answer_over(hwnd);   /* NEUTRON drag-answer */
+         return 0;
+     case WM_WAYLAND_APP_MOVE:
+         neutron_app_move(hwnd);
+@@ -9654,6 +9809,7 @@
+                 neutron_kp_readback_ex(hwnd, "restored from a snap, committed, the user's move still running", TRUE);
+             return 0;
+         }
++        if (!wp && neutron_answer_hold(hwnd)) return 0;   /* NEUTRON drag-answer */
+         if (neutron_place_readback_on())   /* NEUTRON place-readback: wp 2 activated, 3 shown on an output */
+         {
+             neutron_rb_readback(hwnd, wp == 2 ? "activated" : wp == 3 ? "shown on an output" :
