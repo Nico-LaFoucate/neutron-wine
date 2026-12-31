@@ -1,0 +1,460 @@
+win32u + winewayland: a window that lies on two monitors in the program's coordinates stays on its own (window-monitor)
+
+In the coordinates of a program that is not per-monitor-aware a monitor is its pixels x the program's dpi / its own, so two can
+overlap: two of 1920x1080 at 100 and 150 % side by side are 0..1920 and 1280..2560. win32u looked the monitor up from the rect
+alone, and of two that hold a window equally the first one won. On GNOME, where the compositor places the main window and Win32
+follows (place-readback, owned-rebuild), the owned windows of a system-aware program on the second monitor, 100 -> 150 %:
+the dialog's pixels 2475,315 on the second monitor became 1650,210, which is on the first one too, and went back to the driver as
+1650,210 pixels: drawn on the first monitor, 590 points left of its window. d74 made this common (a framed owned window keeps
+its distance in real pixels, so more of them lie wholly in the overlap); a layered one did the same before d74. At 200 % beside
+100 % the second monitor lies wholly inside the first one: every window was the first one's, and 640 to 785 points away
+after the way back.
+Windows keeps where a window really is. So win32u now keeps the monitor beside the rect: the one the driver's pixels are on when
+the driver places the window, else the one it was on; a window not shown yet takes its owner's. It counts when it overlaps the
+one the rect gives and the window's pixels, taken from it, are on it. Where monitors do not overlap nothing changes, nor for
+per-monitor-aware programs. For a window of another process the server's pixels are used.
+winewayland: d74 looked for the nearest place that is not the other monitor's, and left a window at its old place when there was
+none (200 % beside 100 %). A place that win32u can hold now counts, so the exact one is used in both cases: no shift, Win32 and
+the compositor agree also at 200 %.
+Kill switch NEUTRON_SCALE_FIT=0, as d74.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3100,7 +3100,38 @@
+ }
+ 
+ /* display_lock must be held, keep in sync with server/window.c */
+-static struct monitor *get_monitor_from_rect( RECT rect, UINT flags, UINT dpi, MONITOR_DPI_TYPE type )
++/* NEUTRON window-monitor: in the coordinates of a program that is not per-monitor-aware a monitor is its pixels x the
++ * program's dpi / its own, so two can overlap: two of 1920x1080 at 100 and 150 % side by side are 0..1920 and 1280..2560.
++ * A window that lies in both was the first one's, whatever monitor it had been put on. Windows keeps where a window really
++ * is; here its Win32 rect was all there was. MEASURED (GNOME, 100 -> 150 %): the compositor had the dialog of a system-aware
++ * program at 2475,315, on the second monitor; stored as 1650,210 and turned back into pixels with the first one's scale it
++ * was drawn at 1650,210, 590 points left of its window. Now the window's monitor is kept beside its rect (window_kept_monitor
++ * in window.c). It counts when it overlaps the one found and the window's pixels, taken from it, are on it: pixels name one
++ * monitor only. Kill switch NEUTRON_SCALE_FIT=0 (the first one). */
++static __thread HMONITOR kept_monitor;
++static __thread BOOL rect_on_two;   /* the monitor of the last lookup overlaps another one */
++
++BOOL neutron_window_monitor(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_SCALE_FIT" );
++        on = !e || e[0] != '0';
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_SCALE_FIT = 0 (environment)\n" );
++    }
++    return on;
++}
++
++/* the monitor that counts for the lookups of this thread until it is set back; returns the one before */
++HMONITOR set_kept_monitor( HMONITOR monitor )
++{
++    HMONITOR prev = kept_monitor;
++    kept_monitor = monitor;
++    return prev;
++}
++
++static struct monitor *get_monitor_from_rect_first( RECT rect, UINT flags, UINT dpi, MONITOR_DPI_TYPE type )
+ {
+     struct monitor *monitor, *primary = NULL, *nearest = NULL, *found = NULL;
+     UINT max_area = 0, min_distance = -1;
+@@ -3160,6 +3191,27 @@
+ }
+ 
+ /* display_lock must be held */
++static struct monitor *get_monitor_from_rect( RECT rect, UINT flags, UINT dpi, MONITOR_DPI_TYPE type )
++{
++    struct monitor *monitor, *first = get_monitor_from_rect_first( rect, flags, dpi, type );
++    RECT first_rect, monitor_rect, raw;
++
++    if (!first || !dpi || type != MDT_DEFAULT) return first;
++    first_rect = monitor_get_rect( first, dpi, type );
++    LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
++    {
++        if (monitor == first || !is_monitor_active( monitor ) || monitor->is_clone) continue;
++        monitor_rect = monitor_get_rect( monitor, dpi, type );
++        if (!intersect_rect( &monitor_rect, &monitor_rect, &first_rect )) continue;
++        rect_on_two = TRUE;
++        if (!kept_monitor || monitor->handle != kept_monitor) continue;
++        raw = map_monitor_rect( monitor, rect, dpi, MDT_DEFAULT, 0, MDT_RAW_DPI );
++        if (get_monitor_from_rect_first( raw, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI ) == monitor) return monitor;
++    }
++    return first;
++}
++
++/* display_lock must be held */
+ static struct monitor *get_monitor_from_handle( HMONITOR handle )
+ {
+     struct monitor *monitor;
+@@ -3407,6 +3459,30 @@
+     return root ? root : hwnd;
+ }
+ 
++/* NEUTRON window-monitor: the dpi of the monitor of a top-level window with this rect. kept: the monitor it is known to be
++ * on, 0 for a window of another process, whose real place the server has */
++static UINT window_monitor_dpi( HWND hwnd, RECT rect, UINT dpi, HMONITOR kept, UINT *raw_dpi )
++{
++    UINT ret, raw = 0;
++    HMONITOR prev;
++
++    rect_on_two = FALSE;
++    ret = monitor_dpi_from_rect( rect, dpi, raw_dpi );
++    if (!rect_on_two || !dpi || !neutron_window_monitor()) return ret;
++    if (!kept)
++    {
++        if (is_current_process_window( hwnd ) || !get_window_rect( hwnd, &rect, 0 )) return ret;
++        kept = monitor_from_rect( &rect, MONITOR_DEFAULTTONEAREST, 0 );
++        if (!(ret = monitor_dpi_from_handle( kept, &raw ))) return monitor_dpi_from_rect( rect, 0, raw_dpi );
++        *raw_dpi = raw;
++        return ret;
++    }
++    prev = set_kept_monitor( kept );
++    ret = monitor_dpi_from_rect( rect, dpi, raw_dpi );
++    set_kept_monitor( prev );
++    return ret;
++}
++
+ static UINT get_win_monitor_dpi_recursive( HWND hwnd, UINT *raw_dpi )
+ {
+     UINT dpi = NTUSER_DPI_CONTEXT_GET_DPI( get_window_dpi_awareness_context( hwnd ) );
+@@ -3467,6 +3543,7 @@
+ UINT get_win_monitor_dpi( HWND hwnd, UINT *raw_dpi )
+ {
+     RECT rect = {0};
++    HMONITOR kept;
+     HWND parent;
+     UINT dpi;
+     WND *win;
+@@ -3487,7 +3564,7 @@
+             if (neutron_child_dpi_root()) hwnd = other_process_root( hwnd );
+             dpi = NTUSER_DPI_CONTEXT_GET_DPI( get_window_dpi_awareness_context( hwnd ) );
+             if (!get_window_rect( hwnd, &rect, dpi )) return 0;
+-            return monitor_dpi_from_rect( rect, dpi, raw_dpi );
++            return window_monitor_dpi( hwnd, rect, dpi, 0, raw_dpi );
+         }
+         /* avoid recursive calls from get_window_rects for the process windows */
+         if ((parent = win->parent) && parent != get_desktop_window())
+@@ -3497,10 +3574,11 @@
+             continue;
+         }
+         rect = pm_move_dpi_rect( hwnd, is_iconic( hwnd ) ? win->normal_rect : win->rects.window ); /* NEUTRON pm-move-dpi */
++        kept = win->real_monitor;   /* NEUTRON window-monitor */
+         release_win_ptr( win );
+         /* NEUTRON: DELIBERATELY does NOT consult win->monitor_override (see get_win_monitor_dpi_recursive). */
+         dpi = NTUSER_DPI_CONTEXT_GET_DPI( get_window_dpi_awareness_context( hwnd ) );
+-        return monitor_dpi_from_rect( rect, dpi, raw_dpi );
++        return kept ? window_monitor_dpi( hwnd, rect, dpi, kept, raw_dpi ) : monitor_dpi_from_rect( rect, dpi, raw_dpi );
+     }
+ }
+ 
+@@ -5461,6 +5539,11 @@
+     return ret;
+ }
+ 
++HMONITOR window_rect_monitor( const RECT *rect, UINT dpi )   /* NEUTRON window-monitor */
++{
++    return monitor_from_rect( rect, MONITOR_DEFAULTTONEAREST, dpi );
++}
++
+ MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi )
+ {
+     MONITORINFO info = {.cbSize = sizeof(info)};
+@@ -5491,6 +5574,33 @@
+ }
+ 
+ /* see MonitorFromWindow */
++/* NEUTRON window-monitor: the monitor of a window whose coordinates name two */
++static BOOL window_on_two_monitors( HWND hwnd, UINT flags, HMONITOR *monitor )
++{
++    UINT dpi = NTUSER_DPI_CONTEXT_GET_DPI( get_window_dpi_awareness_context( hwnd ) );
++    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
++    HMONITOR kept = 0, prev;
++    BOOL own = FALSE;
++    RECT rect;
++    WND *win;
++
++    if (!dpi || !get_window_rect( hwnd, &rect, dpi )) return FALSE;
++    if ((win = get_win_ptr( root ? root : hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++    {
++        own = TRUE;
++        kept = win->real_monitor;
++        release_win_ptr( win );
++    }
++    rect_on_two = FALSE;
++    prev = set_kept_monitor( kept );
++    *monitor = monitor_from_rect( &rect, flags, dpi );
++    set_kept_monitor( prev );
++    if (!rect_on_two) return FALSE;
++    /* another process's: the server has its pixels, which name one monitor only */
++    if (!own && get_window_rect( hwnd, &rect, 0 )) *monitor = monitor_from_rect( &rect, flags, 0 );
++    return TRUE;
++}
++
+ HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi )
+ {
+     RECT rect;
+@@ -5513,6 +5623,8 @@
+     if (is_iconic( hwnd ) && get_window_placement( hwnd, &wp ))
+         return monitor_from_rect( &wp.rcNormalPosition, flags, dpi );
+ 
++    if (neutron_window_monitor() && window_on_two_monitors( hwnd, flags, &override )) return override;
++
+     if (get_window_rect( hwnd, &rect, dpi ))
+         return monitor_from_rect( &rect, flags, dpi );
+ 
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -3093,9 +3093,32 @@
+     return on;
+ }
+ 
++/* NEUTRON window-monitor (see get_monitor_from_rect): the monitor that counts for a window whose rect lies on two. The one
++ * the driver's pixels are on when it is the driver that places it; the one it is on; one that is not shown yet comes up where
++ * its owner is. 0: none known. */
++static __thread HWND raw_move_hwnd;
++static __thread HMONITOR raw_move_monitor;
++
++static HMONITOR window_kept_monitor( HWND hwnd )
++{
++    HMONITOR monitor;
++    HWND owner;
++    WND *win;
++
++    if (!neutron_window_monitor() || NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( get_window_dpi_awareness_context( hwnd ) )) return 0;
++    if (raw_move_hwnd == hwnd) return raw_move_monitor;
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return 0;
++    monitor = win->real_monitor;
++    owner = (win->dwStyle & WS_VISIBLE) ? 0 : win->owner;
++    release_win_ptr( win );
++    if (owner) monitor = monitor_from_window( owner, MONITOR_DEFAULTTONEAREST, get_thread_dpi() );
++    return monitor;
++}
++
+ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOOL create_layered,
+                                                   struct window_rects *rects, RECT *surface_rect )
+ {
++    HMONITOR kept;   /* NEUTRON window-monitor */
+     BOOL shaped, needs_surface, create_opaque, is_layered, is_child;
+     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+     struct window_surface *new_surface;
+@@ -3111,7 +3134,10 @@
+     if (is_child) get_win_monitor_dpi( parent, &raw_dpi );
+     else
+     {
+-        UINT new_dpi = monitor_dpi_from_rect( rects->window, get_thread_dpi(), &raw_dpi );
++        UINT new_dpi;
++        kept = set_kept_monitor( window_kept_monitor( hwnd ) );
++        new_dpi = monitor_dpi_from_rect( rects->window, get_thread_dpi(), &raw_dpi );
++        set_kept_monitor( kept );
+         /* NEUTRON surface-target-dpi: a per-monitor-aware top-level draws at the dpi of the monitor it is moving
+          * to, so size its surface for that, not for the monitor of its old rect (see create_window_surface).
+          * Kill switch NEUTRON_SURFACE_TARGET_DPI=0. */
+@@ -3125,7 +3151,12 @@
+ 
+     if (!get_present_rect( hwnd, &rects->visible, get_thread_dpi() )) rects->visible = rects->window;
+     if (is_child) monitor_rects = map_dpi_window_rects( *rects, get_thread_dpi(), raw_dpi );
+-    else monitor_rects = map_window_rects_virt_to_raw( *rects, get_thread_dpi() );
++    else
++    {
++        kept = set_kept_monitor( window_kept_monitor( hwnd ) );
++        monitor_rects = map_window_rects_virt_to_raw( *rects, get_thread_dpi() );
++        set_kept_monitor( kept );
++    }
+ 
+     if (!user_driver->pWindowPosChanging( hwnd, swp_flags, shaped, &monitor_rects )) needs_surface = FALSE;
+     else if (is_child)
+@@ -3826,6 +3857,7 @@
+     UINT raw_dpi, monitor_dpi, dpi = get_thread_dpi();
+     UINT old_raw_dpi = 0; /* NEUTRON: window's monitor raw dpi before the move (for WM_DPICHANGED) */
+     HMONITOR monitor_override;  /* NEUTRON: driver-authoritative monitor, or 0 */
++    HMONITOR kept_new = 0, kept_old = 0, kept;  /* NEUTRON window-monitor */
+     BOOL ret, is_layered, is_child, need_icons = FALSE, update_region = FALSE, keep_bits = FALSE, keep_image = FALSE;
+     BOOL layered_now = FALSE, same_surface_grow = FALSE, same_surface_shift = FALSE;  /* NEUTRON keep-in-place / exposed-black */
+     BOOL in_place = FALSE;  /* NEUTRON keep-in-place-drag: this resize keeps the old image at its old screen place */
+@@ -3848,7 +3880,14 @@
+     monitor_override = 0;
+     if (is_child) monitor_dpi = get_win_monitor_dpi( toplevel, &raw_dpi );
+     else if (monitor_override) monitor_dpi = monitor_dpi_from_handle( monitor_override, &raw_dpi );
+-    else monitor_dpi = monitor_dpi_from_rect( new_rects->window, dpi, &raw_dpi );
++    else
++    {
++        kept_new = window_kept_monitor( hwnd );
++        kept = set_kept_monitor( kept_new );
++        monitor_dpi = monitor_dpi_from_rect( new_rects->window, dpi, &raw_dpi );
++        kept_new = kept_new || neutron_window_monitor() ? window_rect_monitor( &new_rects->window, dpi ) : 0;
++        set_kept_monitor( kept );
++    }
+ 
+     get_window_rects( hwnd, COORDS_PARENT, &old_rects, dpi );
+     /* NEUTRON: capture the monitor raw dpi at the OLD position so we can fire WM_DPICHANGED if the
+@@ -3856,7 +3895,19 @@
+      * With an override old==new so the position-based sender stays inert (the override setter fires it). */
+     if (is_child) { /* no toplevel dpi tracking */ }
+     else if (monitor_override) monitor_dpi_from_handle( monitor_override, &old_raw_dpi );
+-    else monitor_dpi_from_rect( old_rects.window, dpi, &old_raw_dpi );
++    else
++    {
++        WND *kept_win = get_win_ptr( hwnd );
++
++        if (kept_win && kept_win != WND_DESKTOP && kept_win != WND_OTHER_PROCESS)
++        {
++            kept_old = kept_win->real_monitor;
++            release_win_ptr( kept_win );
++        }
++        kept = set_kept_monitor( kept_old );
++        monitor_dpi_from_rect( old_rects.window, dpi, &old_raw_dpi );
++        set_kept_monitor( kept );
++    }
+     neutron_geom_log( "APPLY-old", hwnd, &old_rects.window, &old_rects.client );   /* NEUTRON avenue-3: resize issued */
+     neutron_geom_log( "APPLY-new", hwnd, &new_rects->window, &new_rects->client ); /* to canvas-chain window */
+     neutron_mask_trace( hwnd, swp_flags, &old_rects.window, &new_rects->window );  /* NEUTRON mask-storm delta */
+@@ -4025,6 +4076,11 @@
+         }
+ 
+         if (win->dwStyle & WS_THICKFRAME) swp_flags |= WINE_SWP_RESIZABLE;
++        /* a window that is only told of new monitors has not moved: its place for them is still to come */
++        if (!is_child && (!win->real_monitor || !kept_new || !(win->dwStyle & WS_VISIBLE) || (swp_flags & SWP_SHOWWINDOW) ||
++                          (swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)))
++            win->real_monitor = kept_new;
++        kept = set_kept_monitor( kept_new );
+         if (is_child) monitor_rects = map_dpi_window_rects( *new_rects, dpi, raw_dpi );
+         else if (!IsRectEmpty( &win->present_rect ))
+         {
+@@ -4041,6 +4097,7 @@
+             if (is_fullscreen( &monitor_info, &new_rects->window )) swp_flags &= ~WINE_SWP_RESIZABLE;
+             monitor_rects = map_window_rects_virt_to_raw( *new_rects, dpi );
+         }
++        set_kept_monitor( kept );
+     }
+ 
+     release_win_ptr( win );
+@@ -8891,7 +8948,17 @@
+         return TRUE;
+     }
+ 
+-    ret = NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags );
++    {
++        /* NEUTRON window-monitor: these pixels say which monitor it goes to */
++        HWND prev_hwnd = raw_move_hwnd;
++        HMONITOR prev_monitor = raw_move_monitor;
++
++        raw_move_monitor = flags & SWP_NOMOVE ? 0 : window_rect_monitor( &raw, 0 );
++        raw_move_hwnd = raw_move_monitor ? hwnd : 0;
++        ret = NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags );
++        raw_move_hwnd = prev_hwnd;
++        raw_move_monitor = prev_monitor;
++    }
+     if (prev_context) set_thread_dpi_awareness_context( prev_context );
+     if (ret && !(flags & SWP_NOMOVE)) neutron_move_normal_rect( hwnd, raw );
+     return ret;
+@@ -8904,7 +8971,12 @@
+ 
+     if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
+     if (dpi != -1) *rect = map_dpi_rect( win->present_rect, dpi_from, dpi );
+-    else *rect = map_rect_virt_to_raw( win->present_rect, dpi_from );
++    else
++    {
++        HMONITOR kept = set_kept_monitor( win->real_monitor );   /* NEUTRON window-monitor */
++        *rect = map_rect_virt_to_raw( win->present_rect, dpi_from );
++        set_kept_monitor( kept );
++    }
+     release_win_ptr( win );
+ 
+     return !IsRectEmpty( rect );
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -67,6 +67,7 @@
+                                           * On Wayland the win32 position is fictional; the graphics driver
+                                           * knows the surface's real output and stamps it here so the window's
+                                           * monitor/DPI and maximize target follow the surface, not the position. */
++    HMONITOR           real_monitor;  /* NEUTRON window-monitor: the monitor it is on, see window_kept_monitor */
+     POINT              min_pos;       /* Position for minimized window */
+     POINT              max_pos;       /* Position for maximized window */
+     WCHAR             *text;          /* Window text */
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -257,6 +257,9 @@
+ extern MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi );
+ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
+ extern UINT monitor_dpi_from_rect( RECT rect, UINT dpi, UINT *raw_dpi );
++extern BOOL neutron_window_monitor(void);
++extern HMONITOR set_kept_monitor( HMONITOR monitor );
++extern HMONITOR window_rect_monitor( const RECT *rect, UINT dpi );
+ extern BOOL update_display_cache( BOOL force );
+ extern void reset_monitor_update_serial(void);
+ extern void user_lock(void);
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -9158,6 +9158,38 @@
+ }
+ 
+ /* does the window count as its monitor's at this place in its coordinates? */
++/* NEUTRON window-monitor: a place that lies on two monitors in the program's coordinates is this one's for a window that is on
++ * it, when its pixels, taken from it, are on it: win32u keeps the window's monitor then (get_monitor_from_rect there, the same
++ * test). So the exact place can nearly always be used, also when the monitor lies wholly inside the other one. The window's
++ * context. */
++static BOOL neutron_scale_held(HMONITOR monitor, const RECT *rect)
++{
++    MONITORINFO mi = {.cbSize = sizeof(mi)}, first = {.cbSize = sizeof(first)};
++    HMONITOR other = NtUserMonitorFromRect(rect, MONITOR_DEFAULTTONULL);
++    RECT virt, raw;
++    double unit;
++    UINT context;
++    BOOL ret;
++
++    if (!neutron_scale_fit_on() || !monitor || !other) return FALSE;
++    if (other == monitor) return TRUE;
++    if (!NtUserGetMonitorInfo(monitor, &mi) || !NtUserGetMonitorInfo(other, &first) ||
++        !intersect_rect(&raw, &mi.rcMonitor, &first.rcMonitor)) return FALSE;
++    virt = mi.rcMonitor;
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    if ((ret = NtUserGetMonitorInfo(monitor, &mi)))
++    {
++        unit = (double)(mi.rcMonitor.right - mi.rcMonitor.left) / (virt.right - virt.left);
++        raw.left = mi.rcMonitor.left + (int)floor((rect->left - virt.left) * unit + 0.5);
++        raw.top = mi.rcMonitor.top + (int)floor((rect->top - virt.top) * unit + 0.5);
++        raw.right = raw.left + (int)floor((rect->right - rect->left) * unit + 0.5);
++        raw.bottom = raw.top + (int)floor((rect->bottom - rect->top) * unit + 0.5);
++        ret = NtUserMonitorFromRect(&raw, MONITOR_DEFAULTTONEAREST) == monitor;
++    }
++    NtUserSetThreadDpiAwarenessContext(context);
++    return ret;
++}
++
+ static BOOL neutron_scale_counts(const struct neutron_live_scale *entry, const RECT *rect)
+ {
+     UINT context = NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(entry->hwnd));
+@@ -9168,6 +9200,11 @@
+     NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+     ret = monitor && NtUserGetMonitorInfo(monitor, &mi) && mi.rcMonitor.left == entry->to_corner.x &&
+           mi.rcMonitor.top == entry->to_corner.y;
++    if (!ret && entry->monitor == entry->to_monitor)   /* NEUTRON window-monitor */
++    {
++        NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(entry->hwnd));
++        ret = neutron_scale_held(entry->to_monitor, rect);
++    }
+     NtUserSetThreadDpiAwarenessContext(context);
+     return ret;
+ }
+@@ -9542,6 +9579,19 @@
+         monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+         NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
+         ok = monitor && NtUserGetDpiForMonitor(monitor, 0, &x, &y) && x == dpi;
++        if (!ok && neutron_scale_fit_on())   /* NEUTRON window-monitor */
++        {
++            struct neutron_output_pos pos[8];
++            int i, n = neutron_output_positions(pos, ARRAY_SIZE(pos));
++
++            for (i = 0; i < n && !ok; i++)
++            {
++                NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++                if (!pos[i].monitor || !NtUserGetDpiForMonitor(pos[i].monitor, 0, &x, &y) || x != dpi) continue;
++                NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(hwnd));
++                ok = neutron_scale_held(pos[i].monitor, &rect);
++            }
++        }
+         NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(hwnd));
+         if ((data = wayland_win_data_get(hwnd)))
+         {
