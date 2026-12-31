@@ -1,0 +1,207 @@
+win32u + winewayland: a maximized window's frame outside the work area is the one of the window's own dpi (max-frame-dpi)
+
+get_min_max_info() measured it at the system dpi. A per-monitor v2 program on a 100 % monitor beside a 175 % main one got 12 pixels
+per side, but takes 8 off itself (GetSystemMetricsForDpi of its own dpi): 4 pixels of its contents were cut on each edge. The other
+way round (100 % main monitor, larger scale beside it) the frame was too small. Now the window's non-client dpi
+(nc_dpi_for_window), the system dpi for every other program, as before. A frame winewayland carries to a monitor of another dpi
+becomes the frame of that dpi. Kill switch NEUTRON_MAX_FRAME_DPI=0.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3612,6 +3612,24 @@
+     return prev;
+ }
+ 
++/* NEUTRON max-frame-dpi: the dpi of the frame a maximized window has outside the work area. It is the frame the program
++ * itself works with (WM_NCCALCSIZE, GetSystemMetricsForDpi, AdjustWindowRectExForDpi): a per-monitor v2 window's own dpi, the
++ * system dpi for every other one. Kill switch NEUTRON_MAX_FRAME_DPI=0 (always the system dpi, as before). */
++UINT get_max_frame_dpi( HWND hwnd )
++{
++    static int on = -1;
++    UINT dpi;
++
++    if (on < 0)
++    {
++        const char *e = getenv( "NEUTRON_MAX_FRAME_DPI" );
++        on = !(e && e[0] == '0');
++        if (!on) ERR( "neutron-gateresolved: NEUTRON_MAX_FRAME_DPI = 0 (environment)\n" );
++    }
++    if (on && (dpi = nc_dpi_for_window( hwnd ))) return dpi;
++    return get_system_dpi();
++}
++
+ void nc_dpi_scope_leave( UINT prev )
+ {
+     nc_scope_dpi = prev;
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -212,6 +212,7 @@
+ extern int get_system_metrics_for_dpi( int index, unsigned int dpi );
+ extern UINT nc_dpi_scope_enter( HWND hwnd );
+ extern void nc_dpi_scope_leave( UINT prev );
++extern UINT get_max_frame_dpi( HWND hwnd );  /* NEUTRON max-frame-dpi */
+ extern UINT nc_scope_get_dpi(void);
+ extern int nc_metric( int index );
+ struct tagNONCLIENTMETRICSW;
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -6858,7 +6858,8 @@
+         adjusted_style = style;
+ 
+     get_client_rect( NtUserGetAncestor( hwnd, GA_PARENT ), &rc, get_thread_dpi() );
+-    adjust_window_rect( &rc, adjusted_style, (style & WS_POPUP) && get_menu( hwnd ), exstyle, get_system_dpi() );
++    adjust_window_rect( &rc, adjusted_style, (style & WS_POPUP) && get_menu( hwnd ), exstyle,
++                        get_max_frame_dpi( hwnd ) );  /* NEUTRON max-frame-dpi */
+ 
+     xinc = -rc.left;
+     yinc = -rc.top;
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -587,6 +587,7 @@
+      * size (raw px, window coords) of the last maximized configure */
+     RECT neutron_mf_mon, neutron_mf_work, neutron_mf_over;
+     BOOL neutron_mf_valid;
++    UINT neutron_mf_dpi;   /* NEUTRON max-frame-dpi: the monitor's dpi at that time */
+     int neutron_mf_cfg_w, neutron_mf_cfg_h;
+     /* NEUTRON frame-fit (window.c): the window geometry size last checked against the work area (0: none yet in this
+      * xdg_toplevel), whether that check found the frame inside, and whether this xdg_toplevel was checked at all */
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -3830,6 +3830,48 @@
+     return TRUE;
+ }
+ 
++/* NEUTRON max-frame-dpi (see get_max_frame_dpi in win32u): the frame win32u's maximize puts outside the work area depends on
++ * the monitor's dpi, so a frame measured at one dpi is not the frame at another one. MEASURED (175 % and 100 %, the same
++ * window): 12 px and 8 px; carried over as it was, or multiplied by the scales, it was up to 9 px off. A frame that is
++ * win32u's becomes win32u's frame at the new dpi; a program's own one is left to the caller. */
++static UINT neutron_rect_dpi(const RECT *rect)
++{
++    UINT x = 0, y = 0, context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    HMONITOR mon = NtUserMonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
++
++    if (!mon || !NtUserGetDpiForMonitor(mon, 0, &x, &y)) x = 0;
++    NtUserSetThreadDpiAwarenessContext(context);
++    return x;
++}
++
++static INT neutron_max_frame(HWND hwnd, UINT dpi)
++{
++    DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
++    UINT context = NtUserGetWindowDpiAwarenessContext(hwnd);
++    RECT rect = {0};
++
++    if (NTUSER_DPI_CONTEXT_GET_VERSION(context) < 2) dpi = NtUserGetSystemDpiForProcess(NULL);
++    if ((style & WS_CAPTION) == WS_CAPTION) style &= ~WS_BORDER;   /* as get_min_max_info */
++    NtUserAdjustWindowRect(&rect, style, FALSE, NtUserGetWindowLongW(hwnd, GWL_EXSTYLE), dpi);
++    return -rect.left;
++}
++
++/* over: frame per side (l, t, r, b) at dpi from; FALSE: not known here, nothing changed */
++static BOOL neutron_max_frame_convert(HWND hwnd, RECT *over, UINT from, UINT to)
++{
++    static int on = -1;
++    INT old, new;
++
++    if (on < 0) on = neutron_gate("NEUTRON_MAX_FRAME_DPI", TRUE);
++    if (!on || !from || !to || from == to ||
++        !NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE(NtUserGetWindowDpiAwarenessContext(hwnd))) return FALSE;
++    old = neutron_max_frame(hwnd, from);
++    new = neutron_max_frame(hwnd, to);
++    if (over->left != old || over->top != old || over->right != old || over->bottom != old) return FALSE;
++    SetRect(over, new, new, new, new);
++    return TRUE;
++}
++
+ /* after a maximized configure was applied (or a maxfollow move): record the work area the window is a maximized
+  * rect of, if the published work area has the configure's size (else it is stale: keep the old record) */
+ static void neutron_maxfollow_record(HWND hwnd)
+@@ -3837,11 +3879,13 @@
+     struct wayland_win_data *data;
+     RECT win, mon, work;
+     INT l, t, r, b;
++    UINT dpi;
+ 
+     if (!neutron_maxfollow_on() || !(data = wayland_win_data_get(hwnd))) return;
+     win = data->rects.window;
+     wayland_win_data_release(data);
+     if (!neutron_maxfollow_monitor(&win, &mon, &work)) return;
++    dpi = neutron_rect_dpi(&win);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     if (data->wayland_surface && neutron_maxfollow_size_is(&work, data->wayland_surface->neutron_mf_cfg_w,
+                                                            data->wayland_surface->neutron_mf_cfg_h))
+@@ -3863,6 +3907,7 @@
+         surface->neutron_mf_mon = mon;
+         surface->neutron_mf_work = work;
+         SetRect(&surface->neutron_mf_over, l, t, r, b);
++        surface->neutron_mf_dpi = dpi;
+         surface->neutron_ls_wait = FALSE;
+     }
+     wayland_win_data_release(data);
+@@ -3875,6 +3920,7 @@
+     struct wayland_win_data *data;
+     RECT mon, work, mon0 = {0}, work0 = {0}, over = {0};
+     BOOL valid = FALSE, wait = FALSE;
++    UINT dpi0 = 0;
+ 
+     if (!neutron_maxfollow_on() || !neutron_maxfollow_monitor(win, &mon, &work)) return FALSE;
+     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+@@ -3892,6 +3938,7 @@
+         mon0 = surface->neutron_mf_mon;
+         work0 = surface->neutron_mf_work;
+         over = surface->neutron_mf_over;
++        dpi0 = surface->neutron_mf_dpi;
+         wait = surface->neutron_ls_wait;
+     }
+     wayland_win_data_release(data);
+@@ -3904,6 +3951,7 @@
+                 wine_dbgstr_rect(&work0), wine_dbgstr_rect(&work), cfg_w, cfg_h);
+         return FALSE;
+     }
++    neutron_max_frame_convert(hwnd, &over, dpi0, neutron_rect_dpi(win));   /* NEUTRON max-frame-dpi */
+     SetRect(out, work.left - over.left, work.top - over.top, work.right + over.right, work.bottom + over.bottom);
+     ERR("neutron-maxfollow: hwnd=%p (%s) work area %s -> %s, window %s -> %s\n", hwnd, why, wine_dbgstr_rect(&work0),
+         wine_dbgstr_rect(&work), wine_dbgstr_rect(win), wine_dbgstr_rect(out));
+@@ -5909,7 +5957,17 @@
+         if (neutron_follow_scale() && out_scale > 0.0 && cur_scale > 0.0 && fabs(out_scale - cur_scale) > 0.001)
+         {
+             double r = out_scale / cur_scale;
+-            if (keep)
++            RECT over;
++
++            SetRect(&over, left, top, right, bottom);
++            if (keep && neutron_max_frame_convert(hwnd, &over, (UINT)(cur_scale * 96 + 0.5), (UINT)(out_scale * 96 + 0.5)))
++            {
++                left = over.left;   /* NEUTRON max-frame-dpi */
++                top = over.top;
++                right = over.right;
++                bottom = over.bottom;
++            }
++            else if (keep)
+             {
+                 left = (INT)floor(left * r + 0.5);
+                 top = (INT)floor(top * r + 0.5);
+@@ -9277,6 +9335,7 @@
+     RECT win, mon, work, over, placed;
+     BOOL ok = FALSE;
+     INT w = 0, h = 0;
++    UINT over_dpi = 0;
+ 
+     if (!neutron_maxfollow_on() || !(data = wayland_win_data_get(hwnd))) return;
+     win = data->rects.window;
+@@ -9291,6 +9350,7 @@
+             surface->neutron_mf_cfg_w = w = (cfg->width * (int)dpi + 48) / 96;
+             surface->neutron_mf_cfg_h = h = (cfg->height * (int)dpi + 48) / 96;
+             over = surface->neutron_mf_over;
++            over_dpi = surface->neutron_mf_dpi;
+             /* a window put beside the work area has no usable record: the frame that survived on the left, else none */
+             if (!surface->neutron_mf_valid)
+             {
+@@ -9313,6 +9373,7 @@
+         }
+         return;
+     }
++    neutron_max_frame_convert(hwnd, &over, over_dpi, dpi);   /* NEUTRON max-frame-dpi */
+     SetRect(&placed, work.left - over.left, work.top - over.top, work.right + over.right, work.bottom + over.bottom);
+     if (EqualRect(&placed, &win))
+     {
