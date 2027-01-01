@@ -10,7 +10,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __i386__
+#define BAIT ((char *)0xa0000000)  /* above the 2 GB that Wine reserves for the program */
+#else
 #define BAIT ((char *)0x100000000000)
+#endif
 #define SIZE 0x138c0
 
 #ifdef USE_LLVM
