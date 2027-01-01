@@ -1,0 +1,916 @@
+d2d1: a window target may be larger than one Direct3D texture (d93, d2d-tall)
+
+After Effects puts the whole result list of a search in "Effects & Presets" into one window when the panel is in a
+stacked group (the Default workspace), 17 pixels a row. Above 16384 pixels Direct3D has no such texture: Resize() of the
+window target failed, After Effects went on, every EndDraw() returned D2DERR_WRONG_STATE, and a message box came up for
+each repaint. A target that may be a software one (the type DEFAULT or SOFTWARE) has no such limit in Direct2D.
+Such a target is now made of several textures, and a draw is repeated for each one it touches: the constants carry the
+texture's place, every texture has its own stencil buffer, and the present reads only what the window shows.
+Targets up to 16384 pixels keep their single texture and their path.
+Also: a window target created at such a size gave its only reference back while it was set up, a page fault (in After
+Effects: a blank panel); one that cannot be made now fails with an error.
+Not covered: targets with a swapchain (no RETAIN_CONTENTS or not a child window), GetDC() and bitmap copies on a tiled
+target, GetMaximumBitmapSize() (still 16384). Kill switch: NEUTRON_D2D_TILED=0.
+
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -45,6 +45,20 @@
+     return S_OK;
+ }
+ 
++static void d2d_bitmap_release_tiles(struct d2d_bitmap_tile *tiles, unsigned int count)
++{
++    unsigned int i;
++
++    for (i = 0; i < count; ++i)
++    {
++        if (tiles[i].rtv)
++            ID3D11RenderTargetView_Release(tiles[i].rtv);
++        if (tiles[i].resource)
++            ID3D11Resource_Release(tiles[i].resource);
++    }
++    free(tiles);
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_bitmap_QueryInterface(ID2D1Bitmap1 *iface, REFIID iid, void **out)
+ {
+     NEUTRON_API_TIME();
+@@ -94,6 +108,7 @@
+             ID3D11RenderTargetView_Release(bitmap->rtv);
+         if (bitmap->surface)
+             IDXGISurface_Release(bitmap->surface);
++        d2d_bitmap_release_tiles(bitmap->tiles, bitmap->tile_count);
+         ID3D11Resource_Release(bitmap->resource);
+         ID2D1Factory_Release(bitmap->factory);
+         free(bitmap);
+@@ -170,6 +185,12 @@
+     TRACE("iface %p, dst_point %s, bitmap %p, src_rect %s.\n", iface,
+             debug_d2d_point_2u(dst_point), bitmap, debug_d2d_rect_u(src_rect));
+ 
++    if (src_bitmap->tile_count || dst_bitmap->tile_count)
++    {
++        FIXME("Not implemented for a tiled bitmap.\n");
++        return E_NOTIMPL;
++    }
++
+     if (src_rect)
+     {
+         box.left = src_rect->left;
+@@ -239,6 +260,12 @@
+     TRACE("iface %p, dst_rect %s, src_data %p, pitch %u.\n", iface, debug_d2d_rect_u(dst_rect),
+             src_data, pitch);
+ 
++    if (bitmap->tile_count)
++    {
++        FIXME("Not implemented for a tiled bitmap.\n");
++        return E_NOTIMPL;
++    }
++
+     if (dst_rect)
+     {
+         box.left = dst_rect->left;
+@@ -540,6 +567,96 @@
+     return *bitmap ? S_OK : E_OUTOFMEMORY;
+ }
+ 
++/* NEUTRON D2D TILED TARGET
++ *
++ * A software render target draws into system memory on Windows and has no Direct3D texture limit
++ * (GetMaximumBitmapSize is documented as 16 M pixels there). Here every target is a Direct3D texture,
++ * which ends at 16384 pixels. A target larger than that, if it does not have to be a hardware one,
++ * is made of several textures; d2d_device_context_draw() repeats a draw for each one it touches.
++ * Such a bitmap can only be drawn to. */
++HRESULT d2d_bitmap_create_tiled(struct d2d_device_context *context, D2D1_SIZE_U size,
++        const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap)
++{
++    static const unsigned int max_size = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
++    D2D1_BITMAP_PROPERTIES1 bitmap_desc = *desc;
++    unsigned int columns, rows, count, x, y;
++    D3D11_TEXTURE2D_DESC texture_desc;
++    struct d2d_bitmap_tile *tiles;
++    HRESULT hr;
++
++    if (!format_supported(&desc->pixelFormat))
++        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
++    if (!size.width || !size.height || !(desc->bitmapOptions & D2D1_BITMAP_OPTIONS_TARGET)
++            || !(desc->bitmapOptions & D2D1_BITMAP_OPTIONS_CANNOT_DRAW))
++        return E_INVALIDARG;
++    /* A window cannot be larger than 32767 x 32767; 2 GiB (at 32 bits per pixel) is plenty. */
++    if ((UINT64)size.width * size.height > 1u << 29)
++        return E_OUTOFMEMORY;
++
++    if (desc->dpiX == 0.0f && desc->dpiY == 0.0f)
++    {
++        bitmap_desc.dpiX = context->desc.dpiX;
++        bitmap_desc.dpiY = context->desc.dpiY;
++    }
++
++    columns = (size.width - 1) / max_size + 1;
++    rows = (size.height - 1) / max_size + 1;
++    count = columns * rows;
++    if (!(tiles = calloc(count, sizeof(*tiles))))
++        return E_OUTOFMEMORY;
++
++    memset(&texture_desc, 0, sizeof(texture_desc));
++    texture_desc.MipLevels = 1;
++    texture_desc.ArraySize = 1;
++    texture_desc.Format = desc->pixelFormat.format;
++    texture_desc.SampleDesc.Count = 1;
++    texture_desc.Usage = D3D11_USAGE_DEFAULT;
++    texture_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
++
++    for (y = 0; y < rows; ++y)
++    {
++        for (x = 0; x < columns; ++x)
++        {
++            struct d2d_bitmap_tile *tile = &tiles[y * columns + x];
++
++            tile->rect.left = x * max_size;
++            tile->rect.top = y * max_size;
++            tile->rect.right = min(size.width, (x + 1) * max_size);
++            tile->rect.bottom = min(size.height, (y + 1) * max_size);
++            texture_desc.Width = tile->rect.right - tile->rect.left;
++            texture_desc.Height = tile->rect.bottom - tile->rect.top;
++
++            if (FAILED(hr = ID3D11Device1_CreateTexture2D(context->d3d_device, &texture_desc, NULL,
++                    (ID3D11Texture2D **)&tile->resource))
++                    || FAILED(hr = ID3D11Device1_CreateRenderTargetView(context->d3d_device,
++                    tile->resource, NULL, &tile->rtv)))
++            {
++                ERR("Failed to create a %ux%u tile, hr %#lx.\n", texture_desc.Width, texture_desc.Height, hr);
++                d2d_bitmap_release_tiles(tiles, count);
++                return hr;
++            }
++        }
++    }
++
++    if (!(*bitmap = calloc(1, sizeof(**bitmap))))
++    {
++        d2d_bitmap_release_tiles(tiles, count);
++        return E_OUTOFMEMORY;
++    }
++    bitmap_desc.bitmapOptions &= ~D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
++    d2d_bitmap_init(*bitmap, context, tiles[0].resource, size, &bitmap_desc);
++    if ((*bitmap)->surface)
++    {
++        IDXGISurface_Release((*bitmap)->surface);
++        (*bitmap)->surface = NULL;
++    }
++    (*bitmap)->tiles = tiles;
++    (*bitmap)->tile_count = count;
++    TRACE("Created bitmap %p, %ux%u, %u tiles.\n", *bitmap, size.width, size.height, count);
++
++    return S_OK;
++}
++
+ unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface)
+ {
+     D3D11_TEXTURE2D_DESC desc;
+@@ -586,6 +703,13 @@
+         ID3D11Device *device;
+         HRESULT hr = S_OK;
+ 
++        if (src_impl->tile_count)
++        {
++            FIXME("Not implemented for a tiled bitmap.\n");
++            hr = D2DERR_UNSUPPORTED_OPERATION;
++            goto failed;
++        }
++
+         if (src_impl->factory != context->factory)
+         {
+             hr = D2DERR_WRONG_FACTORY;
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -108,6 +108,10 @@
+ BOOL neutron_dc_readback_blit(ID2D1RenderTarget *rt, HDC hdc, const RECT *rect);
+ void neutron_dc_readback_release(ID2D1RenderTarget *rt);
+ 
++/* NEUTRON D2D TILED TARGET: a target larger than one Direct3D texture, see d2d_bitmap_create_tiled(). */
++HRESULT neutron_dc_create_tiled_bitmap(ID2D1RenderTarget *rt, D2D1_SIZE_U size,
++        const D2D1_BITMAP_PROPERTIES1 *desc, ID2D1Bitmap **bitmap);
++
+ /* NEUTRON D2D FLUSH-HOLD: TRUE while ID2D1DeviceContext::Flush is calling the present hook. Defined in
+  * device.c. */
+ BOOL neutron_dr_in_flush(ID2D1RenderTarget *rt);
+@@ -567,7 +571,9 @@
+ {
+     BOOL outline;
+     BOOL is_arc;
+-    BOOL pad[2];
++    /* NEUTRON D2D TILED TARGET: device pixel of the texture's top left corner (0, 0 without tiles).
++     * This slot was padding: the packing is unchanged. */
++    float tile_offset[2];
+     struct d2d_brush_cb colour_brush;
+     struct d2d_brush_cb opacity_brush;
+     /* NEUTRON PER-PRIMITIVE AA: appended so the packing above is untouched.
+@@ -755,6 +761,16 @@
+     ID3D11Texture2D *stencil_tex;
+     ID3D11DepthStencilView *stencil_dsv;
+     unsigned int stencil_w, stencil_h;
++    /* NEUTRON D2D TILED TARGET: one stencil buffer per tile, [0] is stencil_tex / stencil_dsv. */
++    struct d2d_stencil_tile
++    {
++        ID3D11Texture2D *texture;
++        ID3D11DepthStencilView *dsv;
++    } *stencil_tiles;
++    unsigned int stencil_tile_count;
++    /* The constants of the draw in flight; a tiled target needs them once more per tile. */
++    struct d2d_vs_cb vs_cb_data;
++    struct d2d_ps_cb ps_cb_data;
+     ID3D11DepthStencilState *stencil_state_incr;
+     ID3D11DepthStencilState *stencil_state_decr;
+     ID3D11DepthStencilState *stencil_state_test;
+@@ -927,7 +943,9 @@
+      * context renders into a GDI-compatible target bitmap (dxgi_surface) which is
+      * pre-copied from / blitted back to the window's paint DC per frame. */
+     int dc_direct;
+-    IDXGISurface1 *dxgi_surface;   /* GDI-compatible target bitmap surface */
++    IDXGISurface1 *dxgi_surface;   /* GDI-compatible target bitmap surface, NULL when tiled */
++    BOOL tiled;                    /* the target bitmap is made of tiles */
++    D2D1_RENDER_TARGET_TYPE requested_type;     /* as given by the application, desc.type is resolved */
+     ID3D10Device1 *d3d_device;     /* held ref (dc_direct only) */
+     RECT dst_rect;                 /* client rect the bitmap covers (0,0,w,h) */
+     HDC frame_hdc;                 /* window DC held across BeginDraw..present */
+@@ -1125,6 +1143,14 @@
+ 
+ HRESULT d2d_mesh_create(ID2D1Factory *factory, struct d2d_mesh **mesh);
+ 
++/* NEUTRON D2D TILED TARGET: a part of a bitmap that is larger than one Direct3D texture can be. */
++struct d2d_bitmap_tile
++{
++    ID3D11Resource *resource;
++    ID3D11RenderTargetView *rtv;
++    D3D11_RECT rect;            /* the device pixels this texture holds */
++};
++
+ struct d2d_bitmap
+ {
+     ID2D1Bitmap1 ID2D1Bitmap1_iface;
+@@ -1141,8 +1167,14 @@
+     float dpi_x;
+     float dpi_y;
+     D2D1_BITMAP_OPTIONS options;
++    /* NEUTRON D2D TILED TARGET: 0 for every ordinary bitmap. With tiles, resource and rtv above
++     * are those of tiles[0]. */
++    struct d2d_bitmap_tile *tiles;
++    unsigned int tile_count;
+ };
+ 
++HRESULT d2d_bitmap_create_tiled(struct d2d_device_context *context, D2D1_SIZE_U size,
++        const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
+ HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size, const void *src_data,
+         UINT32 pitch, const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
+ HRESULT d2d_bitmap_create_shared(struct d2d_device_context *context, REFIID iid, void *data,
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -902,6 +902,24 @@
+ }
+ 
+ 
++static void d2d_device_context_release_stencil(struct d2d_device_context *context)
++{
++    unsigned int i;
++
++    for (i = 0; i < context->stencil_tile_count; ++i)
++    {
++        if (context->stencil_tiles[i].dsv)
++            ID3D11DepthStencilView_Release(context->stencil_tiles[i].dsv);
++        if (context->stencil_tiles[i].texture)
++            ID3D11Texture2D_Release(context->stencil_tiles[i].texture);
++    }
++    free(context->stencil_tiles);
++    context->stencil_tiles = NULL;
++    context->stencil_tile_count = 0;
++    context->stencil_tex = NULL;
++    context->stencil_dsv = NULL;
++}
++
+ /* NEUTRON PATH-MASK STENCIL ------------------------------------------------------------------
+  * Create (or resize) the stencil buffer used to mask draws to a layer's geometric mask. Cleared
+  * to zero on creation; INCR/DECR keep it balanced from there, so it never needs clearing again
+@@ -912,50 +930,60 @@
+     D3D11_DEPTH_STENCIL_DESC ds_desc;
+     D3D11_TEXTURE2D_DESC tex_desc;
+     D3D11_BLEND_DESC blend_desc;
++    const struct d2d_bitmap *bitmap;
++    unsigned int i, count;
+     HRESULT hr;
+ 
+     if (context->stencil_tex && context->stencil_w == context->pixel_size.width
+             && context->stencil_h == context->pixel_size.height)
+         return TRUE;
+ 
+-    if (context->stencil_dsv)
+-    {
+-        ID3D11DepthStencilView_Release(context->stencil_dsv);
+-        context->stencil_dsv = NULL;
+-    }
+-    if (context->stencil_tex)
+-    {
+-        ID3D11Texture2D_Release(context->stencil_tex);
+-        context->stencil_tex = NULL;
+-    }
++    d2d_device_context_release_stencil(context);
+ 
+     if (!context->pixel_size.width || !context->pixel_size.height)
+         return FALSE;
+ 
++    /* NEUTRON D2D TILED TARGET: one buffer per tile, a single one of the target's size otherwise. */
++    bitmap = context->target.type == D2D_TARGET_BITMAP ? context->target.bitmap : NULL;
++    count = bitmap && bitmap->tile_count ? bitmap->tile_count : 1;
++    if (!(context->stencil_tiles = calloc(count, sizeof(*context->stencil_tiles))))
++        return FALSE;
++    context->stencil_tile_count = count;
++
+     memset(&tex_desc, 0, sizeof(tex_desc));
+-    tex_desc.Width = context->pixel_size.width;
+-    tex_desc.Height = context->pixel_size.height;
+     tex_desc.MipLevels = 1;
+     tex_desc.ArraySize = 1;
+     tex_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+     tex_desc.SampleDesc.Count = 1;
+     tex_desc.Usage = D3D11_USAGE_DEFAULT;
+     tex_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+-    if (FAILED(hr = ID3D11Device1_CreateTexture2D(context->d3d_device, &tex_desc, NULL,
+-            &context->stencil_tex)))
+-    {
+-        WARN("neutron-stencil: CreateTexture2D failed, hr %#lx -- masks fall back to bounds.\n", hr);
+-        context->stencil_tex = NULL;
+-        return FALSE;
+-    }
+-    if (FAILED(hr = ID3D11Device1_CreateDepthStencilView(context->d3d_device,
+-            (ID3D11Resource *)context->stencil_tex, NULL, &context->stencil_dsv)))
++    for (i = 0; i < count; ++i)
+     {
+-        WARN("neutron-stencil: CreateDepthStencilView failed, hr %#lx.\n", hr);
+-        ID3D11Texture2D_Release(context->stencil_tex);
+-        context->stencil_tex = NULL;
+-        return FALSE;
++        struct d2d_stencil_tile *tile = &context->stencil_tiles[i];
++
++        tex_desc.Width = context->pixel_size.width;
++        tex_desc.Height = context->pixel_size.height;
++        if (bitmap && bitmap->tile_count)
++        {
++            tex_desc.Width = bitmap->tiles[i].rect.right - bitmap->tiles[i].rect.left;
++            tex_desc.Height = bitmap->tiles[i].rect.bottom - bitmap->tiles[i].rect.top;
++        }
++        if (FAILED(hr = ID3D11Device1_CreateTexture2D(context->d3d_device, &tex_desc, NULL, &tile->texture)))
++        {
++            WARN("neutron-stencil: CreateTexture2D failed, hr %#lx -- masks fall back to bounds.\n", hr);
++            d2d_device_context_release_stencil(context);
++            return FALSE;
++        }
++        if (FAILED(hr = ID3D11Device1_CreateDepthStencilView(context->d3d_device,
++                (ID3D11Resource *)tile->texture, NULL, &tile->dsv)))
++        {
++            WARN("neutron-stencil: CreateDepthStencilView failed, hr %#lx.\n", hr);
++            d2d_device_context_release_stencil(context);
++            return FALSE;
++        }
+     }
++    context->stencil_tex = context->stencil_tiles[0].texture;
++    context->stencil_dsv = context->stencil_tiles[0].dsv;
+     context->stencil_w = context->pixel_size.width;
+     context->stencil_h = context->pixel_size.height;
+ 
+@@ -1008,8 +1036,9 @@
+     }
+ 
+     ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
+-    ID3D11DeviceContext1_ClearDepthStencilView(d3d_context, context->stencil_dsv,
+-            D3D11_CLEAR_STENCIL, 1.0f, 0);
++    for (i = 0; i < context->stencil_tile_count; ++i)
++        ID3D11DeviceContext1_ClearDepthStencilView(d3d_context, context->stencil_tiles[i].dsv,
++                D3D11_CLEAR_STENCIL, 1.0f, 0);
+     ID3D11DeviceContext1_Release(d3d_context);
+     return TRUE;
+ }
+@@ -1023,6 +1052,109 @@
+ #define NEUTRON_AA_SS 2
+ static void d2d_aa_release_mask(struct d2d_device_context *context);
+ 
++/* NEUTRON D2D TILED TARGET: the shaders' constants for a texture whose first pixel is device pixel
++ * (x, y), w x h device pixels large. */
++static BOOL d2d_device_context_set_tile_constants(struct d2d_device_context *context,
++        ID3D11DeviceContext1 *d3d_context, float x, float y, float w, float h)
++{
++    struct d2d_vs_cb vs_cb = context->vs_cb_data;
++    struct d2d_ps_cb ps_cb = context->ps_cb_data;
++    D3D11_MAPPED_SUBRESOURCE map_desc;
++    HRESULT hr;
++
++    vs_cb.transform_rtx.z -= x;
++    vs_cb.transform_rtx.w = 2.0f / w;
++    vs_cb.transform_rty.z -= y;
++    vs_cb.transform_rty.w = -2.0f / h;
++    ps_cb.tile_offset[0] = x;
++    ps_cb.tile_offset[1] = y;
++
++    if (FAILED(hr = ID3D11DeviceContext1_Map(d3d_context, (ID3D11Resource *)context->vs_cb,
++            0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
++    {
++        WARN("Failed to map vs constant buffer, hr %#lx.\n", hr);
++        return FALSE;
++    }
++    memcpy(map_desc.pData, &vs_cb, sizeof(vs_cb));
++    ID3D11DeviceContext1_Unmap(d3d_context, (ID3D11Resource *)context->vs_cb, 0);
++
++    if (FAILED(hr = ID3D11DeviceContext1_Map(d3d_context, (ID3D11Resource *)context->ps_cb,
++            0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
++    {
++        WARN("Failed to map ps constant buffer, hr %#lx.\n", hr);
++        return FALSE;
++    }
++    memcpy(map_desc.pData, &ps_cb, sizeof(ps_cb));
++    ID3D11DeviceContext1_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
++
++    return TRUE;
++}
++
++/* NEUTRON D2D TILED TARGET: issue the draw in flight for every tile that scissor_rect (and the layer
++ * mask's rectangles) touch. All state other than the target, viewport, scissor and constants is set. */
++static void d2d_device_context_draw_tiles(struct d2d_device_context *context, ID3D11DeviceContext1 *d3d_context,
++        const D3D11_RECT *scissor_rect, ID3D11Buffer *ib, unsigned int index_count)
++{
++    const struct d2d_bitmap *bitmap = context->target.bitmap;
++    BOOL stencil = context->stencil_dsv && context->stencil_tile_count == bitmap->tile_count
++            && (context->stencil_pass || context->stencil_depth);
++    unsigned int i, j, count = context->mask_rect_count ? context->mask_rect_count : 1;
++
++    for (i = 0; i < bitmap->tile_count; ++i)
++    {
++        const struct d2d_bitmap_tile *tile = &bitmap->tiles[i];
++        D3D11_RECT clip;
++        BOOL bound = FALSE;
++
++        if (!IntersectRect(&clip, scissor_rect, &tile->rect))
++            continue;
++
++        for (j = 0; j < count; ++j)
++        {
++            D3D11_RECT r = clip;
++
++            if (context->mask_rect_count)
++            {
++                const D2D1_RECT_F *m = &context->mask_rects[j];
++
++                r.left = max(r.left, (LONG)ceilf(m->left - 0.5f));
++                r.top = max(r.top, (LONG)ceilf(m->top - 0.5f));
++                r.right = min(r.right, (LONG)ceilf(m->right - 0.5f));
++                r.bottom = min(r.bottom, (LONG)ceilf(m->bottom - 0.5f));
++                if (r.right <= r.left || r.bottom <= r.top)
++                    continue;
++            }
++
++            if (!bound)
++            {
++                D3D11_VIEWPORT vp;
++
++                vp.TopLeftX = 0.0f;
++                vp.TopLeftY = 0.0f;
++                vp.Width = tile->rect.right - tile->rect.left;
++                vp.Height = tile->rect.bottom - tile->rect.top;
++                vp.MinDepth = 0.0f;
++                vp.MaxDepth = 1.0f;
++                if (!d2d_device_context_set_tile_constants(context, d3d_context, tile->rect.left,
++                        tile->rect.top, vp.Width, vp.Height))
++                    return;
++                ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &vp);
++                ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &tile->rtv,
++                        stencil ? context->stencil_tiles[i].dsv : NULL);
++                bound = TRUE;
++            }
++
++            OffsetRect(&r, -tile->rect.left, -tile->rect.top);
++            ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &r);
++            context->perf_extra_draws++;
++            if (ib)
++                ID3D11DeviceContext1_DrawIndexed(d3d_context, index_count, 0, 0);
++            else
++                ID3D11DeviceContext1_Draw(d3d_context, index_count, 0);
++        }
++    }
++}
++
+ static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
+         struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+@@ -1090,6 +1222,17 @@
+         vp.TopLeftY = -NEUTRON_AA_SS * render_target->aa_rect[1];
+         vp.Width *= NEUTRON_AA_SS;
+         vp.Height *= NEUTRON_AA_SS;
++        if (render_target->target.bitmap->tile_count)
++        {
++            /* NEUTRON D2D TILED TARGET: that viewport would leave the range Direct3D allows. Move the
++             * shape instead, as for a tile the size of the mask. */
++            vp.TopLeftX = 0.0f;
++            vp.TopLeftY = 0.0f;
++            vp.Width = NEUTRON_AA_SS * render_target->aa_mask_w;
++            vp.Height = NEUTRON_AA_SS * render_target->aa_mask_h;
++            d2d_device_context_set_tile_constants(render_target, context, render_target->aa_rect[0],
++                    render_target->aa_rect[1], render_target->aa_mask_w, render_target->aa_mask_h);
++        }
+         ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+         ID3D11DeviceContext1_RSSetScissorRects(context, 1, &render_target->aa_mask_scissor);
+         ID3D11DeviceContext1_RSSetState(context, render_target->aa_rs_mask);
+@@ -1162,7 +1305,12 @@
+      * to each piece in turn instead of to their bounding box. D3D scissors one rect per draw,
+      * so the draw is issued once per piece; pieces are verified disjoint when the list is
+      * installed, so no pixel is covered twice. */
+-    if (render_target->mask_rect_count)
++    if (render_target->target.bitmap->tile_count)
++    {
++        render_target->perf_prims++;
++        d2d_device_context_draw_tiles(render_target, context, &scissor_rect, ib, index_count);
++    }
++    else if (render_target->mask_rect_count)
+     {
+         unsigned i;
+ 
+@@ -1347,31 +1495,19 @@
+ }
+ 
+ 
+-/* NEUTRON REGION READBACK.
+- *
+- * The DC-direct present needs the pixels D2D just drew, on the CPU, to blit them into the
+- * window surface. It used IDXGISurface1::GetDC, which copies the ENTIRE surface GPU->CPU and
+- * creates a DIB section every single call. Measured on Premiere 2026-07-27: 1728us average
+- * (5971us worst) for the 3648x604 timeline and 462us for an 83x626 tool panel -- 79-85% of
+- * all present time, even though a frame typically redraws a 3268x99 strip.
+- *
+- * This copies only the drawn rectangle into a persistent staging texture and blits from the
+- * mapped bytes, so the cost tracks the region actually drawn rather than the panel size, and
+- * no DIB is allocated per frame. Falls back (returns FALSE) whenever anything is unavailable,
+- * so the caller can use the old path; NEUTRON_D2D_FULLREADBACK=1 forces the old path. */
+-BOOL neutron_dc_readback_blit(ID2D1RenderTarget *rt, HDC hdc, const RECT *rect)
++/* Read the device pixels of rect, held by the texture src whose first pixel is (x, y), into hdc. */
++static BOOL d2d_dc_readback_texture(struct d2d_device_context *context, ID3D11Resource *src, HDC hdc,
++        const RECT *rect, LONG x, LONG y)
+ {
+-    struct d2d_device_context *context = impl_from_ID2D1DeviceContext((ID2D1DeviceContext6 *)rt);
++    unsigned int stage_w = min(context->pixel_size.width, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
++    unsigned int stage_h = min(context->pixel_size.height, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+     D3D11_MAPPED_SUBRESOURCE map;
+     ID3D11DeviceContext *d3d_ctx;
+-    ID3D11Resource *src;
+     unsigned w, h;
+     D3D11_BOX box;
+     BOOL ret = FALSE;
+ 
+-    if (neutron_fullreadback() || context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap)
+-        return FALSE;
+-    if (!(src = context->target.bitmap->resource))
++    if (!src)
+         return FALSE;
+     w = rect->right - rect->left;
+     h = rect->bottom - rect->top;
+@@ -1382,9 +1518,8 @@
+         EnterCriticalSection(context->cs);
+     ID3D11Device1_GetImmediateContext(context->d3d_device, &d3d_ctx);
+ 
+-    /* One staging texture per context, sized to the whole target and reused. */
+-    if (!context->rb_staging || context->rb_w < context->pixel_size.width
+-            || context->rb_h < context->pixel_size.height)
++    /* One staging texture per context, sized to the whole target (or its largest tile) and reused. */
++    if (!context->rb_staging || context->rb_w < stage_w || context->rb_h < stage_h)
+     {
+         D3D11_TEXTURE2D_DESC desc;
+ 
+@@ -1394,8 +1529,8 @@
+             context->rb_staging = NULL;
+         }
+         memset(&desc, 0, sizeof(desc));
+-        desc.Width = context->pixel_size.width;
+-        desc.Height = context->pixel_size.height;
++        desc.Width = stage_w;
++        desc.Height = stage_h;
+         desc.MipLevels = 1;
+         desc.ArraySize = 1;
+         desc.Format = context->desc.pixelFormat.format;
+@@ -1411,14 +1546,14 @@
+     if (!context->rb_staging)
+         goto done;
+ 
+-    box.left = rect->left;
+-    box.top = rect->top;
++    box.left = rect->left - x;
++    box.top = rect->top - y;
+     box.front = 0;
+-    box.right = rect->right;
+-    box.bottom = rect->bottom;
++    box.right = rect->right - x;
++    box.bottom = rect->bottom - y;
+     box.back = 1;
+     ID3D11DeviceContext_CopySubresourceRegion(d3d_ctx, (ID3D11Resource *)context->rb_staging, 0,
+-            rect->left, rect->top, 0, src, 0, &box);
++            box.left, box.top, 0, src, 0, &box);
+ 
+     if (SUCCEEDED(ID3D11DeviceContext_Map(d3d_ctx, (ID3D11Resource *)context->rb_staging, 0,
+             D3D11_MAP_READ, 0, &map)))
+@@ -1433,7 +1568,7 @@
+         bmi.bmiHeader.biPlanes = 1;
+         bmi.bmiHeader.biBitCount = 32;
+         bmi.bmiHeader.biCompression = BI_RGB;
+-        bits = (const BYTE *)map.pData + (size_t)rect->top * map.RowPitch + (size_t)rect->left * 4;
++        bits = (const BYTE *)map.pData + (size_t)box.top * map.RowPitch + (size_t)box.left * 4;
+         ret = SetDIBitsToDevice(hdc, rect->left, rect->top, w, h, 0, 0, 0, h,
+                 bits, &bmi, DIB_RGB_COLORS) != 0;
+         ID3D11DeviceContext_Unmap(d3d_ctx, (ID3D11Resource *)context->rb_staging, 0);
+@@ -1446,6 +1581,48 @@
+     return ret;
+ }
+ 
++/* NEUTRON REGION READBACK.
++ *
++ * The DC-direct present needs the pixels D2D just drew, on the CPU, to blit them into the
++ * window surface. It used IDXGISurface1::GetDC, which copies the ENTIRE surface GPU->CPU and
++ * creates a DIB section every single call. Measured on Premiere 2026-07-27: 1728us average
++ * (5971us worst) for the 3648x604 timeline and 462us for an 83x626 tool panel -- 79-85% of
++ * all present time, even though a frame typically redraws a 3268x99 strip.
++ *
++ * This copies only the drawn rectangle into a persistent staging texture and blits from the
++ * mapped bytes, so the cost tracks the region actually drawn rather than the panel size, and
++ * no DIB is allocated per frame. Falls back (returns FALSE) whenever anything is unavailable,
++ * so the caller can use the old path; NEUTRON_D2D_FULLREADBACK=1 forces the old path. */
++BOOL neutron_dc_readback_blit(ID2D1RenderTarget *rt, HDC hdc, const RECT *rect)
++{
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext((ID2D1DeviceContext6 *)rt);
++
++    if (context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap)
++        return FALSE;
++    if (context->target.bitmap->tile_count)
++    {
++        const struct d2d_bitmap *bitmap = context->target.bitmap;
++        RECT visible, r;
++        BOOL ret = TRUE;
++        unsigned int i;
++
++        /* What is outside the window's visible region cannot reach the screen: do not read it. */
++        if (GetClipBox(hdc, &visible) == ERROR || !IntersectRect(&visible, &visible, rect))
++            return TRUE;
++        for (i = 0; i < bitmap->tile_count; ++i)
++        {
++            const struct d2d_bitmap_tile *tile = &bitmap->tiles[i];
++
++            if (IntersectRect(&r, &visible, &tile->rect))
++                ret &= d2d_dc_readback_texture(context, tile->resource, hdc, &r, tile->rect.left, tile->rect.top);
++        }
++        return ret;
++    }
++    if (neutron_fullreadback())
++        return FALSE;
++    return d2d_dc_readback_texture(context, context->target.bitmap->resource, hdc, rect, 0, 0);
++}
++
+ void neutron_dc_readback_release(ID2D1RenderTarget *rt)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext((ID2D1DeviceContext6 *)rt);
+@@ -1612,10 +1789,7 @@
+             if (context->stencil_mask[i])
+                 ID2D1Geometry_Release(context->stencil_mask[i]);
+         }
+-        if (context->stencil_dsv)
+-            ID3D11DepthStencilView_Release(context->stencil_dsv);
+-        if (context->stencil_tex)
+-            ID3D11Texture2D_Release(context->stencil_tex);
++        d2d_device_context_release_stencil(context);
+         if (context->stencil_state_incr)
+             ID3D11DepthStencilState_Release(context->stencil_state_incr);
+         if (context->stencil_state_decr)
+@@ -2243,11 +2417,11 @@
+         return hr;
+     }
+ 
+-    cb_data = map_desc.pData;
++    cb_data = &context->ps_cb_data;
+     cb_data->outline = outline;
+     cb_data->is_arc = is_arc;
+-    cb_data->pad[0] = 0;
+-    cb_data->pad[1] = 0;
++    cb_data->tile_offset[0] = 0.0f;
++    cb_data->tile_offset[1] = 0.0f;
+     /* NEUTRON PER-PRIMITIVE AA: the pass in flight (0 outside the AA paths). */
+     memcpy(cb_data->aa_rect, context->aa_rect, sizeof(cb_data->aa_rect));
+     cb_data->aa_mode = context->aa_pass;
+@@ -2259,6 +2433,7 @@
+     if (!d2d_brush_fill_cb(opacity_brush, &cb_data->opacity_brush))
+         WARN("Failed to initialize opacity brush buffer.\n");
+ 
++    memcpy(map_desc.pData, cb_data, sizeof(*cb_data));
+     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
+     ID3D11DeviceContext_Release(d3d_context);
+ 
+@@ -2288,7 +2463,7 @@
+         return hr;
+     }
+ 
+-    cb_data = map_desc.pData;
++    cb_data = &context->vs_cb_data;
+     cb_data->transform_geometry._11 = geometry_transform->_11;
+     cb_data->transform_geometry._21 = geometry_transform->_21;
+     cb_data->transform_geometry._31 = geometry_transform->_31;
+@@ -2315,6 +2490,7 @@
+     cb_data->transform_rty.z = w->_32 * tmp_y;
+     cb_data->transform_rty.w = -2.0f / context->pixel_size.height;
+ 
++    memcpy(map_desc.pData, cb_data, sizeof(*cb_data));
+     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->vs_cb, 0);
+     ID3D11DeviceContext_Release(d3d_context);
+ 
+@@ -4499,7 +4675,7 @@
+         return;
+     }
+ 
+-    vs_cb_data = map_desc.pData;
++    vs_cb_data = &context->vs_cb_data;
+     vs_cb_data->transform_geometry._11 = 1.0f;
+     vs_cb_data->transform_geometry._21 = 0.0f;
+     vs_cb_data->transform_geometry._31 = 0.0f;
+@@ -4517,7 +4693,14 @@
+     vs_cb_data->transform_rty.z = 1.0f;
+     vs_cb_data->transform_rty.w = -1.0f;
+ 
++    memcpy(map_desc.pData, vs_cb_data, sizeof(*vs_cb_data));
+     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->vs_cb, 0);
++    if (context->target.bitmap->tile_count)
++    {
++        /* NEUTRON D2D TILED TARGET: the same quad in device pixels, as every other draw has it. */
++        vs_cb_data->transform_rtx.x = vs_cb_data->transform_rtx.z = 0.5f * context->pixel_size.width;
++        vs_cb_data->transform_rty.y = vs_cb_data->transform_rty.z = 0.5f * context->pixel_size.height;
++    }
+ 
+     if (FAILED(hr = ID3D11DeviceContext_Map(d3d_context, (ID3D11Resource *)context->ps_cb,
+             0, D3D11_MAP_WRITE_DISCARD, 0, &map_desc)))
+@@ -4527,7 +4710,7 @@
+         return;
+     }
+ 
+-    ps_cb_data = map_desc.pData;
++    ps_cb_data = &context->ps_cb_data;
+     memset(ps_cb_data, 0, sizeof(*ps_cb_data));
+     ps_cb_data->colour_brush.type = D2D_BRUSH_TYPE_SOLID;
+     ps_cb_data->colour_brush.opacity = 1.0f;
+@@ -4541,6 +4724,7 @@
+     c->g *= c->a;
+     c->b *= c->a;
+ 
++    memcpy(map_desc.pData, ps_cb_data, sizeof(*ps_cb_data));
+     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
+     ID3D11DeviceContext_Release(d3d_context);
+ 
+@@ -8374,6 +8558,18 @@
+     return IUnknown_Release(render_target->outer_unknown);
+ }
+ 
++HRESULT neutron_dc_create_tiled_bitmap(ID2D1RenderTarget *rt, D2D1_SIZE_U size,
++        const D2D1_BITMAP_PROPERTIES1 *desc, ID2D1Bitmap **bitmap)
++{
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext((ID2D1DeviceContext6 *)rt);
++    struct d2d_bitmap *object;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = d2d_bitmap_create_tiled(context, size, desc, &object)))
++        *bitmap = (ID2D1Bitmap *)&object->ID2D1Bitmap1_iface;
++    return hr;
++}
++
+ static HRESULT d2d_gdi_interop_get_surface(struct d2d_device_context *context, IDXGISurface1 **surface)
+ {
+     ID3D11Resource *resource;
+@@ -8754,6 +8950,7 @@
+     "\n"
+     "bool outline;\n"
+     "bool is_arc;\n"
++    "float2 tile_offset;\n"
+     "struct brush\n"
+     "{\n"
+     "    uint type;\n"
+@@ -8907,6 +9104,8 @@
+     "    float4 colour;\n"
+     "    float cov = 1.0f, f, g;\n"
+     "\n"
++    "    i.pos.xy += tile_offset;\n"
++    "\n"
+     "    /* NEUTRON PER-PRIMITIVE AA: cover a shape from its coverage mask (the mean of the\n"
+     "     * mask's samples under this pixel), or an axis-aligned rectangle from its exact\n"
+     "     * overlap with this pixel. */\n"
+--- a/dlls/d2d1/hwnd_render_target.c
++++ b/dlls/d2d1/hwnd_render_target.c
+@@ -90,6 +90,22 @@
+     }
+ }
+ 
++/* NEUTRON D2D TILED TARGET: a target larger than one Direct3D texture is made of tiles. The type
++ * D2D1_RENDER_TARGET_TYPE_DEFAULT leaves the choice between hardware and software to Direct2D, and a
++ * software target is not limited by the size of a texture; only a target asked for as HARDWARE is.
++ * NEUTRON_D2D_TILED=0: creating it fails, as before. */
++static BOOL neutron_d2d_tiled(void)
++{
++    static int enabled = -1;
++
++    if (enabled < 0)
++    {
++        char buf[8];
++        enabled = !(GetEnvironmentVariableA("NEUTRON_D2D_TILED", buf, sizeof(buf)) && buf[0] == '0');
++    }
++    return enabled;
++}
++
+ /* NEUTRON D2D DC-DIRECT: (re)create the GDI-compatible target bitmap sized to the
+  * window client and bind it as the device-context target (mirrors dc_render_target
+  * BindDC). Used at creation and on Resize. */
+@@ -101,6 +117,7 @@
+     ID2D1DeviceContext *ctx;
+     ID2D1Bitmap *bmp;
+     D2D1_SIZE_U sz;
++    BOOL tiled;
+     HRESULT hr;
+ 
+     if (!w || !h)
+@@ -112,13 +129,29 @@
+     memset(&bd, 0, sizeof(bd));
+     bd.pixelFormat = rt->desc.pixelFormat;
+     bd.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
+-    if (FAILED(hr = ID2D1DeviceContext_CreateBitmap(ctx, sz, NULL, 0, &bd, (ID2D1Bitmap1 **)&bmp)))
++    tiled = w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
++    if (tiled)
++    {
++        static LONG once;
++
++        tiled = rt->requested_type != D2D1_RENDER_TARGET_TYPE_HARDWARE && neutron_d2d_tiled();
++        if (!InterlockedExchange(&once, 1))
++            ERR("neutron-d2d-tiled: hwnd=%p target %ux%u, type %#x: %s\n", rt->hwnd, w, h,
++                    rt->requested_type, tiled ? "made of tiles" : "too large");
++    }
++    if (tiled)
++        hr = neutron_dc_create_tiled_bitmap(rt->dxgi_target, sz, &bd, &bmp);
++    else
++        hr = ID2D1DeviceContext_CreateBitmap(ctx, sz, NULL, 0, &bd, (ID2D1Bitmap1 **)&bmp);
++    if (FAILED(hr))
+     {
+         ID2D1DeviceContext_Release(ctx);
+         return hr;
+     }
+     bi = unsafe_impl_from_ID2D1Bitmap(bmp);
+-    if (FAILED(hr = ID3D11Resource_QueryInterface(bi->resource, &IID_IDXGISurface1, (void **)&surf)))
++    if (tiled)
++        surf = NULL;
++    else if (FAILED(hr = ID3D11Resource_QueryInterface(bi->resource, &IID_IDXGISurface1, (void **)&surf)))
+     {
+         ID2D1Bitmap_Release(bmp);
+         ID2D1DeviceContext_Release(ctx);
+@@ -130,6 +163,7 @@
+     if (rt->dxgi_surface)
+         IDXGISurface1_Release(rt->dxgi_surface);
+     rt->dxgi_surface = surf;
++    rt->tiled = tiled;
+     SetRect(&rt->dst_rect, 0, 0, w, h);
+     return S_OK;
+ }
+@@ -521,7 +555,7 @@
+             }
+             uv = FALSE;
+         }
+-        if (uv && render_target->frame_hdc && render_target->dxgi_surface)
++        if (uv && render_target->frame_hdc && (render_target->dxgi_surface || render_target->tiled))
+         {
+             HDC shdc;
+             int saved = 0;
+@@ -560,7 +594,8 @@
+                     ++render_target->perf_n;
+                 }
+             }
+-            else if (SUCCEEDED(IDXGISurface1_GetDC(render_target->dxgi_surface, FALSE, &shdc)))
++            else if (render_target->dxgi_surface
++                    && SUCCEEDED(IDXGISurface1_GetDC(render_target->dxgi_surface, FALSE, &shdc)))
+             {
+                 RECT empty;
+ 
+@@ -1562,6 +1597,7 @@
+     }
+ 
+     render_target->desc = dxgi_rt_desc;
++    render_target->requested_type = desc->type;
+     /* FIXME: should be resolved to either HW or SW type. */
+     if (render_target->desc.type == D2D1_RENDER_TARGET_TYPE_DEFAULT)
+         render_target->desc.type = D2D1_RENDER_TARGET_TYPE_HARDWARE;
+@@ -1641,7 +1677,15 @@
+             return S_OK;
+         }
+         WARN("neutron dc-direct setup failed, hr %#lx; falling back to swapchain.\n", dchr);
+-        if (render_target->dxgi_target) { ID2D1RenderTarget_Release(render_target->dxgi_target); render_target->dxgi_target = NULL; }
++        if (render_target->dxgi_target)
++        {
++            /* That is the only reference to the render target so far: giving it back must not destroy
++             * the object that is still being set up. */
++            ID2D1HwndRenderTarget_AddRef(&render_target->ID2D1HwndRenderTarget_iface);
++            ID2D1RenderTarget_Release(render_target->dxgi_target);
++            render_target->dxgi_target = NULL;
++            InterlockedDecrement(&render_target->refcount);
++        }
+         if (render_target->dxgi_inner) { IUnknown_Release(render_target->dxgi_inner); render_target->dxgi_inner = NULL; }
+         if (render_target->dxgi_surface) { IDXGISurface1_Release(render_target->dxgi_surface); render_target->dxgi_surface = NULL; }
+     }
