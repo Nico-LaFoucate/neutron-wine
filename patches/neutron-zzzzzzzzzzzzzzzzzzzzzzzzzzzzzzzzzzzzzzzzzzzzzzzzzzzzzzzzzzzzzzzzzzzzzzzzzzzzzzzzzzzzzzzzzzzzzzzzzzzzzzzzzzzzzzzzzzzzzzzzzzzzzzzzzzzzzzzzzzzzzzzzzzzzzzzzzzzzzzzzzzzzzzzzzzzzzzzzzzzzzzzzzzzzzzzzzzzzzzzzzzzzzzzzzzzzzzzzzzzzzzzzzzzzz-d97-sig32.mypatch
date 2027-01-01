@@ -1,0 +1,591 @@
+ntdll: 32-bit programs: a signal finds its thread, also when a library changed the signal stack; no signal is lost (sigstack32)
+
+The same fault as in -d92-sigst, in the unix library for 32-bit programs (signal_i386.c): every handler took the thread data
+from the bottom of the stack it runs on (%esp & ~0xffff). After LLVM (Mesa, OpenCL compilers) gave a thread its own signal
+stack, old heap memory was taken for thread data and its "TEB" was used to load %fs and %gs. In the test the program ends at the
+first page fault, suspend, breakpoint or stack growth of that thread.
+
+Now init_handler() compares the signal stack in the context with the expected one, as in 64 bit. If they differ, the thread data
+comes from the thread's own storage and Wine's signal stack is set again. What is different in 32 bit:
+- %gs is the C library's there, and Windows code may have changed it. Its selector, the same in every thread, is saved at the
+  start and loaded first.
+- %fs is no proof that Wine made a thread: a thread that a library makes inherits it, with the TEB of its maker.
+- A system call of the C library returns behind the int $0x80 that %gs:0x10 leads to; a signal that LLVM sent again is known by it.
+
+Two things that -d92-sigst did not cover, in both 32 and 64 bit, while LLVM has its own handlers set (from its first temporary
+file to the next fault):
+- SIGUSR1 for a system APC was lost. The server sends only one: an overlapped read never completed, and VirtualAllocEx() from
+  another process never returned. Wine's own handlers restart a wait, LLVM's let it end with EINTR: then Wine's handlers are
+  set again and the thread gets its APC. A thread that ran at that moment gets it at its first wait after somebody noticed.
+- int3, single steps and hardware breakpoints came with an address in the C library and a stack that is not the program's. Now
+  the context of the trap itself is looked up on the signal stack, like the one of a system call in -d92-sigst.
+
+Cost for a wait: one comparison.
+
+Not covered: a thread that lost the signal while it ran and then waits without a limit before anybody noticed. WINEARCH=wow64:
+LLVM's own handler can't run in 32-bit code (%fs is the 32-bit TEB), a fault there in that time ends the program, as before.
+The line neutron-libcfault is 64 bit only.
+
+Kill switch NEUTRON_SIGNAL_STACK=0. Test: build/tests/signal-stack, run.sh <runtime> 32.
+
+--- a/dlls/ntdll/unix/signal_i386.c
++++ b/dlls/ntdll/unix/signal_i386.c
+@@ -695,15 +695,120 @@
+                    "ret" )
+ 
+ 
++#ifdef __linux__
++
++static BOOL signal_stack_check = TRUE;     /* NEUTRON_SIGNAL_STACK */
++static struct thread_data no_thread_data;  /* for threads that Wine did not make: no TEB */
++static WORD libc_gs;                       /* selector of the C library, the same in every thread */
++static ULONG_PTR libc_syscall;             /* what the C library calls for a system call */
++
++/***********************************************************************
++ *           signal_message
++ *
++ * The debug channels need the thread data; here there may be none.
++ */
++static void signal_message( const char *format, ... )
++{
++    char buffer[400];
++    va_list args;
++    int len;
++
++    va_start( args, format );
++    len = vsnprintf( buffer, sizeof(buffer), format, args );
++    va_end( args );
++    if (len > 0) len = write( 2, buffer, min( len, sizeof(buffer) - 1 ));
++}
++
++
++/***********************************************************************
++ *           restore_signal_stack
++ *
++ * The kernel refuses a new signal stack while %esp is on the old one, also when it returns from the signal (since the
++ * order there was changed), so %esp is moved for this one call. The signals that interrupt a thread are blocked here.
++ */
++static BOOL restore_signal_stack( struct thread_data *data, ucontext_t *sigcontext )
++{
++    stack_t ss = { .ss_sp = data->signal_stack, .ss_size = signal_stack_size };
++    long ret;
++
++    if (is_inside_signal_stack( data, (void *)ESP_sig(sigcontext) )) return FALSE;  /* it is in use */
++
++    __asm__ volatile( "movl %%esp,%%esi\n\t"
++                      "movl %[top],%%esp\n\t"
++                      "int $0x80\n\t"
++                      "movl %%esi,%%esp"
++                      : "=a" (ret)
++                      : "a" (__NR_sigaltstack), "b" (&ss), "c" (0), [top] "d" (data->signal_stack + signal_stack_size)
++                      : "esi", "memory" );
++    if (ret) return FALSE;
++    sigcontext->uc_stack = ss;  /* the return from the signal handler sets it once more from here */
++    return TRUE;
++}
++
++
++/***********************************************************************
++ *           find_thread_data
++ *
++ * The signal came on a stack that is not the one that init_thread_pipe() set, so there is no thread data at its bottom.
++ * Either a library gave this thread a signal stack of its own (LLVM does, and leaves it there), or it is a thread that a
++ * library made. %fs can't tell: such a thread inherits it, with the TEB of the thread that made it.
++ */
++static struct thread_data *find_thread_data( int signal, ucontext_t *sigcontext )
++{
++    static LONG count;
++    void *stack = sigcontext->uc_stack.ss_sp;
++    struct thread_data *data;
++    BOOL restored;
++
++    if (libc_gs) set_gs( libc_gs );  /* Windows code may have changed it, and nothing in the C library works without it */
++    if (!(data = get_thread_data())) return &no_thread_data;
++
++    restored = restore_signal_stack( data, sigcontext );
++
++    if (InterlockedIncrement( &count ) <= 20)
++        signal_message( "%04x:err:seh:find_thread_data neutron-sigstack: signal %d at %p came on the stack %p of a library, "
++                        "Wine's own is %s\n", (int)data->tid, signal, (void *)EIP_sig(sigcontext), stack,
++                        restored ? "set again" : "not set" );
++    return data;
++}
++
++
++/***********************************************************************
++ *           is_foreign_thread
++ *
++ * A signal that Wine can't handle in a thread that a library made: there is nobody to give an exception to.
++ */
++static BOOL is_foreign_thread( struct thread_data *data, int signal, ucontext_t *sigcontext )
++{
++    struct sigaction action = { .sa_handler = SIG_DFL };
++
++    if (data != &no_thread_data) return FALSE;
++    signal_message( "0000:err:seh:is_foreign_thread neutron-sigstack: signal %d at %p in a thread that a library made, "
++                    "the program ends\n", signal, (void *)EIP_sig(sigcontext) );
++    sigaction( signal, &action, NULL );
++    if (signal == SIGTRAP) raise( signal );  /* the others come again */
++    return TRUE;
++}
++
++#else
++static inline BOOL is_foreign_thread( struct thread_data *data, int signal, ucontext_t *sigcontext ) { return FALSE; }
++#endif
++
++
+ /***********************************************************************
+  *           init_handler
+  */
+-static inline struct thread_data *init_handler( const ucontext_t *sigcontext )
++static inline struct thread_data *init_handler( int signal, ucontext_t *sigcontext )
+ {
+     struct thread_data *data = get_current_thread_data();
+     struct x86_thread_data *x86_data;
+ 
+     clear_alignment_flag();
++#ifdef __linux__
++    /* compares addresses only: on another stack there may be anything at data, or nothing */
++    if (sigcontext->uc_stack.ss_sp != data->signal_stack && signal_stack_check)
++        data = find_thread_data( signal, sigcontext );
++#endif
+ 
+     if ((x86_data = x86_thread_data( data )))
+     {
+@@ -760,6 +865,58 @@
+ 
+ 
+ /***********************************************************************
++ *           is_sent_again
++ *
++ * LLVM's handler, if it is set, has a fault first. It gives the handlers back, sends the signal again to this thread, with
++ * the same siginfo, and returns: then the instruction runs again and the fault itself comes here. The one that was sent is
++ * no fault: it stands behind a system call of the C library.
++ */
++static BOOL is_sent_again( siginfo_t *siginfo, ucontext_t *sigcontext )
++{
++#ifdef __linux__
++    const BYTE *eip = (const BYTE *)EIP_sig(sigcontext);
++
++    if (!signal_stack_check || (siginfo->si_code <= 0 && siginfo->si_code != SI_TKILL)) return FALSE;
++    /* the kernel returns behind the int $0x80 there, also if the call was made with sysenter or syscall */
++    if ((ULONG_PTR)eip - libc_syscall >= 0x80 || eip[-2] != 0xcd || eip[-1] != 0x80) return FALSE;
++    InterlockedIncrement( &signal_handlers_lost );
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++
++
++/***********************************************************************
++ *           get_trap_context
++ *
++ * LLVM's handler, if it is set, has a trap first and sends it again (see is_sent_again), but the instruction doesn't run again
++ * like one with a fault does. The context of the trap itself is further up on the same signal stack; LLVM's handler returns
++ * to it, so that is the one to use.
++ */
++static ucontext_t *get_trap_context( siginfo_t *siginfo, ucontext_t *sigcontext, const stack_t *stack )
++{
++#ifdef __linux__
++    ULONG_PTR start = (ULONG_PTR)stack->ss_sp, end = start + stack->ss_size, ptr;
++
++    if (!is_sent_again( siginfo, sigcontext )) return sigcontext;
++    ptr = (ESP_sig(sigcontext) + 3) & ~(ULONG_PTR)3;
++    if (ptr < start) return sigcontext;
++    for ( ; ptr + sizeof(ucontext_t) <= end; ptr += 4)
++    {
++        ucontext_t *first = (ucontext_t *)ptr;
++
++        if (first->uc_stack.ss_sp != stack->ss_sp || first->uc_stack.ss_size != stack->ss_size || first->uc_link) continue;
++        if (TRAP_sig(first) != TRAP_x86_TRCTRAP && TRAP_sig(first) != TRAP_x86_BPTFLT) continue;
++        first->uc_stack = sigcontext->uc_stack;  /* Wine's own again, if it was changed */
++        return first;
++    }
++#endif
++    return sigcontext;
++}
++
++
++/***********************************************************************
+  *           save_context
+  *
+  * Build a context structure from the signal info.
+@@ -1950,11 +2107,13 @@
+ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
+-    void *stack = get_exception_stack( data, sigcontext );
++    struct thread_data *data = init_handler( signal, sigcontext );
++    void *stack;
+     struct xcontext xcontext;
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)EIP_sig( sigcontext ) };
+ 
++    if (is_sent_again( siginfo, sigcontext )) return;
++    stack = data->teb ? get_exception_stack( data, sigcontext ) : (void *)ESP_sig( sigcontext );
+     save_context( data, &xcontext.c, sigcontext );
+ 
+     switch (TRAP_sig(sigcontext))
+@@ -2029,6 +2188,7 @@
+         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+         break;
+     }
++    if (is_foreign_thread( data, signal, sigcontext )) return;
+     if (handle_syscall_fault( data, sigcontext, stack, &rec, &xcontext.c )) return;
+     setup_raise_exception( data, sigcontext, &rec, &xcontext );
+ }
+@@ -2042,10 +2202,14 @@
+ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    stack_t old_stack = sigcontext->uc_stack;
++    struct thread_data *data = init_handler( signal, sigcontext );
+     struct xcontext xcontext;
+-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)EIP_sig( sigcontext ) };
++    EXCEPTION_RECORD rec = { 0 };
+ 
++    if (is_foreign_thread( data, signal, sigcontext )) return;
++    sigcontext = get_trap_context( siginfo, sigcontext, &old_stack );
++    rec.ExceptionAddress = (void *)EIP_sig( sigcontext );
+     if (handle_syscall_trap( data, sigcontext, siginfo )) return;
+ 
+     save_context( data, &xcontext.c, sigcontext );
+@@ -2090,10 +2254,12 @@
+ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_handler( signal, sigcontext );
+     struct xcontext xcontext;
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)EIP_sig( sigcontext ) };
+ 
++    if (is_sent_again( siginfo, sigcontext )) return;
++    if (is_foreign_thread( data, signal, sigcontext )) return;
+     save_context( data, &xcontext.c, sigcontext );
+ 
+     switch (TRAP_sig(sigcontext))
+@@ -2139,7 +2305,7 @@
+     ucontext_t *sigcontext = _sigcontext;
+     HANDLE handle;
+ 
+-    init_handler( sigcontext );
++    init_handler( signal, sigcontext );
+ 
+     if (!p__wine_ctrl_routine) return;
+     if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
+@@ -2155,12 +2321,13 @@
+ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_handler( signal, sigcontext );
+     struct xcontext xcontext;
+     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_WINE_ASSERTION,
+                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
+                              .ExceptionAddress = (void *)EIP_sig( sigcontext ) };
+ 
++    if (is_foreign_thread( data, signal, sigcontext )) return;
+     save_context( data, &xcontext.c, sigcontext );
+     setup_raise_exception( data, sigcontext, &rec, &xcontext );
+ }
+@@ -2174,8 +2341,11 @@
+ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_handler( signal, sigcontext );
+ 
++#ifdef __linux__
++    if (data == &no_thread_data) return;
++#endif
+     if (is_inside_syscall( data, ESP_sig(sigcontext) )) abort_thread( 0 );
+     user_mode_abort_thread( 0, get_syscall_frame( data ));
+ }
+@@ -2189,8 +2359,11 @@
+ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_handler( signal, sigcontext );
+ 
++#ifdef __linux__
++    if (data == &no_thread_data) return;
++#endif
+     if (!data->teb)
+     {
+         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+@@ -2378,6 +2551,41 @@
+ }
+ 
+ 
++#ifdef __linux__
++/**********************************************************************
++ *		signal_check_handlers
++ *
++ * The server is going to stop or end a thread with a signal. While a library has its own handlers set (LLVM, from its first
++ * temporary file to the first fault), that signal is lost and whoever waits for the thread waits forever: set Wine's again.
++ */
++void signal_check_handlers(void)
++{
++    static const struct { int sig; void (*handler)( int, siginfo_t *, void * ); } handlers[] =
++    {
++        { SIGUSR1, usr1_handler }, { SIGQUIT, quit_handler }, { SIGSEGV, segv_handler }, { SIGILL, segv_handler },
++        { SIGBUS, segv_handler }, { SIGFPE, fpe_handler }, { SIGTRAP, trap_handler }, { SIGABRT, abrt_handler }
++    };
++    struct sigaction action;
++    unsigned int i;
++
++    if (!signal_stack_check) return;
++    if (sigaction( SIGUSR1, NULL, &action ) || action.sa_sigaction == usr1_handler) return;
++
++    InterlockedIncrement( &signal_handlers_lost );
++    signal_message( "%04x:err:seh:signal_check_handlers neutron-sigstack: a library had its own signal handlers set, "
++                    "Wine's are set again\n", (int)GetCurrentThreadId() );
++    memset( &action, 0, sizeof(action) );
++    action.sa_mask = server_block_set;
++    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
++    for (i = 0; i < ARRAY_SIZE(handlers); i++)
++    {
++        action.sa_sigaction = handlers[i].handler;
++        sigaction( handlers[i].sig, &action, NULL );
++    }
++}
++#endif
++
++
+ /**********************************************************************
+  *		signal_init_process
+  */
+@@ -2390,6 +2598,13 @@
+     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
+ 
+ #ifdef __linux__
++    {
++        const char *env = getenv( "NEUTRON_SIGNAL_STACK" );
++        signal_stack_check = !(env && env[0] == '0');
++    }
++    if (is_gdt_sel( get_gs() )) libc_gs = get_gs();
++    __asm__( "movl %%gs:0x10,%0" : "=r" (libc_syscall) );
++
+     gdt_fs_sel = get_fs(); /* the preloader may have allocated it already */
+     if (!gdt_fs_sel || !is_gdt_sel( gdt_fs_sel ))
+     {
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -971,14 +971,14 @@
+  * the same siginfo, and returns: then the instruction runs again and the fault itself comes here. The one that was sent is
+  * no fault: it stands behind a system call in the C library.
+  */
+-static BOOL is_sent_again( struct thread_data *data, siginfo_t *siginfo, ucontext_t *sigcontext )
++static BOOL is_sent_again( siginfo_t *siginfo, ucontext_t *sigcontext )
+ {
+ #ifdef __linux__
+     const BYTE *rip = (const BYTE *)RIP_sig(sigcontext);
+ 
+     if (!signal_stack_check || (siginfo->si_code <= 0 && siginfo->si_code != SI_TKILL)) return FALSE;
+     if ((uintptr_t)rip - libc_addr >= libc_size || rip[-2] != 0x0f || rip[-1] != 0x05) return FALSE;
+-    leave_handler( data, sigcontext );
++    InterlockedIncrement( &signal_handlers_lost );
+     return TRUE;
+ #else
+     return FALSE;
+@@ -987,6 +987,35 @@
+ 
+ 
+ /***********************************************************************
++ *           get_trap_context
++ *
++ * LLVM's handler, if it is set, has a trap first and sends it again (see is_sent_again), but the instruction doesn't run again
++ * like one with a fault does. The context of the trap itself is further up on the same signal stack; LLVM's handler returns
++ * to it, so that is the one to use.
++ */
++static ucontext_t *get_trap_context( siginfo_t *siginfo, ucontext_t *sigcontext, const stack_t *stack )
++{
++#ifdef __linux__
++    ULONG_PTR start = (ULONG_PTR)stack->ss_sp, end = start + stack->ss_size, ptr;
++
++    if (!is_sent_again( siginfo, sigcontext )) return sigcontext;
++    ptr = (RSP_sig(sigcontext) + 15) & ~(ULONG_PTR)15;
++    if (ptr < start) return sigcontext;
++    for ( ; ptr + sizeof(ucontext_t) <= end; ptr += 16)
++    {
++        ucontext_t *first = (ucontext_t *)ptr;
++
++        if (first->uc_stack.ss_sp != stack->ss_sp || first->uc_stack.ss_size != stack->ss_size || first->uc_link) continue;
++        if (TRAP_sig(first) != TRAP_x86_TRCTRAP && TRAP_sig(first) != TRAP_x86_BPTFLT) continue;
++        first->uc_stack = sigcontext->uc_stack;  /* Wine's own again, if it was changed */
++        return first;
++    }
++#endif
++    return sigcontext;
++}
++
++
++/***********************************************************************
+  *           get_sigsys_context
+  *
+  * If LLVM's handler had the SIGSYS first (see is_sent_again), the context here is the one of LLVM's own system call. The call
+@@ -2466,7 +2495,11 @@
+     struct xcontext context;
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
+ 
+-    if (is_sent_again( data, siginfo, sigcontext )) return;
++    if (is_sent_again( siginfo, sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
+     save_context( data, &context, sigcontext );
+ 
+     switch(TRAP_sig(sigcontext))
+@@ -2555,11 +2588,14 @@
+ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
++    stack_t stack = sigcontext->uc_stack;
+     struct thread_data *data = init_handler( signal, sigcontext );
+     struct xcontext context;
+-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
++    EXCEPTION_RECORD rec = { 0 };
+ 
+     if (is_foreign_thread( data, signal, sigcontext )) return;
++    sigcontext = get_trap_context( siginfo, sigcontext, &stack );
++    rec.ExceptionAddress = (void *)RIP_sig(sigcontext);
+     if (handle_syscall_trap( data, sigcontext, siginfo )) return;
+ 
+     save_context( data, &context, sigcontext );
+@@ -2607,7 +2643,11 @@
+     struct xcontext context;
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
+ 
+-    if (is_sent_again( data, siginfo, sigcontext )) return;
++    if (is_sent_again( siginfo, sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
+     if (is_foreign_thread( data, signal, sigcontext )) return;
+     save_context( data, &context, sigcontext );
+ 
+@@ -2994,6 +3034,7 @@
+     if (!signal_stack_check) return;
+     if (sigaction( SIGUSR1, NULL, &action ) || action.sa_sigaction == usr1_handler) return;
+ 
++    InterlockedIncrement( &signal_handlers_lost );
+     signal_message( "%04x:err:seh:signal_check_handlers neutron-sigstack: a library had its own signal handlers set, "
+                     "Wine's are set again\n", (int)GetCurrentThreadId() );
+     memset( &action, 0, sizeof(action) );
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -308,6 +308,31 @@
+     return STATUS_SUCCESS;
+ }
+ 
++#ifdef HAVE_SIGNAL_CHECK
++LONG signal_handlers_lost = 0;
++#endif
++
++/***********************************************************************
++ *           get_lost_signal
++ *
++ * A signal interrupted a wait. Wine's own handlers restart it (SA_RESTART); if it ends with EINTR, a library may have had its
++ * handlers set (see signal_check_handlers) and the signal is lost. If it was SIGUSR1, the server has something for this thread to
++ * do, like the end of an overlapped read, and doesn't send another one: get it now. A thread that ran when it lost the signal
++ * gets it at the first wait after somebody noticed the library's handlers.
++ */
++static inline void get_lost_signal( BOOL check )
++{
++#ifdef HAVE_SIGNAL_CHECK
++    struct thread_data *data = get_thread_data();
++    LONG count;
++
++    if (check) signal_check_handlers();
++    if (data->handlers_lost == (count = ReadNoFence( &signal_handlers_lost ))) return;
++    data->handlers_lost = count;
++    pthread_kill( pthread_self(), SIGUSR1 );
++#endif
++}
++
+ #ifdef NTSYNC_IOC_EVENT_READ
+ 
+ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+@@ -428,8 +453,8 @@
+     if (type != WaitAll || count == 1) request = NTSYNC_IOC_WAIT_ANY;
+     else request = NTSYNC_IOC_WAIT_ALL;
+ 
+-    do { ret = ioctl( device, request, &args ); }
+-    while (ret < 0 && errno == EINTR);
++    get_lost_signal( FALSE );
++    while ((ret = ioctl( device, request, &args )) < 0 && errno == EINTR) get_lost_signal( TRUE );
+ 
+     if (!ret)
+     {
+@@ -3649,6 +3674,7 @@
+                 end = get_absolute_timeout( timeout );
+         }
+ 
++        get_lost_signal( FALSE );
+         while (!InterlockedExchange( futex, 0 ))
+         {
+             if (timeout)
+@@ -3664,6 +3690,7 @@
+                 ret = futex_wait( futex, 0, NULL );
+ 
+             if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
++            if (ret == -1 && errno == EINTR) get_lost_signal( TRUE );
+         }
+         return STATUS_ALERTED;
+     }
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1721,7 +1721,7 @@
+ {
+     unsigned int ret;
+ 
+-#if defined(__x86_64__) && defined(__linux__)
++#ifdef HAVE_SIGNAL_CHECK
+     if (handle != GetCurrentThread()) signal_check_handlers();
+ #endif
+     SERVER_START_REQ( suspend_thread )
+@@ -1785,7 +1785,7 @@
+     unsigned int ret;
+     BOOL self;
+ 
+-#if defined(__x86_64__) && defined(__linux__)
++#ifdef HAVE_SIGNAL_CHECK
+     if (handle && handle != GetCurrentThread()) signal_check_handlers();
+ #endif
+     SERVER_START_REQ( terminate_thread )
+@@ -1911,7 +1911,7 @@
+     unsigned int count;
+     unsigned int flags = get_server_context_flags( context, machine );
+ 
+-#if defined(__x86_64__) && defined(__linux__)
++#ifdef HAVE_SIGNAL_CHECK
+     if (handle != GetCurrentThread()) signal_check_handlers();
+ #endif
+     SERVER_START_REQ( get_thread_context )
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -110,6 +110,7 @@
+     DWORD        tid;               /* thread id */
+     BOOL         allow_writes;      /* ThreadAllowWrites flags */
+     BOOL         suspend;           /* suspend on startup */
++    LONG         handlers_lost;     /* value of signal_handlers_lost when this thread last looked */
+     pthread_t    pthread_id;        /* pthread thread id */
+     void        *jmp_buf;           /* setjmp buffer for exception handling */
+     void        *start;             /* thread entry point */
+@@ -353,7 +354,11 @@
+ extern NTSTATUS signal_alloc_thread( TEB *teb );
+ extern void signal_free_thread( TEB *teb );
+ extern void signal_disable_syscall_dispatch(void);
++#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
++#define HAVE_SIGNAL_CHECK
++extern LONG signal_handlers_lost;  /* how often a library was found to have its own signal handlers set */
+ extern void signal_check_handlers(void);
++#endif
+ extern void signal_init_process( TEB *teb );
+ extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg, TEB *teb );
+ extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
