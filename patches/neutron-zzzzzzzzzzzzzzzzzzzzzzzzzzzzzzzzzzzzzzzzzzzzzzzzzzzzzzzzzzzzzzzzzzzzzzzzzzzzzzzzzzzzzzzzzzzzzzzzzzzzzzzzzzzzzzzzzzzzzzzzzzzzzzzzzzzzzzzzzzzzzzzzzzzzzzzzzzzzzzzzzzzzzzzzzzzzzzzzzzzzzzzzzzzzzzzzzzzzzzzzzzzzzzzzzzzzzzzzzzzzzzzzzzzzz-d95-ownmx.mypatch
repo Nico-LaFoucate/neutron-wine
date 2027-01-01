@@ -1,0 +1,216 @@
+winewayland: owned windows go with a maximized owner that the desktop put on another monitor (max-follow-owned)
+
+GNOME maximizes a window on the monitor with the pointer, not on the one Win32 has it on, and the user can send a maximized window to another monitor. wayland_window_follow_output then brings the owner's Win32 rect to that monitor, but not its owned windows. Dialogs and tool windows are subsurfaces of the owner: they were drawn a monitor's width beside their Win32 place (1912 points left and 40 below, or 1928 right and 8 below, with two 1920 monitors side by side), and clicks missed them; or, when something placed them again, they appeared on the other monitor.
+Now an owned window that Win32 has on the monitor the owner left keeps its offset from the owner, scaled like the owner's pixels, and stays inside the new work area if it was whole inside the old one. One that the program moved itself meanwhile, or has on another monitor, keeps its place. All of them are then placed again against the owner, also when its corner moves once more with GNOME's next configure (they were 32 points too high after a move between monitors).
+Second part (owned-scale-commit), for maximized and normal owners: an owned window that kept its size in pixels on a monitor with another scale was shown at the size of the old scale until its next paint (x1.5 or x0.67). Its new place and scale are committed at once.
+Only where the compositor places the windows (GNOME and others without a placement protocol). On KDE an owned window keeps its place when its owner goes, as on Windows.
+Not covered: an open menu while the owner moves; a layered window (UpdateLayeredWindow) of a program that is not per-monitor aware keeps the wrong size on mixed scales, as before.
+Kill switches NEUTRON_MAX_FOLLOW_OWNED=0 and NEUTRON_OWNED_SCALE_COMMIT=0.
+
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -898,6 +898,8 @@
+ /* NEUTRON kwin-place, see neutron_kwin_place_on */
+ static BOOL neutron_kp_first_target(HWND hwnd, UINT swp_flags, const RECT *win, int *gx, int *gy);
+ static BOOL neutron_kp_move_check(HWND hwnd, const RECT *new_window);
++static BOOL neutron_max_follow_owned_on(void);
++static __thread HWND neutron_max_following;   /* NEUTRON max-follow-owned: the owner that is being moved to its monitor */
+ static void neutron_kp_place_sync(HWND hwnd);   /* NEUTRON kwin-place-sync */
+ static void neutron_kp_drag_start(HWND hwnd, struct wayland_surface *surface);
+ static BOOL neutron_snap_tile_place_on(void);   /* NEUTRON snap-tile-place */
+@@ -3228,6 +3230,7 @@
+     BOOL owned_parent = FALSE;         /* NEUTRON owned-parent */
+     BOOL kp_want = FALSE;              /* NEUTRON kwin-place */
+     BOOL kp_now = FALSE;               /* NEUTRON kwin-place-sync */
++    BOOL owner_moved = FALSE;          /* NEUTRON max-follow-owned */
+     int kp_x = 0, kp_y = 0;
+     BOOL ka_want = FALSE;              /* NEUTRON topmost-keepabove */
+     HWND foreign_owner = 0;            /* NEUTRON foreign-popup */
+@@ -3603,6 +3606,10 @@
+         }
+     }
+ 
++    /* NEUTRON max-follow-owned: a maximized owner's corner moves under its owned windows, see below */
++    owner_moved = data->wayland_surface && neutron_max_following != hwnd && neutron_max_follow_owned_on() &&
++                  (data->rects.window.left != new_rects->window.left || data->rects.window.top != new_rects->window.top) &&
++                  (NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_MAXIMIZE | WS_MINIMIZE)) == WS_MAXIMIZE;
+     data->rects = *new_rects;
+     data->is_fullscreen = fullscreen;
+     data->managed = managed;
+@@ -3640,6 +3647,11 @@
+                                                      &needs_expose))
+     {
+         wayland_win_data_update_wayland_state(data);
++        /* NEUTRON max-follow-owned: an owned subsurface's place is its Win32 place minus the owner's. GNOME's next configure
++         * moved the corner of the followed owner once more (the height of the panel, 32 points) and the owned windows were
++         * drawn beside their Win32 place until something else placed them */
++        if (owner_moved && data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface))
++            neutron_live_scale_owned(data->wayland_surface);
+     }
+     /* NEUTRON crop-place: Win32 moved a normal shown toplevel across a monitor edge so that its frame-spill crop origin
+      * changes: flush the window surface now (the expose a part that comes on screen gets), not at the app's next paint;
+@@ -5440,6 +5452,40 @@
+     wayland_win_data_release(data);
+ }
+ 
++/* NEUTRON owned-scale-commit. follow-commit for an owned window that is a subsurface of its owner. Its place and viewport are
++ * set for the new scale when Win32 moves it, but they are state of its own wl_surface, which nobody committed: one that kept its
++ * size in pixels (a program that ignores WM_DPICHANGED for it, a layered window) was shown at the size of the old scale until
++ * its next paint, 250 pixels as 250 points on a 150 % monitor or as 167 on a 100 % one, with the mouse beside the picture.
++ * A window whose size changed is left to its paint. Not covered: a layered window (UpdateLayeredWindow) of a program that is
++ * not per-monitor aware: its size in pixels changes with the monitor and nothing paints it. Kill switch
++ * NEUTRON_OWNED_SCALE_COMMIT=0. */
++static void neutron_owned_scale_commit(HWND hwnd)
++{
++    static int on = -1;
++    struct wayland_win_data *data, *owner;
++    struct wayland_surface *surface;
++
++    if (on < 0) on = neutron_gate("NEUTRON_OWNED_SCALE_COMMIT", TRUE);
++    if (!on || !(data = wayland_win_data_get(hwnd))) return;
++    if ((surface = data->wayland_surface) && surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE && surface->wl_subsurface &&
++        surface->content_width > 0 && (owner = wayland_win_data_get_nolock(surface->toplevel_hwnd)) && owner->wayland_surface &&
++        owner->wayland_surface->wl_surface == surface->subsurface_parent)
++    {
++        wayland_win_data_get_config(data, &surface->window);
++        if (surface->window.rect.right - surface->window.rect.left == surface->content_width &&
++            surface->window.rect.bottom - surface->window.rect.top == surface->content_height)
++        {
++            surface->processing.serial = 1;
++            surface->processing.processed = TRUE;
++            wayland_surface_reconfigure(surface);
++            neutron_surface_commit(surface);
++            neutron_surface_commit(owner->wayland_surface);
++            wl_display_flush(process_wayland.wl_display);
++        }
++    }
++    wayland_win_data_release(data);
++}
++
+ static __thread BOOL neutron_follow_force;   /* NEUTRON app-move fallback: follow even onto an output followed before */
+ 
+ /* NEUTRON follow-settle (2026-12-27). A window that keeps its size in pixels when its dpi changes (a program that ignores
+@@ -5723,6 +5769,7 @@
+             wine_dbgstr_rect(&rc), wine_dbgstr_rect(&to));
+         neutron_driver_setpos(child, to, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                               SWP_NOSENDCHANGING);   /* NEUTRON pm-move-after: moved, then WM_DPICHANGED */
++        if (fabs(r - 1.0) > 0.001) neutron_owned_scale_commit(child);   /* NEUTRON owned-scale-commit */
+     }
+ }
+ 
+@@ -5921,8 +5968,89 @@
+     neutron_in_follow = FALSE;
+ }
+ 
++/* NEUTRON max-follow-owned. A compositor without a placement protocol (GNOME) maximizes a window on the monitor it opened it
++ * on, the one with the pointer, not the one Win32 has it on: wayland_window_follow_output then brings the owner's Win32 rect
++ * to where it is (also when the user sends a maximized window to another monitor). Its owned windows that are subsurfaces of it are there on screen too, but Win32 kept them on the old monitor and nobody placed them
++ * again: a dialog was drawn a monitor's width beside its GetWindowRect, or, when something placed it later, appeared on the
++ * other monitor. For windows that are not maximized neutron_follow_owned and owned-rebuild do this.
++ * Here: an owned window that Win32 has on the monitor the owner left keeps its offset from the owner's corner, scaled as the
++ * owner's pixels are, and if it was whole inside the old work area it stays inside the new one. One that Win32 has on
++ * any other monitor, or that the application moved itself while its owner was moved, keeps its Win32 place. Then all of them are
++ * placed again against the owner's new rect. Not where the driver places windows itself (KWin): an owned window keeps its
++ * place there when its owner goes, as on Windows.
++ * Not covered: an open menu (an xdg_popup) keeps its place in Win32. Kill switch NEUTRON_MAX_FOLLOW_OWNED=0. */
++static BOOL neutron_max_follow_owned_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = neutron_gate("NEUTRON_MAX_FOLLOW_OWNED", TRUE);
++    return on && neutron_place_readback_on();
++}
++
++struct neutron_owned_place
++{
++    HWND hwnd;
++    RECT rect;
++};
++
++/* before the owner moves */
++static UINT neutron_max_owned_places(HWND hwnd, struct neutron_owned_place *places, UINT max)
++{
++    HWND hwnds[256];
++    struct wayland_win_data *data;
++    UINT i, n, count = 0;
++
++    if (!neutron_max_follow_owned_on() || !(data = wayland_win_data_get(hwnd))) return 0;
++    n = wayland_owned_subsurfaces_of(hwnd, hwnds, ARRAY_SIZE(hwnds));
++    for (i = 0; i < n && count < max; i++)
++    {
++        struct wayland_win_data *owned = wayland_win_data_get_nolock(hwnds[i]);
++        if (!owned || IsRectEmpty(&owned->rects.window)) continue;
++        places[count].hwnd = hwnds[i];
++        places[count++].rect = owned->rects.window;
++    }
++    wayland_win_data_release(data);
++    return count;
++}
++
++/* and after it did; raw rects (the caller's thread is per-monitor aware) */
++static void neutron_max_follow_owned(HWND hwnd, const RECT *old_owner, double r, HMONITOR old_mon, const RECT *old_work,
++                                     const RECT *work, const struct neutron_owned_place *places, UINT count)
++{
++    struct wayland_win_data *data;
++    RECT owner, now, to;
++    UINT i;
++
++    if (!count || !neutron_follow_window_rect(hwnd, &owner)) return;
++    for (i = 0; i < count; i++)
++    {
++        const RECT *rc = &places[i].rect;
++
++        if (NtUserMonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) != old_mon) continue;
++        if (!neutron_follow_window_rect(places[i].hwnd, &now) || !EqualRect(&now, rc)) continue;
++        to = *rc;
++        OffsetRect(&to, owner.left + (LONG)floor((rc->left - old_owner->left) * r + 0.5) - rc->left,
++                   owner.top + (LONG)floor((rc->top - old_owner->top) * r + 0.5) - rc->top);
++        if (rc->left >= old_work->left && rc->top >= old_work->top && rc->right <= old_work->right && rc->bottom <= old_work->bottom)
++        {
++            LONG w = (LONG)floor((rc->right - rc->left) * r + 0.5), h = (LONG)floor((rc->bottom - rc->top) * r + 0.5);
++            OffsetRect(&to, max(work->left, min(to.left, work->right - w)) - to.left,
++                       max(work->top, min(to.top, work->bottom - h)) - to.top);
++        }
++        ERR("neutron-max-follow-owned: hwnd=%p goes with its maximized owner %p: %s -> %s\n", places[i].hwnd, hwnd,
++            wine_dbgstr_rect(rc), wine_dbgstr_rect(&to));
++        neutron_driver_setpos(places[i].hwnd, to, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER |
++                              SWP_NOSENDCHANGING);
++        if (fabs(r - 1.0) > 0.001) neutron_owned_scale_commit(places[i].hwnd);   /* NEUTRON owned-scale-commit */
++    }
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (data->wayland_surface) neutron_live_scale_owned(data->wayland_surface);
++    wayland_win_data_release(data);
++}
++
+ static void wayland_window_follow_output(HWND hwnd)
+ {
++    struct neutron_owned_place places[256];   /* NEUTRON max-follow-owned */
++    UINT places_n;
+     struct wayland_win_data *data;
+     struct wayland_surface *surface;
+     struct wayland_output *output;
+@@ -6205,7 +6333,17 @@
+     /* SWP_FRAMECHANGED: the move may keep the size, and an application that computes its own client area
+      * (Illustrator answers WM_NCCALCSIZE from its monitor's work area) must recompute it for the new monitor --
+      * without it Illustrator kept a 1440x2528 client inside the 2560x1440 window. */
++    places_n = neutron_max_owned_places(hwnd, places, ARRAY_SIZE(places));   /* NEUTRON max-follow-owned */
++    neutron_max_following = hwnd;
+     neutron_driver_setpos(hwnd, new_rect, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
++    neutron_max_following = NULL;
++    if (places_n)
++    {
++        context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++        neutron_max_follow_owned(hwnd, &win, cur_scale > 0.0 && out_scale > 0.0 ? out_scale / cur_scale : 1.0, win_mon,
++                                 &win_mi.rcWork, &out_mi.rcWork, places, places_n);
++        NtUserSetThreadDpiAwarenessContext(context);
++    }
+ }
+ 
+ /* NEUTRON app-move (11-16, his "These both seem like cop-outs that I'm not happy with"): an application moves its own
+@@ -9941,6 +10079,7 @@
+             NtUserCallHwndParam(hwnd, MAKELONG(old_dpi, dpi), NtUserCallHwndParam_NeutronDpiChanged);
+         /* NEUTRON live-scale-mouse: a per-monitor-aware one is not told (Windows does tell it), but the mouse has to find it */
+         else if (neutron_scale_state_on()) NtUserCallHwndParam(hwnd, 0, NtUserCallHwndParam_NeutronDpiChanged);
++        neutron_owned_scale_commit(hwnd);   /* NEUTRON owned-scale-commit */
+         return;
+     }
+     context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
